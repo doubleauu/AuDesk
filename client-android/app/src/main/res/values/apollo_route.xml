@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="apollo_route_mode_values" translatable="false">
+        <item>auto</item>
+        <item>p2p</item>
+        <item>direct</item>
+        <item>relay_v6</item>
+        <item>relay_v4</item>
+    </string-array>
+    <string-array name="apollo_route_mode_names">
+        <item>Auto probe (default)</item>
+        <item>Prefer P2P direct</item>
+        <item>Prefer campus direct</item>
+        <item>Prefer IPv6 relay</item>
+        <item>Prefer IPv4 relay</item>
+    </string-array>
+    <string-array name="apollo_route_button_labels">
+        <item>Route: Auto</item>
+        <item>Route: P2P</item>
+        <item>Route: Direct</item>
+        <item>Route: IPv6</item>
+        <item>Route: IPv4</item>
+    </string-array>
+
+    <string name="apollo_route_step_p2p">P2P direct</string>
+    <string name="apollo_route_step_direct">Campus direct</string>
+    <string name="apollo_route_step_relay_ipv6">IPv6 relay</string>
+    <string name="apollo_route_step_relay_ipv4">IPv4 relay</string>
+    <string name="apollo_route_original_address">Original address</string>
+    <string name="title_apollo_route_mode">Connection route mode</string>
+    <string name="title_apollo_route_fallback">Auto fallback on preferred route failure</string>
+    <string name="summary_apollo_route_fallback">Applies when a preferred route is selected; automatically falls back through remaining routes in default order</string>
+    <string name="apollo_route_progress_title">Connecting</string>
+    <string name="apollo_route_progress_preparing">Preparing connection route…</string>
+    <string name="apollo_route_progress_trying">Trying %1$s…</string>
+    <string name="apollo_route_progress_fallback">%1$s unavailable, falling back to %2$s…</string>
+    <string name="apollo_route_preferred_failed">Preferred route unavailable: %1$s (fallback disabled)</string>
+    <string name="apollo_route_connected_toast">Route: %1$s</string>
+    <string name="title_audesk_hosts">AuDesk hosts (QR bind)</string>
+    <string name="summary_audesk_hosts_empty">Not bound yet — tap to scan QR or paste audesk://pair URI</string>
+    <string name="summary_audesk_hosts_count">%1$d bound host(s) — tap to scan QR or manage</string>
+    <string name="audesk_add_choice_title">Add PC</string>
+    <string name="audesk_add_choice_qr">Scan QR / bind AuDesk host (Recommended)</string>
+    <string name="audesk_add_choice_manual">Enter IP / hostname manually</string>
+    <string name="audesk_bind_title">Bind AuDesk Host</string>
+    <string name="audesk_bind_hint">Paste audesk://pair?v=2… link or scan QR from AuDesk Host</string>
+    <string name="audesk_bind_scan_qr">Scan QR Code</string>
+    <string name="audesk_bind_submit">Bind</string>
+    <string name="audesk_bind_manage">Bound Hosts (%1$d)</string>
+    <string name="audesk_bind_progress">Binding AuDesk host…</string>
+    <string name="audesk_bind_success">Bound AuDesk host: %1$s</string>
+    <string name="audesk_bind_failed">Bind failed: %1$s</string>
+    <string name="audesk_manage_title">Bound AuDesk Hosts</string>
+    <string name="audesk_manage_empty">No bound AuDesk hosts</string>
+    <string name="audesk_unbind_confirm">Unbind AuDesk host \"%1$s\"?</string>
+    <string name="audesk_unbound_toast">Unbound: %1$s</string>
+    <string name="audesk_scan_prompt">Scan QR code shown in AuDesk Host</string>
+</resources>

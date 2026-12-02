@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_full_keyboard_compat">物理键盘兼容</string>
+    <string name="summary_full_keyboard_compat">按物理键位发送按键，修复 HyperOS 的 Esc 映射，并在串流失去焦点时释放远端已按键。</string>
+    <string name="title_compact_keyboard_nav_layer">右 Alt 功能层</string>
+    <string name="summary_compact_keyboard_nav_layer">轻按右 Alt 发送 Win。按住右 Alt + 空格可使用 Win 组合键。按住右 Alt 时，1–0、-、= 对应 F1–F12，←/→ 对应 Home/End，↑/↓ 对应 Page Up/Down，退格对应 Delete，\\ 对应 Insert。P 对应截图键，M 对应菜单键，B 对应 Pause，Tab 切换窗口。Esc 发送 `，也可取消窗口切换。</string>
+    <string name="title_suppress_solo_physical_meta">屏蔽物理 Win 键单击</string>
+    <string name="summary_suppress_solo_physical_meta">只有与其他键组合按下时，才向远端发送物理 Win 键。</string>
+    <string name="title_physical_keyboard_accessibility">物理键盘无障碍服务</string>
+    <string name="keyboard_accessibility_enabled">已开启 · 打开系统无障碍设置</string>
+    <string name="keyboard_accessibility_disabled">未开启 · 打开系统无障碍设置</string>
+    <string name="keyboard_accessibility_settings_unavailable">无法打开系统无障碍设置。</string>
+</resources>

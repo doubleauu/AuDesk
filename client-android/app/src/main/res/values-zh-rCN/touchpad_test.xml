@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_xiaomi_touchpad_compat">小米触控板兼容（测试）</string>
+    <string name="summary_xiaomi_touchpad_compat">仅在小米设备开启本地光标时，分别处理实体触控板按钮与手势。关闭后使用原版处理。</string>
+    <string name="title_touchpad_diagnostics">记录触控板诊断元数据</string>
+    <string name="summary_touchpad_diagnostics">默认关闭。仅在内存中保留最近 1024 条事件，不含坐标、输入文字、按键内容、截图或网络信息。修改后请重新连接。</string>
+    <string name="title_export_touchpad_diagnostics">导出触控板诊断元数据</string>
+    <string name="summary_export_touchpad_diagnostics">复现后退出串流，在关闭测试版应用之前导出，由你选择是否分享及分享位置。</string>
+    <string name="touchpad_test_keyboard_label">Artemis AU 物理键盘</string>
+    <string name="title_xiaomi_touchpad_reverse_vertical">反转触控板上下滚动</string>
+    <string name="summary_xiaomi_touchpad_reverse_vertical">本小米测试版默认开启。仅反转实体触控板上下滚动，不改变单指光标移动和左右滚动。修改后请重新连接。</string>
+</resources>

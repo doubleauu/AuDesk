@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_full_keyboard_compat">Physical keyboard compatibility</string>
+    <string name="summary_full_keyboard_compat">Use physical key positions, fix Esc on HyperOS, and release held host keys when streaming loses focus.</string>
+    <string name="title_compact_keyboard_nav_layer">Right Alt shortcuts</string>
+    <string name="summary_compact_keyboard_nav_layer">Tap Right Alt for Win. Hold Right Alt + Space to use Win with other keys. Hold Right Alt with 1–0, -, or = for F1–F12, ←/→ for Home/End, ↑/↓ for Page Up/Down, Backspace for Delete, and \\ for Insert. P sends Print Screen, M sends Menu, B sends Pause, and Tab switches windows. Esc sends ` or cancels the window switcher.</string>
+    <string name="title_suppress_solo_physical_meta">Suppress standalone physical Windows key taps</string>
+    <string name="summary_suppress_solo_physical_meta">Send the physical Windows key to the host only when you press it with another key.</string>
+    <string name="title_physical_keyboard_accessibility">Physical keyboard accessibility service</string>
+    <string name="keyboard_accessibility_enabled">Enabled · Open system accessibility settings</string>
+    <string name="keyboard_accessibility_disabled">Disabled · Open system accessibility settings</string>
+    <string name="keyboard_accessibility_settings_unavailable">System accessibility settings are unavailable.</string>
+</resources>

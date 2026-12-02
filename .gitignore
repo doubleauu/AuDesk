@@ -23,6 +23,12 @@ config.json
 
 # Frontend & IDE
 node_modules/
+/client-android/.gradle/
+/client-android/build/
+/client-android/app/build/
+/client-android/app/.cxx/
+/client-android/local.properties
+/client-android/touchpad-artifacts/
 .DS_Store
 Thumbs.db
 .idea/
