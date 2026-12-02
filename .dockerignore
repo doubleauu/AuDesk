@@ -18,3 +18,6 @@
 **/*.key
 **/state.json
 **/enroll-token.txt
+**/credentials.json
+**/secrets/
+**/secrets/**

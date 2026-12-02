@@ -178,8 +178,9 @@ public class AuDeskBridgeManagerTest {
         assertTrue("Interactive bridge must be closed when STREAM preempts it", interactivePeer.closed.get());
 
         ApolloIceRoute streamBridge = ApolloIceRoute.createForTest(streamPeer, ApolloIceRoute.LABEL_RELAY_IPV4);
-        AuDeskBridgeManager.attachBridge(streamSlot, streamBridge);
+        assertTrue(AuDeskBridgeManager.attachBridge(streamSlot, streamBridge));
         assertTrue(AuDeskBridgeManager.hasActiveSlot());
+        assertFalse("Preempted interactive lease must report isValid=false (#14)", interactive.isValid());
 
         // INTERACTIVE must NOT preempt an active STREAM!
         assertNull(AuDeskBridgeManager.acquire(testProfile, null, Priority.INTERACTIVE, true, null));

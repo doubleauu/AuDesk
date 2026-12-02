@@ -392,8 +392,15 @@ public final class AuDeskBindDialog {
                 return false;
             }
             ApolloRouteStore.markPcAdded(appCtx, profile.apolloCertSha256, added.uuid);
-            if (added.pairState == PairingManager.PairState.PAIRED) {
-                ApolloRouteStore.markApolloPaired(appCtx, profile.apolloCertSha256, added.uuid);
+            // Only mark Apollo paired if we have an already-pinned serverCert matching the QR fingerprint (#12).
+            if (added.pairState == PairingManager.PairState.PAIRED && added.serverCert != null) {
+                try {
+                    String actualFp = ApolloRouteStore.certificateSha256(added.serverCert);
+                    if (profile.apolloCertSha256.equalsIgnoreCase(actualFp)) {
+                        ApolloRouteStore.markApolloPaired(appCtx, profile.apolloCertSha256, added.uuid);
+                    }
+                } catch (Exception ignored) {
+                }
             }
             if (lease.isBridged()) {
                 AuDeskBridgeManager.recordRemoteOnline(profile.apolloCertSha256, added);

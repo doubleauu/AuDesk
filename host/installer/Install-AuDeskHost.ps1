@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$BinariesDir = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'dist'),
     [string]$InstallDir = 'C:\Program Files\AuDeskHost',
@@ -11,6 +11,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Dedicated exit codes so Inno Setup can strictly distinguish zero-mutation preflight exits
+# (never triggering uninstall/cleanup) from post-mutation installation failures (P0 #03).
+$EXIT_PREFLIGHT_STREAMING = 10
+$EXIT_PREFLIGHT_ERROR     = 11
 
 function Resolve-NormalizedPath {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -33,17 +38,29 @@ function Copy-FileIfDifferent {
 
 function ConvertTo-JsonArray {
     param([AllowNull()]$Items)
-    if ($null -eq $Items) {
-        return '[]'
-    }
+    if ($null -eq $Items) { return '[]' }
     $arr = @($Items)
-    if ($arr.Count -eq 0) {
-        return '[]'
-    }
-    if ($arr.Count -eq 1) {
-        return '[' + ($arr[0] | ConvertTo-Json -Compress -Depth 6) + ']'
-    }
+    if ($arr.Count -eq 0) { return '[]' }
+    if ($arr.Count -eq 1) { return '[' + ($arr[0] | ConvertTo-Json -Compress -Depth 6) + ']' }
     return ($arr | ConvertTo-Json -Compress -Depth 6)
+}
+
+function Test-IsAuDeskHookEntry {
+    param([AllowNull()]$Item)
+    if ($null -eq $Item) { return $false }
+    $cmdRegex = '^\s*"?[^"]*audesk-hook\.exe"?\s+(cursor\s+(small|restore)|lock\s+(cancel|pause|end))\s*$'
+    $sawCommand = $false
+    foreach ($prop in @('do', 'undo', 'pause')) {
+        $val = $Item.$prop
+        if ($null -eq $val) { continue }
+        if ($val -isnot [string] -or $val.Trim() -eq '') { continue }
+        $sawCommand = $true
+        if ($val -notmatch $cmdRegex) {
+            # Composite or custom user command — never treat as exclusively AuDesk-owned (#20).
+            return $false
+        }
+    }
+    return $sawCommand
 }
 
 function Merge-ApolloHookArray {
@@ -61,15 +78,7 @@ function Merge-ApolloHookArray {
         }
         foreach ($item in @($parsed)) {
             if ($null -eq $item) { continue }
-            $isAuDesk = $false
-            foreach ($prop in @('do', 'undo', 'pause')) {
-                $val = $item.$prop
-                if ($val -is [string] -and $val -imatch 'audesk-hook\.exe') {
-                    $isAuDesk = $true
-                    break
-                }
-            }
-            if (-not $isAuDesk) {
+            if (-not (Test-IsAuDeskHookEntry -Item $item)) {
                 $kept.Add($item)
             }
         }
@@ -78,10 +87,36 @@ function Merge-ApolloHookArray {
     return ConvertTo-JsonArray -Items $kept.ToArray()
 }
 
+function Set-ExactDirectoryAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][hashtable[]]$Rules
+    )
+    # Build a fresh protected DACL from scratch so ZERO inherited or stale explicit ACEs survive (#35).
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $prop = [System.Security.AccessControl.PropagationFlags]::None
+    foreach ($r in $Rules) {
+        $sidObj = New-Object System.Security.Principal.SecurityIdentifier($r.Sid)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $sidObj,
+            $r.Rights,
+            $inherit,
+            $prop,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        )
+        $sec.AddAccessRule($rule)
+    }
+    Set-Acl -LiteralPath $Path -AclObject $sec
+}
+
+# ======================== PHASE 0: ZERO-MUTATION PREFLIGHT ========================
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'Install-AuDeskHost.ps1 requires an elevated Administrator PowerShell.'
+    [Console]::Error.WriteLine('Install-AuDeskHost.ps1 requires an elevated Administrator PowerShell.')
+    exit $EXIT_PREFLIGHT_ERROR
 }
 
 # Refuse install while Apollo is actively streaming, and fail closed if UDP table query errors (#19).
@@ -91,12 +126,14 @@ try {
     $activePorts = @($allUdp | Where-Object { $_.LocalPort -in @(47998, 47999, 48000) })
 } catch {
     if (-not $ForceWhileStreaming) {
-        throw "Unable to query active Apollo UDP stream ports (fail-closed): $_"
+        [Console]::Error.WriteLine("Unable to query active Apollo UDP stream ports (fail-closed): $_")
+        exit $EXIT_PREFLIGHT_STREAMING
     }
     Write-Warning "UDP endpoint check failed, continuing because -ForceWhileStreaming was specified: $_"
 }
 if ($activePorts.Count -gt 0 -and -not $ForceWhileStreaming) {
-    throw 'Active Apollo stream detected (UDP 47998-48000). Disconnect stream before installing or pass -ForceWhileStreaming.'
+    [Console]::Error.WriteLine('Active Apollo stream detected (UDP 47998-48000). Disconnect stream before installing or pass -ForceWhileStreaming.')
+    exit $EXIT_PREFLIGHT_STREAMING
 }
 
 $serviceExe = Join-Path $BinariesDir 'audesk-host-service.exe'
@@ -104,7 +141,8 @@ $hookExe = Join-Path $BinariesDir 'audesk-hook.exe'
 $uiExe = Join-Path $BinariesDir 'audesk-host-ui.exe'
 foreach ($f in @($serviceExe, $hookExe, $uiExe)) {
     if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
-        throw "Missing required binary: $f"
+        [Console]::Error.WriteLine("Missing required binary: $f")
+        exit $EXIT_PREFLIGHT_ERROR
     }
 }
 
@@ -114,7 +152,8 @@ $resolvedOperatorSid = ''
 if (-not $AdminOnlyPipe) {
     if ($OperatorSid -ne '') {
         if ($OperatorSid -notmatch $sidRegex) {
-            throw "Invalid -OperatorSid '$OperatorSid' (expected S-1-5-21-... domain/machine user SID)."
+            [Console]::Error.WriteLine("Invalid -OperatorSid '$OperatorSid' (expected S-1-5-21-... user SID).")
+            exit $EXIT_PREFLIGHT_ERROR
         }
         $resolvedOperatorSid = $OperatorSid
     } elseif ($identity.User.Value -match $sidRegex) {
@@ -122,6 +161,7 @@ if (-not $AdminOnlyPipe) {
     }
 }
 
+# ======================== PHASE 1: INSTALLATION MUTATIONS ========================
 # 1. Optionally install bundled stable Apollo runtime if Apollo is not yet installed.
 $apolloDir = 'C:\Program Files\Apollo'
 if ($ApolloBundleDir -and (Test-Path -LiteralPath $ApolloBundleDir -PathType Container) -and -not (Test-Path (Join-Path $apolloDir 'sunshine.exe'))) {
@@ -135,21 +175,23 @@ if ($ApolloBundleDir -and (Test-Path -LiteralPath $ApolloBundleDir -PathType Con
     }
 }
 
-# 2. Create protected ProgramData directory + strictly isolated secrets subdirectory (#35).
-#    - $DataDir: SYSTEM + Administrators Full, optional single operator RX (settings.json + sanitized logs only).
-#    - $DataDir\secrets: SYSTEM + Administrators Full ONLY (credentials.json with host_token never readable by interactive UI/hook).
+# 2. Create protected ProgramData directory + strictly isolated secrets subdirectory with freshly replaced DACLs (#35).
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
-$dataAclArgs = @($DataDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+$dataRules = @(
+    @{ Sid = 'S-1-5-18';     Rights = [System.Security.AccessControl.FileSystemRights]::FullControl },
+    @{ Sid = 'S-1-5-32-544'; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl }
+)
 if ($resolvedOperatorSid -ne '') {
-    $dataAclArgs += ('*' + $resolvedOperatorSid + ':(OI)(CI)RX')
+    $dataRules += @{ Sid = $resolvedOperatorSid; Rights = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute }
 }
-& icacls.exe @dataAclArgs | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "Failed to apply restrictive ACL on $DataDir (exit $LASTEXITCODE)" }
+Set-ExactDirectoryAcl -Path $DataDir -Rules $dataRules
 
 $secretsDir = Join-Path $DataDir 'secrets'
 New-Item -ItemType Directory -Force -Path $secretsDir | Out-Null
-& icacls.exe $secretsDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "Failed to apply SYSTEM/Administrators-only ACL on $secretsDir (exit $LASTEXITCODE)" }
+Set-ExactDirectoryAcl -Path $secretsDir -Rules @(
+    @{ Sid = 'S-1-5-18';     Rights = [System.Security.AccessControl.FileSystemRights]::FullControl },
+    @{ Sid = 'S-1-5-32-544'; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl }
+)
 
 # 3. Stop existing AuDeskHostService if present, deploy binaries without self-copy (#03).
 $svcName = 'AuDeskHostService'
@@ -188,6 +230,7 @@ $manifestPath = Join-Path $InstallDir '.audesk-manifest.json'
 [System.IO.File]::WriteAllText($manifestPath, ($manifestObj | ConvertTo-Json -Depth 4), [System.Text.UTF8Encoding]::new($false))
 
 # 4. Register / update Windows Service (Session 0, auto-start) using split settings.json and scoped operator SID (#05, #35).
+#    Note: on upgrade from legacy config.json, audesk-host-service transparently migrates host_token into secrets\credentials.json and removes config.json.
 $settingsPath = Join-Path $DataDir 'settings.json'
 $logPath = Join-Path $DataDir 'host-service.log'
 $svcBinPath = '"{0}" -config "{1}" -log "{2}"' -f $installedService, $settingsPath, $logPath

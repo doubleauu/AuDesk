@@ -147,8 +147,10 @@ public class ComputerDetails {
             // port to the current remote address. We may have tried to guess it previously.
             this.remoteAddress.port = details.externalPort;
         }
-        if (details.manualAddress != null) {
+        if (details.manualAddress != null && !isLoopback(details.manualAddress)) {
             this.manualAddress = details.manualAddress;
+        } else if (isLoopback(this.manualAddress)) {
+            this.manualAddress = null;
         }
         if (details.ipv6Address != null) {
             this.ipv6Address = details.ipv6Address;
@@ -171,6 +173,12 @@ public class ComputerDetails {
         this.vDisplaySupported = details.vDisplaySupported;
 
         this.serverCommands = details.serverCommands;
+    }
+
+    private static boolean isLoopback(AddressTuple tuple) {
+        if (tuple == null || tuple.address == null) return false;
+        String h = tuple.address.trim();
+        return h.startsWith("127.") || "::1".equals(h) || "localhost".equalsIgnoreCase(h);
     }
 
     @NonNull

@@ -17,6 +17,8 @@ import androidx.appcompat.app.AppCompatActivity;
 import com.limelight.computers.ComputerDatabaseManager;
 import com.limelight.computers.ComputerManagerListener;
 import com.limelight.computers.ComputerManagerService;
+import com.limelight.nvstream.ApolloRouteSelector;
+import com.limelight.nvstream.AuDeskBridgeManager;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
@@ -142,10 +144,31 @@ public class ShortcutTrampoline extends AppCompatActivity {
                                         }
 
                                         if (details.state == ComputerDetails.State.ONLINE && details.pairState == PairingManager.PairState.PAIRED) {
-                                            
+                                            boolean useAuDeskRoute = ApolloRouteSelector.appliesTo(details.serverCert) ||
+                                                    details.viaAuDeskBridge ||
+                                                    details.activeAddress == null ||
+                                                    AuDeskBridgeManager.isLoopbackAddress(details.activeAddress);
+
                                             // Launch game if provided app ID, otherwise launch app view
                                             if (app != null) {
-                                                if (details.runningGameId == 0 || details.runningGameId == app.getAppId() || Objects.equals(details.runningGameUUID, app.getAppUUID())) {
+                                                if (useAuDeskRoute) {
+                                                    final String capturedUniqueId = managerBinder.getUniqueId();
+                                                    if (details.runningGameId == 0 || details.runningGameId == app.getAppId() || Objects.equals(details.runningGameUUID, app.getAppUUID())) {
+                                                        ServerHelper.doStartWithUniqueId(ShortcutTrampoline.this, app, details, capturedUniqueId, prefConfig.useVirtualDisplay, ShortcutTrampoline.this::finish);
+                                                    } else {
+                                                        UiHelper.displayQuitConfirmationDialog(ShortcutTrampoline.this, new Runnable() {
+                                                            @Override
+                                                            public void run() {
+                                                                ServerHelper.doStartWithUniqueId(ShortcutTrampoline.this, app, details, capturedUniqueId, prefConfig.useVirtualDisplay, ShortcutTrampoline.this::finish);
+                                                            }
+                                                        }, new Runnable() {
+                                                            @Override
+                                                            public void run() {
+                                                                finish();
+                                                            }
+                                                        });
+                                                    }
+                                                } else if (details.runningGameId == 0 || details.runningGameId == app.getAppId() || Objects.equals(details.runningGameUUID, app.getAppUUID())) {
                                                     intentStack.add(ServerHelper.createStartIntent(ShortcutTrampoline.this, app, details, managerBinder, prefConfig.useVirtualDisplay));
 
                                                     // Close this activity
@@ -193,8 +216,9 @@ public class ShortcutTrampoline extends AppCompatActivity {
                                                 i.setClass(ShortcutTrampoline.this, AppView.class);
                                                 intentStack.add(i);
 
-                                                // If a game is running, we'll make the stream the top level activity
-                                                if (details.runningGameId != 0) {
+                                                // If a game is running on a direct-address host, make the stream the top activity.
+                                                // For AuDesk-routed hosts, open AppView so route selection establishes a live tunnel first.
+                                                if (details.runningGameId != 0 && !useAuDeskRoute && details.activeAddress != null) {
                                                     intentStack.add(ServerHelper.createStartIntent(ShortcutTrampoline.this,
                                                             new NvApp(null, null, details.runningGameId, false), details, managerBinder, prefConfig.useVirtualDisplay));
                                                 }
@@ -510,6 +534,7 @@ public class ShortcutTrampoline extends AppCompatActivity {
 
     @Override
     protected void onStop() {
+        ServerHelper.cancelPendingRouteLaunch(this);
         super.onStop();
 
         if (blockingLoadSpinner != null) {

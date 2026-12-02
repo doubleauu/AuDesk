@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,14 +31,15 @@ type Config struct {
 }
 
 type Server struct {
-	cfg        Config
-	store      *store.Store
-	relay      *relay.Server
-	rendezvous *Rendezvous
-	replay     *protocol.ReplayCache
-	pairLimit  *ipRateLimiter
-	mux        *http.ServeMux
-	nowFunc    func() time.Time
+	cfg         Config
+	store       *store.Store
+	relay       *relay.Server
+	rendezvous  *Rendezvous
+	replay      *protocol.ReplayCache
+	pairLimit   *ipRateLimiter
+	sessionGate sync.RWMutex // Serializes session creation against concurrent client revocation (#07)
+	mux         *http.ServeMux
+	nowFunc     func() time.Time
 }
 
 func NewServer(cfg Config, st *store.Store, rel *relay.Server) *Server {
@@ -278,12 +280,16 @@ func (s *Server) handleRevokeClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Hold write lock so no concurrent handleCreateSession can allocate Relay or enqueue after revoke (#07).
+	s.sessionGate.Lock()
 	removed, err := s.store.RevokeClient(host.HostID, clientID)
 	if err != nil {
+		s.sessionGate.Unlock()
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if !removed {
+		s.sessionGate.Unlock()
 		writeError(w, http.StatusNotFound, "client not found")
 		return
 	}
@@ -292,6 +298,7 @@ func (s *Server) handleRevokeClient(w http.ResponseWriter, r *http.Request) {
 		s.relay.RevokeClient(host.HostID, clientID)
 	}
 	s.rendezvous.RevokeClient(host.HostID, clientID)
+	s.sessionGate.Unlock()
 	writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
 }
 
@@ -358,7 +365,14 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		s.sessionGate.RLock()
+		if !s.store.HasAuthorizedClient(host.HostID, clientFP) {
+			s.sessionGate.RUnlock()
+			writeError(w, http.StatusForbidden, "client revoked")
+			return
+		}
 		id, err := s.rendezvous.EnqueueSession(host.HostID, clientFP, protocol.SessionModeICE, req.ICEOffer, nil)
+		s.sessionGate.RUnlock()
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to create ICE session")
 			return
@@ -379,8 +393,15 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid relay_offer fingerprint")
 			return
 		}
+		s.sessionGate.RLock()
+		if !s.store.HasAuthorizedClient(host.HostID, clientFP) {
+			s.sessionGate.RUnlock()
+			writeError(w, http.StatusForbidden, "client revoked")
+			return
+		}
 		sessionIDHex, hostTok, clientTok, err := s.relay.AllocateFor(host.HostID, clientFP, relay.DefaultIdleTimeout)
 		if err != nil {
+			s.sessionGate.RUnlock()
 			writeError(w, http.StatusTooManyRequests, err.Error())
 			return
 		}
@@ -400,6 +421,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			IPv6:      s.cfg.RelayIPv6,
 		}
 		id, err := s.rendezvous.EnqueueSession(host.HostID, clientFP, protocol.SessionModeRelay, nil, hostTicket)
+		s.sessionGate.RUnlock()
 		if err != nil {
 			s.relay.Release(sessionIDHex)
 			writeError(w, http.StatusInternalServerError, "failed to create relay session")
@@ -422,10 +444,17 @@ func (s *Server) handleWaitPending(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.store.TouchHost(host.HostID)
-	pending, revoked := s.rendezvous.WaitPending(r.Context(), host.HostID, s.cfg.HostPollWait)
+	var ackSeq uint64
+	if rawAck := strings.TrimSpace(r.URL.Query().Get("ack_revoked")); rawAck != "" {
+		if parsed, err := strconv.ParseUint(rawAck, 10, 64); err == nil {
+			ackSeq = parsed
+		}
+	}
+	pending, revoked, revSeq := s.rendezvous.WaitPending(r.Context(), host.HostID, s.cfg.HostPollWait, ackSeq)
 	writeJSON(w, http.StatusOK, protocol.PendingSessionResponse{
 		Pending:        pending,
 		RevokedClients: revoked,
+		RevokedSeq:     revSeq,
 	})
 }
 
@@ -476,8 +505,16 @@ func (s *Server) handleRejectSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req protocol.SessionRejectRequest
-	if body, err := readBody(w, r); err == nil && len(bytes.TrimSpace(body)) > 0 {
-		_ = decodeStrictJSON(body, &req)
+	body, err := readBody(w, r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(bytes.TrimSpace(body)) > 0 {
+		if err := decodeStrictJSON(body, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	if err := s.rendezvous.RejectSession(host.HostID, sessionID, req.Reason); err != nil {
 		writeError(w, http.StatusConflict, err.Error())

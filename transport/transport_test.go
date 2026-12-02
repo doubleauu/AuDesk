@@ -192,11 +192,14 @@ func TestRelayCarriesAuthenticatedQUICAndFallbackAfterQUICFailure(t *testing.T) 
 }
 
 func TestProductionAllowlistRejectsManagementPortImmediately(t *testing.T) {
-	// Verify production allowlist constants directly.
+	// Verify all 6 production allowlist ports (3 TCP + 3 UDP) explicitly (#37).
 	for _, allowed := range []uint16{47984, 47989, 48010} {
 		if !allowedTCP(allowed) {
-			t.Fatalf("expected streaming port %d allowed", allowed)
+			t.Fatalf("expected streaming TCP port %d allowed", allowed)
 		}
+	}
+	if len(udpPorts) != 3 || udpPorts[0] != 47998 || udpPorts[1] != 47999 || udpPorts[2] != 48000 {
+		t.Fatalf("unexpected production UDP port allowlist: %v", udpPorts)
 	}
 	for _, denied := range []uint16{0, 22, 80, 443, 3389, 47990, 47991} {
 		if allowedTCP(denied) {
@@ -263,7 +266,14 @@ func TestUDPSlotResistsLocalPeerHijack(t *testing.T) {
 	if !s.acceptOrLockPeer(legit, now.Add(2*time.Second)) {
 		t.Fatal("legitimate peer should remain accepted")
 	}
-	if !s.acceptOrLockPeer(attacker, now.Add(2*time.Second+udpPeerLockExpiry+time.Second)) {
+	if !s.writeAt([]byte("downlink-ok"), now.Add(3*time.Second)) {
+		t.Fatal("downlink to active peer should be accepted")
+	}
+	// Downlink after idle expiry MUST drop and clear expired peer (#23).
+	if s.writeAt([]byte("downlink-expired"), now.Add(2*time.Second+udpPeerLockExpiry+time.Second)) {
+		t.Fatal("downlink to expired peer was not dropped")
+	}
+	if !s.acceptOrLockPeer(attacker, now.Add(2*time.Second+udpPeerLockExpiry+2*time.Second)) {
 		t.Fatal("expired slot should allow new peer after idle timeout")
 	}
 }
@@ -403,5 +413,71 @@ func verifyForwarding(t *testing.T, connection *quic.Conn, tcp net.Listener, aud
 	}
 	if len(actual) != 2+len(probe) || binary.BigEndian.Uint16(actual) != 48000 || !bytes.Equal(actual[2:], probe) {
 		t.Fatalf("UDP datagram echo mismatch: len=%d", len(actual))
+	}
+}
+
+func TestAllThreeProductionUDPPortsRoundTrip(t *testing.T) {
+	relSrv, err := relay.Start(0, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relSrv.Close()
+	addr := fmt.Sprintf("127.0.0.1:%d", relSrv.Addr4().Port)
+	sid, hostTok, clientTok, err := relSrv.Allocate(30 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSess, _ := NewRelaySession()
+	defer hostSess.Close()
+	cliSess, _ := NewRelaySession()
+	defer cliSess.Close()
+
+	udpTargets := map[uint16]uint16{}
+	for _, p := range udpPorts {
+		sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sock.Close() })
+		udpTargets[p] = uint16(sock.LocalAddr().(*net.UDPAddr).Port)
+		go func(u *net.UDPConn) {
+			var buf [1200]byte
+			for {
+				n, peer, err := u.ReadFromUDP(buf[:])
+				if err != nil {
+					return
+				}
+				_, _ = u.WriteToUDP(buf[:n], peer)
+			}
+		}(sock)
+	}
+
+	go func() {
+		if c, err := hostSess.Connect(addr, sid, hostTok, cliSess.Fingerprint(), protocol.RelayRoleHost, 4*time.Second); err == nil {
+			_ = serveHost(c, map[uint16]uint16{}, udpTargets)
+		}
+	}()
+	conn, err := cliSess.Connect(addr, sid, clientTok, hostSess.Fingerprint(), protocol.RelayRoleClient, 4*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WaitDatagram(conn); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	for _, p := range []uint16{47998, 47999, 48000} {
+		payload := []byte(fmt.Sprintf("media-udp-port-%d", p))
+		if err := conn.SendDatagram(append(portHeader(p), payload...)); err != nil {
+			t.Fatalf("send UDP port %d: %v", p, err)
+		}
+		got, err := conn.ReceiveDatagram(ctx)
+		if err != nil {
+			t.Fatalf("recv UDP port %d: %v", p, err)
+		}
+		if binary.BigEndian.Uint16(got) != p || !bytes.Equal(got[2:], payload) {
+			t.Fatalf("UDP port %d echo mismatch: got port=%d payload=%q", p, binary.BigEndian.Uint16(got), string(got[2:]))
+		}
 	}
 }

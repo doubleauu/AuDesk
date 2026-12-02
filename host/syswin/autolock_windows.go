@@ -64,8 +64,9 @@ func QueryCurrentSessionLock() (SessionLockInfo, error) {
 	if level != 1 || sessionID != sid {
 		return SessionLockInfo{}, errors.New("unexpected WTSINFOEX header")
 	}
+	known := flags == wtsSessionStateLock || flags == wtsSessionStateUnlock
 	return SessionLockInfo{
-		Known:     true,
+		Known:     known,
 		SessionID: sessionID,
 		LockFlag:  flags,
 		Locked:    flags == wtsSessionStateLock,

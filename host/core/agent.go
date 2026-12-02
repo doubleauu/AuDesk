@@ -10,8 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"audesk/host/lan"
@@ -78,6 +80,7 @@ type Agent struct {
 	lastSessionAt  int64
 
 	loopMu     sync.Mutex
+	stopped    bool
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 	runCancel  context.CancelFunc
@@ -137,10 +140,12 @@ func (a *Agent) Start() {
 }
 
 func (a *Agent) Stop() {
-	a.rootCancel()
 	a.loopMu.Lock()
+	a.stopped = true
+	a.rootCancel()
 	if a.runCancel != nil {
 		a.runCancel()
+		a.runCancel = nil
 	}
 	a.loopMu.Unlock()
 	a.wg.Wait()
@@ -381,25 +386,36 @@ func (a *Agent) ProbeServerHealth(ctx context.Context) (int64, error) {
 
 func (a *Agent) restartWorkers() {
 	a.loopMu.Lock()
+	if a.stopped || a.rootCtx.Err() != nil {
+		a.loopMu.Unlock()
+		return
+	}
 	if a.runCancel != nil {
 		a.runCancel()
+		a.runCancel = nil
 	}
 	a.loopMu.Unlock()
 	// Wait for LAN worker, polling worker, AND all active handlePending tunnels to exit (#17)!
 	a.wg.Wait()
 
+	a.loopMu.Lock()
+	if a.stopped || a.rootCtx.Err() != nil {
+		a.loopMu.Unlock()
+		return
+	}
 	cfg := a.Config()
 	if !cfg.IsEnrolled() {
+		a.loopMu.Unlock()
 		a.logs.Info("agent", "Host not yet enrolled; waiting for server onboarding")
 		return
 	}
 
 	runCtx, cancel := context.WithCancel(a.rootCtx)
-	a.loopMu.Lock()
 	a.runCancel = cancel
+	// Increment WaitGroup WHILE holding loopMu so Stop() cannot race past Wait() (#17).
+	a.wg.Add(2)
 	a.loopMu.Unlock()
 
-	a.wg.Add(2)
 	go func() {
 		defer a.wg.Done()
 		a.lanPub.Run(runCtx)
@@ -422,15 +438,23 @@ func (a *Agent) pollLoop(ctx context.Context) {
 	slots := make(chan struct{}, 2)
 	a.logs.Info("signal", "Connected signaling worker for host %s", a.Config().HostID)
 	wasOffline := false
-	hasMeasuredRTT := false
+	var (
+		ackRevokedSeq   uint64
+		rttMeasuredAt   atomic.Int64
+		rttProbeRunning atomic.Bool
+	)
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		cfg := a.Config()
+		pollURL := cfg.ServerURL + "/api/v2/hosts/" + cfg.HostID + "/sessions/pending"
+		if ackRevokedSeq > 0 {
+			pollURL += "?ack_revoked=" + strconv.FormatUint(ackRevokedSeq, 10)
+		}
 		var resp protocol.PendingSessionResponse
-		err := a.doJSON(ctx, a.pollClient, "GET", cfg.ServerURL+"/api/v2/hosts/"+cfg.HostID+"/sessions/pending", cfg.HostToken, nil, &resp)
+		err := a.doJSON(ctx, a.pollClient, "GET", pollURL, cfg.HostToken, nil, &resp)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -458,25 +482,32 @@ func (a *Agent) pollLoop(ctx context.Context) {
 		if wasOffline {
 			a.logs.Info("signal", "Server signaling restored")
 			wasOffline = false
-			hasMeasuredRTT = false
+			rttMeasuredAt.Store(0)
 		}
-		// Measure genuine RTT via independent /healthz probe (#40).
-		if !hasMeasuredRTT {
-			hasMeasuredRTT = true
+		// Measure genuine RTT via independent /healthz probe; retry on failure or after 60s (#40).
+		nowSec := time.Now().Unix()
+		lastRTT := rttMeasuredAt.Load()
+		if (lastRTT == 0 || nowSec-lastRTT >= 60) && rttProbeRunning.CompareAndSwap(false, true) {
 			go func() {
+				defer rttProbeRunning.Store(false)
 				pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 				defer cancel()
-				_, _ = a.ProbeServerHealth(pCtx)
+				if _, probeErr := a.ProbeServerHealth(pCtx); probeErr == nil {
+					rttMeasuredAt.Store(time.Now().Unix())
+				}
 			}()
 		}
 
-		// Handle server-pushed client revocations immediately (#07).
+		// Handle server-pushed client revocations immediately and advance ack cursor ONLY after processing (#07).
 		for _, revokedFP := range resp.RevokedClients {
 			if cleanFP, err := protocol.NormalizeFingerprint(revokedFP); err == nil {
 				if n := a.disconnectClient(cleanFP); n > 0 {
 					a.logs.Warn("bridge", "Disconnected %d active tunnel(s) for revoked client %s", n, shortID(cleanFP, 12))
 				}
 			}
+		}
+		if resp.RevokedSeq > ackRevokedSeq {
+			ackRevokedSeq = resp.RevokedSeq
 		}
 
 		if resp.Pending == nil {

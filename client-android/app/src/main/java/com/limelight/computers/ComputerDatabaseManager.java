@@ -147,7 +147,12 @@ public class ComputerDatabaseManager {
             JSONObject addresses = new JSONObject(c.getString(2));
             details.localAddress = tupleFromJson(addresses, AddressFields.LOCAL);
             details.remoteAddress = tupleFromJson(addresses, AddressFields.REMOTE);
-            details.manualAddress = tupleFromJson(addresses, AddressFields.MANUAL);
+            ComputerDetails.AddressTuple manual = tupleFromJson(addresses, AddressFields.MANUAL);
+            if (manual != null && manual.address != null &&
+                    (manual.address.startsWith("127.") || "::1".equals(manual.address) || "localhost".equalsIgnoreCase(manual.address))) {
+                manual = null; // Scrub legacy loopback manualAddress from earlier builds (#02).
+            }
+            details.manualAddress = manual;
             details.ipv6Address = tupleFromJson(addresses, AddressFields.IPv6);
         } catch (JSONException e) {
             throw new RuntimeException(e);

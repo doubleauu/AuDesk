@@ -186,32 +186,56 @@ func (s *slot) acceptOrLockPeer(address *net.UDPAddr, now time.Time) bool {
 }
 
 func (s *slot) write(data []byte) {
+	s.writeAt(data, time.Now())
+}
+
+func (s *slot) writeAt(data []byte, now time.Time) bool {
 	s.mu.Lock()
+	if s.peer.port != 0 && now.Sub(s.lastSeen) > udpPeerLockExpiry {
+		s.peer = netipEndpoint{}
+		s.mu.Unlock()
+		return false
+	}
 	address := s.peer
 	s.mu.Unlock()
-	if address.port != 0 {
+	if address.port == 0 {
+		return false
+	}
+	if s.socket != nil {
 		if _, err := s.socket.WriteToUDP(data, &net.UDPAddr{IP: address.ip, Port: address.port}); err != nil {
 			udpSendErrors.Add(1)
 		}
 	}
+	return true
 }
 
 // ServeClient binds only app-local loopback listeners for Apollo streaming.
 func ServeClient(connection *quic.Conn) error {
+	_, err := ServeClientWithCloser(connection)
+	return err
+}
+
+// ServeClientWithCloser binds the 6 app-local loopback listeners and returns an
+// idempotent synchronous closer so callers (e.g. Android bridge preemption) can
+// guarantee all 127.0.0.1 sockets are closed BEFORE returning (#14).
+func ServeClientWithCloser(connection *quic.Conn) (func(), error) {
 	ctx := connection.Context()
 	tcp := make(map[uint16]net.Listener, len(tcpPorts))
 	udp := make(map[uint16]*slot, len(udpPorts))
 	var localResources []io.Closer
+	var closeOnce sync.Once
 	closeListeners := func() {
-		for _, resource := range localResources {
-			_ = resource.Close()
-		}
+		closeOnce.Do(func() {
+			for _, resource := range localResources {
+				_ = resource.Close()
+			}
+		})
 	}
 	for _, port := range tcpPorts {
 		listener, err := net.Listen("tcp4", localAddress(port))
 		if err != nil {
 			closeListeners()
-			return err
+			return nil, err
 		}
 		localResources = append(localResources, listener)
 		tcp[port] = listener
@@ -220,7 +244,7 @@ func ServeClient(connection *quic.Conn) error {
 		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
 		if err != nil {
 			closeListeners()
-			return err
+			return nil, err
 		}
 		localResources = append(localResources, socket)
 		udp[port] = &slot{socket: socket}
@@ -275,7 +299,7 @@ func ServeClient(connection *quic.Conn) error {
 			}
 		}
 	}()
-	return nil
+	return closeListeners, nil
 }
 
 func forwardUDP(connection *quic.Conn, socket *net.UDPConn, port uint16, endpoint *slot) {

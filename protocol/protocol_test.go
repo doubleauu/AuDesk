@@ -93,7 +93,9 @@ func TestValidateHTTPSURLStrictOrigin(t *testing.T) {
 		"https://audesk.example.com/a/b",
 		"https://user:pass@audesk.example.com",
 		"https://audesk.example.com?x=1",
+		"https://audesk.example.com?",
 		"https://audesk.example.com#frag",
+		"https://audesk.example.com#",
 	} {
 		if _, err := ValidateHTTPSURL(bad); err == nil {
 			t.Fatalf("invalid origin accepted: %q", bad)
@@ -177,6 +179,12 @@ func TestRelayWireCodecAndFrameLimit(t *testing.T) {
 	gotAckID, gotAckSeq, ok := DecodeAckFrame(ack[:])
 	if !ok || gotAckID != id || gotAckSeq != 42 {
 		t.Fatal("ack decode mismatch")
+	}
+
+	closeFrame := EncodeCloseFrame(RelayRoleClient, id, 43, tok)
+	cRole, cID, cSeq, cOk := DecodeCloseHeader(closeFrame[:])
+	if !cOk || cRole != RelayRoleClient || cID != id || cSeq != 43 || !VerifyBindMAC(closeFrame[:], tok) {
+		t.Fatal("close frame codec/MAC mismatch")
 	}
 
 	buf := make([]byte, RelayDataHeaderLen+5)

@@ -54,6 +54,7 @@ type pairTicket struct {
 
 type Store struct {
 	mu              sync.RWMutex
+	closed          bool
 	dataDir         string
 	statePath       string
 	lockFile        *os.File
@@ -123,6 +124,7 @@ func Open(dataDir, envEnrollToken string) (*Store, error) {
 
 func (s *Store) Close() {
 	s.mu.Lock()
+	s.closed = true
 	lf := s.lockFile
 	s.lockFile = nil
 	s.mu.Unlock()
@@ -162,6 +164,9 @@ func (s *Store) EnrollHost(name, apolloCertSHA256 string) (*HostRecord, string, 
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil, "", errors.New("store is closed")
+	}
 
 	now := s.nowFunc().Unix()
 	var hostID string
@@ -223,6 +228,9 @@ func (s *Store) RotateHost(hostID, currentToken, newName, newApolloCertSHA256 st
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil, "", errors.New("store is closed")
+	}
 
 	existing, ok := s.hosts[hostID]
 	if !ok || !protocol.ConstantTimeSecretMatch(currentToken, existing.TokenSHA256) {
@@ -287,6 +295,9 @@ func (s *Store) CreatePairCode(hostID string, ttl time.Duration) (string, int64,
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return "", 0, nil, errors.New("store is closed")
+	}
 
 	host, ok := s.hosts[hostID]
 	if !ok {
@@ -337,6 +348,9 @@ func (s *Store) ClaimPairCode(pairCode, deviceName, clientCertPEM string) (*Host
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil, nil, errors.New("store is closed")
+	}
 
 	now := s.nowFunc().Unix()
 	s.prunePairTicketsLocked(now)
@@ -444,6 +458,25 @@ func (s *Store) ListClients(hostID string) ([]protocol.ClientSummary, error) {
 	return out, nil
 }
 
+// HasAuthorizedClient performs a fast read-locked authorization check under sessionGate (#07).
+func (s *Store) HasAuthorizedClient(hostID, clientCertSHA256 string) bool {
+	cleanFP, err := protocol.NormalizeFingerprint(clientCertSHA256)
+	if err != nil || !protocol.IsHexID(hostID, 16) {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return false
+	}
+	host, ok := s.hosts[hostID]
+	if !ok {
+		return false
+	}
+	c, ok := host.Clients[cleanFP]
+	return ok && c != nil
+}
+
 func (s *Store) RevokeClient(hostID, clientCertSHA256 string) (bool, error) {
 	cleanFP, err := protocol.NormalizeFingerprint(clientCertSHA256)
 	if err != nil {
@@ -451,6 +484,9 @@ func (s *Store) RevokeClient(hostID, clientCertSHA256 string) (bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return false, errors.New("store is closed")
+	}
 
 	host, ok := s.hosts[hostID]
 	if !ok {
@@ -485,6 +521,14 @@ func (s *Store) load() error {
 		}
 		return fmt.Errorf("read state: %w", err)
 	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		return fmt.Errorf("parse state object: %w", err)
+	}
+	hostsRaw, hasHosts := rawMap["hosts"]
+	if !hasHosts || strings.TrimSpace(string(hostsRaw)) == "null" {
+		return errors.New("corrupt state: missing hosts map")
+	}
 	var ds diskState
 	if err := json.Unmarshal(raw, &ds); err != nil {
 		return fmt.Errorf("parse state: %w", err)
@@ -493,7 +537,7 @@ func (s *Store) load() error {
 		return fmt.Errorf("unsupported state version %d (expected %d)", ds.Version, stateFormatVersion)
 	}
 	if ds.Hosts == nil {
-		ds.Hosts = make(map[string]*HostRecord)
+		return errors.New("corrupt state: nil hosts map")
 	}
 	for id, h := range ds.Hosts {
 		if h == nil {
@@ -501,6 +545,9 @@ func (s *Store) load() error {
 		}
 		if !protocol.IsHexID(id, 16) || h.HostID != id {
 			return fmt.Errorf("corrupt state: host_id mismatch for key %q", id)
+		}
+		if !protocol.IsHexID(h.TokenSHA256, 64) {
+			return fmt.Errorf("corrupt state: invalid token_sha256 for host %s", id)
 		}
 		if _, err := protocol.NormalizeFingerprint(h.ApolloCertSHA256); err != nil {
 			return fmt.Errorf("corrupt state: invalid apollo_cert_sha256 for host %s", id)
@@ -566,7 +613,9 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	if err := os.Rename(tmpPath, path); err != nil {
 		return err
 	}
-	_ = syncDir(dir)
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync parent directory: %w", err)
+	}
 	cleanup = false
 	return nil
 }

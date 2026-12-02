@@ -4,10 +4,10 @@ param(
     [string]$SdkPath = (Join-Path $env:LOCALAPPDATA 'Android\Sdk'),
     [string]$NdkVersion = '28.2.13676358',
     [string]$SigningDirectory = (Join-Path $env:LOCALAPPDATA 'ArtemisAUReleaseSigning'),
-    [string]$TransportAar = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'dist\audesk-transport-0.1.0-arm64.aar'),
+    [string]$TransportAar = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'dist\audesk-transport-0.2.0-arm64.aar'),
     [string]$OutputDirectory = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'dist'),
-    [int]$VersionCode = 75,
-    [string]$VersionSuffix = '.6',
+    [int]$VersionCode = 76,
+    [string]$VersionSuffix = '.7',
     [string]$PackageFileName
 )
 
@@ -123,18 +123,31 @@ try {
                 }
             }
 
+            # Confirm the native Go library inside the APK was built with audesk-relay-v2 (ADR2/ADK2/ADCL), rejecting stale 0.1.0 AARs.
+            $goJniEntry = $zip.GetEntry('lib/arm64-v8a/libgojni.so')
+            $jniMs = New-Object System.IO.MemoryStream
+            $jniStream = $goJniEntry.Open()
+            try { $jniStream.CopyTo($jniMs) } finally { $jniStream.Dispose() }
+            $jniText = [Text.Encoding]::GetEncoding('ISO-8859-1').GetString($jniMs.ToArray())
+            $jniMs.Dispose()
+            if (-not $jniText.Contains('audesk-relay-v2')) {
+                throw 'libgojni.so inside APK does not contain audesk-relay-v2 wire marker (stale AAR?)'
+            }
+
             $dexEntries = @($zip.Entries | Where-Object { $_.FullName -match '^classes\d*\.dex$' })
             if ($dexEntries.Count -eq 0) {
                 throw 'No classes*.dex found inside APK'
             }
-            $missingClasses = New-Object System.Collections.Generic.HashSet[string]
-            foreach ($reqClass in @(
+            $missingMarkers = New-Object System.Collections.Generic.HashSet[string]
+            foreach ($reqMarker in @(
                 'Lcom/limelight/ice/mobile/Mobile;',
                 'Lcom/limelight/ice/mobile/RelayClient;',
                 'Lcom/limelight/nvstream/ApolloRouteStore;',
-                'Lcom/limelight/nvstream/AuDeskBridgeManager;'
+                'Lcom/limelight/nvstream/AuDeskBridgeManager;',
+                'protocolVersion',
+                'audesk-relay-v2'
             )) {
-                [void]$missingClasses.Add($reqClass)
+                [void]$missingMarkers.Add($reqMarker)
             }
             foreach ($dexEntry in $dexEntries) {
                 $ms = New-Object System.IO.MemoryStream
@@ -150,23 +163,25 @@ try {
                     throw "Invalid DEX header in $($dexEntry.FullName)"
                 }
                 $dexAscii = [Text.Encoding]::GetEncoding('ISO-8859-1').GetString($dexBytes)
-                foreach ($cand in @($missingClasses)) {
+                foreach ($cand in @($missingMarkers)) {
                     if ($dexAscii.Contains($cand + "`0")) {
-                        [void]$missingClasses.Remove($cand)
+                        [void]$missingMarkers.Remove($cand)
                     }
                 }
             }
-            if ($missingClasses.Count -gt 0) {
-                throw ("Required classes missing from minified APK DEX: " + (@($missingClasses) -join ', '))
+            if ($missingMarkers.Count -gt 0) {
+                throw ("Required classes/protocol markers missing from minified APK DEX (stale AAR?): " + (@($missingMarkers) -join ', '))
             }
         } finally {
             $zip.Dispose()
         }
 
-        # Promote verified APK atomically to output directory.
+        # Promote verified APK atomically via same-volume temp file + Move-Item so prior APK is never corrupted (#36).
         New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
         $dest = Join-Path $OutputDirectory $PackageFileName
-        Copy-Item -LiteralPath $stagedApk -Destination $dest -Force
+        $destTmp = $dest + '.tmp.' + [Guid]::NewGuid().ToString('N')
+        Copy-Item -LiteralPath $stagedApk -Destination $destTmp -Force
+        Move-Item -LiteralPath $destTmp -Destination $dest -Force
 
         $hash = Get-FileHash -LiteralPath $dest -Algorithm SHA256
         Write-Host "Verified & published generic APK: $dest"

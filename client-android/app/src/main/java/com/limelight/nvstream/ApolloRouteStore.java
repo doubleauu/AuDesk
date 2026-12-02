@@ -159,6 +159,13 @@ public final class ApolloRouteStore {
             if (!isValidServerOrigin(serverUrl) || !hostId.matches("[0-9a-f]{16}") || cert == null) {
                 return null;
             }
+            String uuid = o.optString("apollo_uuid", "");
+            boolean paired = o.optBoolean("apollo_paired", false);
+            // Upgraded legacy profiles without apollo_uuid and not yet paired default to pendingPcAdd=true (#13).
+            boolean defaultPending = uuid.trim().isEmpty() && !paired;
+            boolean pendingAdd = o.has("pending_pc_add")
+                    ? o.optBoolean("pending_pc_add", defaultPending)
+                    : defaultPending;
             return new Profile(
                     serverUrl,
                     hostId,
@@ -169,9 +176,9 @@ public final class ApolloRouteStore {
                     o.optString("relay_ipv4", ""),
                     o.optString("relay_ipv6", ""),
                     o.optLong("paired_at", 0L),
-                    o.optString("apollo_uuid", ""),
-                    o.optBoolean("pending_pc_add", false),
-                    o.optBoolean("apollo_paired", false)
+                    uuid,
+                    pendingAdd,
+                    paired
             );
         }
     }
@@ -364,8 +371,9 @@ public final class ApolloRouteStore {
             if (cur == null) return;
             int nextStun = stunPort > 0 ? stunPort : cur.stunPort;
             int nextRelay = relayPort > 0 ? relayPort : cur.relayPort;
-            String nextV4 = relayIpv4 != null && !relayIpv4.trim().isEmpty() ? relayIpv4.trim() : cur.relayIpv4;
-            String nextV6 = relayIpv6 != null && !relayIpv6.trim().isEmpty() ? relayIpv6.trim() : cur.relayIpv6;
+            // Non-null strings (including "") authoritatively replace cached relay IPs so withdrawn IPv6/IPv4 addresses are cleared (#28).
+            String nextV4 = relayIpv4 != null ? relayIpv4.trim() : cur.relayIpv4;
+            String nextV6 = relayIpv6 != null ? relayIpv6.trim() : cur.relayIpv6;
             if (nextStun == cur.stunPort && nextRelay == cur.relayPort &&
                     nextV4.equals(cur.relayIpv4) && nextV6.equals(cur.relayIpv6)) {
                 return;
@@ -567,7 +575,12 @@ public final class ApolloRouteStore {
 
     public static boolean isValidServerOrigin(String raw) {
         if (raw == null) return false;
-        HttpUrl url = HttpUrl.parse(raw.trim());
+        String trimmed = raw.trim();
+        // Reject trailing empty '?' or '#' delimiters identically to Go protocol.ValidateHTTPSURL (#32).
+        if (trimmed.indexOf('?') >= 0 || trimmed.indexOf('#') >= 0) {
+            return false;
+        }
+        HttpUrl url = HttpUrl.parse(trimmed);
         if (url == null || !url.isHttps() || !url.username().isEmpty() || !url.password().isEmpty()
                 || url.query() != null || url.fragment() != null || url.host().isEmpty()) {
             return false;

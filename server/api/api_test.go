@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -443,5 +444,71 @@ func TestEndToEndEnrollPairLanRelayAndRevoke(t *testing.T) {
 	code, _, _ = doClientSignedJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/lan", clientKey, clientFP, nil, nil)
 	if code != http.StatusUnauthorized {
 		t.Fatalf("revoked client got %d, want 401", code)
+	}
+}
+
+func TestRendezvousIdleWaiterNotEvictedAndReliableRevocationAck(t *testing.T) {
+	var released []string
+	rv := NewRendezvous(func(id string) { released = append(released, id) })
+	defer rv.Close()
+
+	// P0 regression: idle Host waiting on WaitPending MUST be woken immediately when EnqueueSession runs pruneLocked!
+	waitResult := make(chan *protocol.PendingSession, 1)
+	go func() {
+		pending, _, _ := rv.WaitPending(context.Background(), "0123456789abcdef", 5*time.Second, 0)
+		waitResult <- pending
+	}()
+	// Give Host goroutine time to park on mb.notify.
+	time.Sleep(60 * time.Millisecond)
+
+	start := time.Now()
+	sessID, err := rv.EnqueueSession("0123456789abcdef", strings.Repeat("aa", 32), protocol.SessionModeRelay, nil, &protocol.RelayTicket{SessionID: "rel1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-waitResult:
+		if got == nil || got.ID != sessID {
+			t.Fatalf("expected woken pending session %s, got %+v", sessID, got)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("idle Host waiter missed notification (took %s)", elapsed)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("idle Host waiter was stranded after pruneLocked deleted its mailbox!")
+	}
+
+	// #30 regression: overflow queue eviction MUST preserve terminal "busy" status for client WaitAnswer.
+	var firstID string
+	for i := 0; i < maxSessionsPerHost+1; i++ {
+		id, err := rv.EnqueueSession("fedcba9876543210", strings.Repeat("bb", 32), protocol.SessionModeRelay, nil, &protocol.RelayTicket{SessionID: fmt.Sprintf("r-%d", i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			firstID = id
+		}
+	}
+	evictedStatus := rv.WaitAnswer(context.Background(), "fedcba9876543210", strings.Repeat("bb", 32), firstID, 200*time.Millisecond)
+	if evictedStatus.Status != "busy" {
+		t.Fatalf("expected evicted session to report 'busy', got %+v", evictedStatus)
+	}
+
+	// P1 #07 regression: revocation MUST persist across unacknowledged polls until Host sends ack_revoked.
+	fp := strings.Repeat("cc", 32)
+	rv.RevokeClient("0123456789abcdef", fp)
+	_, rev1, seq1 := rv.WaitPending(context.Background(), "0123456789abcdef", 200*time.Millisecond, 0)
+	if len(rev1) != 1 || rev1[0] != fp || seq1 == 0 {
+		t.Fatalf("first poll missing revocation: rev=%v seq=%d", rev1, seq1)
+	}
+	// Simulate dropped HTTP response: next poll repeats ack=0 and MUST still receive revocation!
+	_, rev2, seq2 := rv.WaitPending(context.Background(), "0123456789abcdef", 200*time.Millisecond, 0)
+	if len(rev2) != 1 || rev2[0] != fp || seq2 != seq1 {
+		t.Fatalf("unacked revocation was lost: rev=%v seq=%d", rev2, seq2)
+	}
+	// Now acknowledge seq1 -> revocation is cleared!
+	_, rev3, _ := rv.WaitPending(context.Background(), "0123456789abcdef", 60*time.Millisecond, seq1)
+	if len(rev3) != 0 {
+		t.Fatalf("expected revocation cleared after ack=%d, got %v", seq1, rev3)
 	}
 }

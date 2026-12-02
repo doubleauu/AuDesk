@@ -210,19 +210,25 @@ func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
 		t.Fatalf("credentials.json missing: %v", err)
 	}
 
-	// Revoking client must immediately terminate Relay forwarding AND Host active tunnels (#07)!
-	if err := agent.RevokeClient(ctx, clientFP); err != nil {
-		t.Fatalf("RevokeClient failed: %v", err)
+	// Server-side revocation (without calling local agent.RevokeClient!) must push revoked_clients
+	// over pending poll and terminate Host active tunnels AND Relay forwarding (#07)!
+	delReq, _ := http.NewRequest("DELETE", httpSrv.URL+"/api/v2/hosts/"+pubCfg.HostID+"/clients/"+clientFP, nil)
+	delReq.Header.Set("Authorization", "Bearer "+agent.Config().HostToken)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil || delResp.StatusCode != http.StatusOK {
+		t.Fatalf("server-side revoke failed: err=%v resp=%v", err, delResp)
 	}
+	delResp.Body.Close()
+
 	if active := relSrv.Stats().ActiveSessions; active != 0 {
 		t.Fatalf("expected 0 active relay sessions after revoke, got %d", active)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	for len(agent.Snapshot().ActiveTunnels) != 0 && time.Now().Before(deadline) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if tunnels := agent.Snapshot().ActiveTunnels; len(tunnels) != 0 {
-		t.Fatalf("expected 0 host active tunnels after revoke, got %+v", tunnels)
+		t.Fatalf("expected 0 host active tunnels after server-pushed revoke, got %+v", tunnels)
 	}
 	// Verify revoked client can no longer exchange datagrams through the dead tunnel.
 	_ = conn.SendDatagram([]byte("after-revoke-probe"))
@@ -230,5 +236,41 @@ func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
 	defer recvCancel()
 	if got, err := conn.ReceiveDatagram(recvCtx); err == nil {
 		t.Fatalf("expected datagram failure after revoke, got %q", string(got))
+	}
+}
+
+func TestLegacyConfigMigrationAndSecretScrub(t *testing.T) {
+	dir := t.TempDir()
+	legacyPath := filepath.Join(dir, "config.json")
+	settingsPath := filepath.Join(dir, "settings.json")
+	legacyJSON := `{"server_url":"https://audesk.example.com","host_id":"0123456789abcdef","host_name":"Upgraded-PC","host_token":"legacy-secret-token-value-123456","apollo_cert_sha256":"` + strings.Repeat("ab", 32) + `"}`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadConfig(settingsPath)
+	if err != nil {
+		t.Fatalf("LoadConfig migration failed: %v", err)
+	}
+	if !cfg.IsEnrolled() || cfg.HostID != "0123456789abcdef" || cfg.HostToken != "legacy-secret-token-value-123456" {
+		t.Fatalf("migrated config mismatch: %+v", cfg)
+	}
+	// Legacy plaintext config.json must be removed; settings.json must NOT contain host_token; secrets/credentials.json must hold it.
+	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		t.Fatalf("legacy config.json was not removed after migration")
+	}
+	sRaw, err := os.ReadFile(settingsPath)
+	if err != nil || strings.Contains(string(sRaw), "legacy-secret-token-value-123456") {
+		t.Fatalf("settings.json missing or leaked token: err=%v", err)
+	}
+	cRaw, err := os.ReadFile(CredentialsPathFor(settingsPath))
+	if err != nil || !strings.Contains(string(cRaw), "legacy-secret-token-value-123456") {
+		t.Fatalf("secrets/credentials.json missing migrated token: err=%v", err)
+	}
+
+	// Verify LogBuffer redacts JSON-quoted secrets too (#34).
+	redacted := SanitizeLogMessage(`{"host_token":"super-secret-xyz","pair_code":"abc123456"}`)
+	if strings.Contains(redacted, "super-secret-xyz") || strings.Contains(redacted, "abc123456") {
+		t.Fatalf("JSON secret not redacted: %q", redacted)
 	}
 }

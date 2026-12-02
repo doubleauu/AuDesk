@@ -32,6 +32,7 @@ type RelaySession struct {
 	run          bool
 	quic         *quic.Conn
 	selectedPath string
+	closeDone    chan struct{}
 }
 
 func NewRelaySession() (*RelaySession, error) {
@@ -169,12 +170,15 @@ func (r *RelaySession) Connect(
 	}
 
 	pathLabel := fmt.Sprintf("relay %s %s", network, udpAddr.String())
+	doneCh := make(chan struct{})
 	r.mu.Lock()
 	r.quic = connection
 	r.selectedPath = pathLabel
+	r.closeDone = doneCh
 	r.mu.Unlock()
 
 	go func() {
+		defer close(doneCh)
 		select {
 		case <-r.ctx.Done():
 			_ = connection.CloseWithError(0, "ending relay session")
@@ -182,6 +186,10 @@ func (r *RelaySession) Connect(
 		}
 		close(keepaliveDone)
 		_ = qTransport.Close()
+		// Send an authenticated ADCL frame so the VPS relay releases our quota slot immediately (#22).
+		closeSeq := r.seq.Add(1)
+		closeFrame := protocol.EncodeCloseFrame(role, sessionID, closeSeq, roleToken)
+		_, _ = udpConn.Write(closeFrame[:])
 		_ = udpConn.Close()
 	}()
 	return connection, nil
@@ -195,6 +203,15 @@ func (r *RelaySession) SelectedPath() string {
 
 func (r *RelaySession) Close() {
 	r.cancel()
+	r.mu.Lock()
+	done := r.closeDone
+	r.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(1500 * time.Millisecond):
+		}
+	}
 }
 
 type relayPacketConn struct {
@@ -222,16 +239,22 @@ func (p *relayPacketConn) bind(ctx context.Context) error {
 			deadline = ctxDeadline
 		}
 		_ = p.conn.SetReadDeadline(deadline)
-		n, err := p.conn.Read(buf[:])
-		if err != nil {
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Timeout() {
-				continue
+		for {
+			n, err := p.conn.Read(buf[:])
+			if err != nil {
+				if isMessageTooLong(err) {
+					continue
+				}
+				var netErr net.Error
+				if errors.As(err, &netErr) && netErr.Timeout() {
+					break
+				}
+				return err
 			}
-			return err
-		}
-		if id, ackSeq, ok := protocol.DecodeAckFrame(buf[:n]); ok && id == p.sessionID && ackSeq >= 1 {
-			return nil
+			// Require exact sequence match with the bind attempt just transmitted (#16).
+			if id, ackSeq, ok := protocol.DecodeAckFrame(buf[:n]); ok && id == p.sessionID && ackSeq == seqNum {
+				return nil
+			}
 		}
 	}
 }
@@ -242,6 +265,9 @@ func (p *relayPacketConn) ReadFrom(dst []byte) (int, net.Addr, error) {
 	for {
 		n, err := p.conn.Read(raw[:])
 		if err != nil {
+			if isMessageTooLong(err) {
+				continue
+			}
 			return 0, nil, err
 		}
 		if n > protocol.RelayMaxFrameLen {

@@ -5,14 +5,23 @@ package mobile
 import (
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 
 	"audesk/protocol"
 	"audesk/transport"
 )
 
+// ProtocolVersion identifies the embedded relay wire version ("audesk-relay-v2")
+// so Android clients and APK packaging checks can detect stale AAR builds.
+func ProtocolVersion() string {
+	return protocol.RelayWireVersion
+}
+
 type Client struct {
-	session *transport.ICESession
+	session     *transport.ICESession
+	mu          sync.Mutex
+	closeBridge func()
 }
 
 func NewClient(stunURL string) (*Client, error) {
@@ -51,22 +60,38 @@ func (c *Client) Connect(answer string, timeoutMillis int) (string, error) {
 		c.session.Close()
 		return "", err
 	}
-	if err = transport.ServeClient(secure); err != nil {
+	closeBridge, err := transport.ServeClientWithCloser(secure)
+	if err != nil {
 		c.session.Close()
 		return "", err
 	}
+	c.mu.Lock()
+	c.closeBridge = closeBridge
+	c.mu.Unlock()
 	if path := c.session.SelectedPath(); path != "" {
 		return path, nil
 	}
-	c.session.Close()
+	c.Close()
 	return "", errors.New("selected ICE path is no longer available")
 }
 
-func (c *Client) Close() { c.session.Close() }
+func (c *Client) Close() {
+	c.mu.Lock()
+	cb := c.closeBridge
+	c.closeBridge = nil
+	c.mu.Unlock()
+	// Synchronously release the 6 local 127.0.0.1 sockets BEFORE returning (#14).
+	if cb != nil {
+		cb()
+	}
+	c.session.Close()
+}
 
 // RelayClient connects to an Audesk VPS UDP relay with mutually pinned QUIC.
 type RelayClient struct {
-	session *transport.RelaySession
+	session     *transport.RelaySession
+	mu          sync.Mutex
+	closeBridge func()
 }
 
 func NewRelayClient() (*RelayClient, error) {
@@ -101,11 +126,24 @@ func (r *RelayClient) Connect(relayAddr, sessionIDHex, tokenHex, hostFingerprint
 		r.session.Close()
 		return "", err
 	}
-	if err = transport.ServeClient(secure); err != nil {
+	closeBridge, err := transport.ServeClientWithCloser(secure)
+	if err != nil {
 		r.session.Close()
 		return "", err
 	}
+	r.mu.Lock()
+	r.closeBridge = closeBridge
+	r.mu.Unlock()
 	return r.session.SelectedPath(), nil
 }
 
-func (r *RelayClient) Close() { r.session.Close() }
+func (r *RelayClient) Close() {
+	r.mu.Lock()
+	cb := r.closeBridge
+	r.closeBridge = nil
+	r.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	r.session.Close()
+}

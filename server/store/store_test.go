@@ -122,11 +122,23 @@ func TestStoreLifecycleRotateLockRollbackAndCorruption(t *testing.T) {
 		t.Fatal("revoked client still authorized")
 	}
 
-	// Corrupt state file (nil host record) must fail loudly instead of panicking (#39).
-	corruptDir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(corruptDir, "state.json"), []byte(`{"version":2,"hosts":{"0123456789abcdef":null}}`), 0600)
-	if badSt, err := Open(corruptDir, "1234567890123456"); err == nil {
-		badSt.Close()
-		t.Fatal("corrupt nil host state was accepted")
+	// Corrupt state file (nil host record, missing hosts key, invalid token_sha256) must fail loudly (#39).
+	for name, raw := range map[string]string{
+		"nil-host":       `{"version":2,"hosts":{"0123456789abcdef":null}}`,
+		"missing-hosts":  `{"version":2}`,
+		"bad-token-hash": `{"version":2,"hosts":{"0123456789abcdef":{"host_id":"0123456789abcdef","name":"PC","apollo_cert_sha256":"` + strings.Repeat("aa", 32) + `","token_sha256":"short"}}}`,
+	} {
+		corruptDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(corruptDir, "state.json"), []byte(raw), 0600)
+		if badSt, err := Open(corruptDir, "1234567890123456"); err == nil {
+			badSt.Close()
+			t.Fatalf("corrupt state %s was accepted", name)
+		}
+	}
+
+	// Closed store MUST reject writes after releasing its file lock (#39).
+	st2.Close()
+	if _, _, err := st2.EnrollHost("AfterClose", strings.Repeat("cc", 32)); err == nil {
+		t.Fatal("closed store allowed EnrollHost mutation")
 	}
 }

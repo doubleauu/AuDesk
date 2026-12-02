@@ -289,7 +289,10 @@ public final class ApolloRouteSelector {
                                 ApolloIceRoute.connectIceV2(profile, identity, streamSlot.cancelHandle()),
                                 RouteStep.P2P, identity, serverCertificate, clientId, hostUuid, streamSlot.cancelHandle());
                         if (result != null && result.bridge != null) {
-                            AuDeskBridgeManager.attachBridge(streamSlot, result.bridge);
+                            if (!AuDeskBridgeManager.attachBridge(streamSlot, result.bridge)) {
+                                result.bridge.close();
+                                return null;
+                            }
                             streamSlot = null; // Owned by result.bridge until Game closes it (#14).
                         }
                         return result;
@@ -302,7 +305,10 @@ public final class ApolloRouteSelector {
                                 ApolloIceRoute.connectRelayV2(profile, true, identity, streamSlot.cancelHandle()),
                                 RouteStep.RELAY_IPV6, identity, serverCertificate, clientId, hostUuid, streamSlot.cancelHandle());
                         if (result != null && result.bridge != null) {
-                            AuDeskBridgeManager.attachBridge(streamSlot, result.bridge);
+                            if (!AuDeskBridgeManager.attachBridge(streamSlot, result.bridge)) {
+                                result.bridge.close();
+                                return null;
+                            }
                             streamSlot = null;
                         }
                         return result;
@@ -313,7 +319,10 @@ public final class ApolloRouteSelector {
                                 ApolloIceRoute.connectRelayV2(profile, false, identity, streamSlot.cancelHandle()),
                                 RouteStep.RELAY_IPV4, identity, serverCertificate, clientId, hostUuid, streamSlot.cancelHandle());
                         if (result != null && result.bridge != null) {
-                            AuDeskBridgeManager.attachBridge(streamSlot, result.bridge);
+                            if (!AuDeskBridgeManager.attachBridge(streamSlot, result.bridge)) {
+                                result.bridge.close();
+                                return null;
+                            }
                             streamSlot = null;
                         }
                         return result;
@@ -442,8 +451,25 @@ public final class ApolloRouteSelector {
     private static Selection verifyIceLegacy(LimelightCryptoProvider identity, X509Certificate serverCertificate,
                                              String clientId, String hostUuid, CancelHandle cancelHandle)
             throws Exception {
-        return verifyBridgedRoute(ApolloIceRoute.connect(identity, cancelHandle),
-                RouteStep.P2P, identity, serverCertificate, clientId, hostUuid, cancelHandle);
+        // Coordinate legacy ICE stream bridge through AuDeskBridgeManager too (#14).
+        AuDeskBridgeManager.Slot streamSlot = AuDeskBridgeManager.acquireStreamSlot("legacy-ice", cancelHandle);
+        if (streamSlot == null) return null;
+        try {
+            Selection result = verifyBridgedRoute(ApolloIceRoute.connect(identity, streamSlot.cancelHandle()),
+                    RouteStep.P2P, identity, serverCertificate, clientId, hostUuid, streamSlot.cancelHandle());
+            if (result != null && result.bridge != null) {
+                if (!AuDeskBridgeManager.attachBridge(streamSlot, result.bridge)) {
+                    result.bridge.close();
+                    return null;
+                }
+                streamSlot = null;
+            }
+            return result;
+        } finally {
+            if (streamSlot != null) {
+                AuDeskBridgeManager.releaseSlot(streamSlot);
+            }
+        }
     }
 
     private static Selection verifyDirectLegacy(LimelightCryptoProvider identity, X509Certificate serverCertificate,

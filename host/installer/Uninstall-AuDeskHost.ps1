@@ -15,6 +15,25 @@ function Test-IsReparsePoint {
     return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
 }
 
+function Test-PathChainSafe {
+    param(
+        [Parameter(Mandatory = $true)][string]$RootDir,
+        [Parameter(Mandatory = $true)][string]$RelativePath
+    )
+    $rootFull = [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\', '/')
+    if (Test-IsReparsePoint -Path $rootFull) { return $false }
+    $cur = $rootFull
+    foreach ($seg in ($RelativePath -split '[\\/]+')) {
+        if ($seg -eq '' -or $seg -eq '.' -or $seg -eq '..' -or $seg.Contains(':')) { return $false }
+        $cur = Join-Path $cur $seg
+        if ((Test-Path -LiteralPath $cur) -and (Test-IsReparsePoint -Path $cur)) {
+            return $false
+        }
+    }
+    $targetFull = [System.IO.Path]::GetFullPath($cur)
+    return $targetFull.StartsWith($rootFull + '\', [System.StringComparison]::OrdinalIgnoreCase)
+}
+
 function ConvertTo-JsonArray {
     param([AllowNull()]$Items)
     if ($null -eq $Items) { return '[]' }
@@ -22,6 +41,23 @@ function ConvertTo-JsonArray {
     if ($arr.Count -eq 0) { return '[]' }
     if ($arr.Count -eq 1) { return '[' + ($arr[0] | ConvertTo-Json -Compress -Depth 6) + ']' }
     return ($arr | ConvertTo-Json -Compress -Depth 6)
+}
+
+function Test-IsAuDeskHookEntry {
+    param([AllowNull()]$Item)
+    if ($null -eq $Item) { return $false }
+    $cmdRegex = '^\s*"?[^"]*audesk-hook\.exe"?\s+(cursor\s+(small|restore)|lock\s+(cancel|pause|end))\s*$'
+    $sawCommand = $false
+    foreach ($prop in @('do', 'undo', 'pause')) {
+        $val = $Item.$prop
+        if ($null -eq $val) { continue }
+        if ($val -isnot [string] -or $val.Trim() -eq '') { continue }
+        $sawCommand = $true
+        if ($val -notmatch $cmdRegex) {
+            return $false
+        }
+    }
+    return $sawCommand
 }
 
 function Remove-AuDeskHooksFromJson {
@@ -38,15 +74,7 @@ function Remove-AuDeskHooksFromJson {
     $kept = New-Object System.Collections.Generic.List[object]
     foreach ($item in @($parsed)) {
         if ($null -eq $item) { continue }
-        $isAuDesk = $false
-        foreach ($prop in @('do', 'undo', 'pause')) {
-            $val = $item.$prop
-            if ($val -is [string] -and $val -imatch 'audesk-hook\.exe') {
-                $isAuDesk = $true
-                break
-            }
-        }
-        if ($isAuDesk) {
+        if (Test-IsAuDeskHookEntry -Item $item) {
             $result.Changed = $true
         } else {
             $kept.Add($item)
@@ -78,7 +106,7 @@ foreach ($rule in @('AuDesk-Host-ICE-UDP-Wireless', 'AuDesk-Host-ICE-UDP-Wired',
     }
 }
 
-# Symmetrically strip ONLY AuDesk-owned hook entries from Apollo sunshine.conf, preserving user hooks (#20).
+# Symmetrically strip ONLY strictly AuDesk-owned hook entries from Apollo sunshine.conf, preserving all user hooks (#20).
 if (-not $KeepApolloHooks) {
     $confPath = 'C:\Program Files\Apollo\config\sunshine.conf'
     if (Test-Path -LiteralPath $confPath -PathType Leaf) {
@@ -95,7 +123,6 @@ if (-not $KeepApolloHooks) {
                     if ($res.RemainingCount -gt 0) {
                         $outLines.Add("$key = $($res.Json)")
                     }
-                    # If no user hooks remain, drop the key cleanly.
                     continue
                 }
             }
@@ -110,7 +137,7 @@ if (-not $KeepApolloHooks) {
     }
 }
 
-# Manifest-verified file removal — NEVER blind Remove-Item -Recurse on user-supplied $InstallDir (#20).
+# Manifest-verified file removal with full path-chain reparse-point verification (#20).
 if (Test-Path -LiteralPath $InstallDir -PathType Container) {
     if (Test-IsReparsePoint -Path $InstallDir) {
         Write-Warning "Refusing to delete reparse point / symlink InstallDir: $InstallDir"
@@ -120,14 +147,14 @@ if (Test-Path -LiteralPath $InstallDir -PathType Container) {
         $filesToRemove = New-Object System.Collections.Generic.List[string]
         $manifestValid = $false
 
-        if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        if ((Test-Path -LiteralPath $manifestPath -PathType Leaf) -and -not (Test-IsReparsePoint -Path $manifestPath)) {
             try {
                 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
                 if ($manifest.product -eq 'AuDeskHost' -and $manifest.files) {
                     $manifestValid = $true
                     foreach ($rel in @($manifest.files)) {
-                        if ($rel -is [string] -and $rel.Trim() -ne '' -and $rel -notmatch '^\s*[\\/]' -and $rel -notmatch '(^|[\\/])\.\.([\\/]|$)' -and $rel -notmatch ':') {
-                            $filesToRemove.Add($rel)
+                        if ($rel -is [string] -and $rel.Trim() -ne '') {
+                            $filesToRemove.Add($rel.Trim())
                         }
                     }
                 }
@@ -142,20 +169,19 @@ if (Test-Path -LiteralPath $InstallDir -PathType Container) {
         }
 
         foreach ($rel in $filesToRemove) {
-            $target = [System.IO.Path]::GetFullPath((Join-Path $installFull $rel))
-            if (-not $target.StartsWith($installFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-                Write-Warning "Skipping path escaping InstallDir: $rel"
+            if (-not (Test-PathChainSafe -RootDir $installFull -RelativePath $rel)) {
+                Write-Warning "Skipping unsafe or symlinked path under InstallDir: $rel"
                 continue
             }
-            if ((Test-Path -LiteralPath $target -PathType Leaf) -and -not (Test-IsReparsePoint -Path $target)) {
+            $target = [System.IO.Path]::GetFullPath((Join-Path $installFull $rel))
+            if (Test-Path -LiteralPath $target -PathType Leaf) {
                 Remove-Item -Force -LiteralPath $target
             }
         }
-        if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        if ((Test-Path -LiteralPath $manifestPath -PathType Leaf) -and -not (Test-IsReparsePoint -Path $manifestPath)) {
             Remove-Item -Force -LiteralPath $manifestPath
         }
 
-        # Remove empty scripts subdir and empty InstallDir only if nothing else remains.
         $scriptsDir = Join-Path $installFull 'scripts'
         if ((Test-Path -LiteralPath $scriptsDir -PathType Container) -and -not (Test-IsReparsePoint -Path $scriptsDir)) {
             if (@(Get-ChildItem -Force -LiteralPath $scriptsDir).Count -eq 0) {
@@ -170,7 +196,7 @@ if (Test-Path -LiteralPath $InstallDir -PathType Container) {
     }
 }
 
-# Safe known-file purge of $DataDir when -PurgeConfig is explicitly requested (#20).
+# Safe known-file purge of $DataDir with full path-chain reparse check when -PurgeConfig is explicitly requested (#20).
 if ($PurgeConfig -and (Test-Path -LiteralPath $DataDir -PathType Container)) {
     if (Test-IsReparsePoint -Path $DataDir) {
         Write-Warning "Refusing to purge reparse point DataDir: $DataDir"
@@ -186,8 +212,12 @@ if ($PurgeConfig -and (Test-Path -LiteralPath $DataDir -PathType Container)) {
             'autolock-state.json'
         )
         foreach ($rel in $knownDataFiles) {
+            if (-not (Test-PathChainSafe -RootDir $dataFull -RelativePath $rel)) {
+                Write-Warning "Skipping unsafe or symlinked path under DataDir: $rel"
+                continue
+            }
             $p = Join-Path $dataFull $rel
-            if ((Test-Path -LiteralPath $p -PathType Leaf) -and -not (Test-IsReparsePoint -Path $p)) {
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
                 Remove-Item -Force -LiteralPath $p
             }
         }

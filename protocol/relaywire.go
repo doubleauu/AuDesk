@@ -10,23 +10,29 @@ import (
 )
 
 const (
+	// RelayWireVersion identifies the authenticated 61-byte monotonic-sequence
+	// relay wire format (ADR2/ADK2/ADCL/ADRD) so mixed v1/v2 builds never silently
+	// mis-parse frames.
+	RelayWireVersion = "audesk-relay-v2"
+
 	RelayRoleHost   byte = 0
 	RelayRoleClient byte = 1
 
 	RelaySessionIDLen  = 16
 	RelayTokenLen      = 16
-	RelayBindPrefixLen = 4 + 1 + RelaySessionIDLen + 8            // 29 bytes ("ADR1"+role+sid+seq)
+	RelayBindPrefixLen = 4 + 1 + RelaySessionIDLen + 8            // 29 bytes (magic+role+sid+seq)
 	RelayBindFrameLen  = RelayBindPrefixLen + sha256.Size         // 61 bytes (HMAC-SHA256 authenticated)
-	RelayAckFrameLen   = 4 + RelaySessionIDLen + 8                // 28 bytes ("ADRK"+sid+seq)
+	RelayAckFrameLen   = 4 + RelaySessionIDLen + 8                // 28 bytes ("ADK2"+sid+seq)
 	RelayDataHeaderLen = 4 + RelaySessionIDLen                    // 20 bytes ("ADRD"+sid)
 	RelayMaxPayloadLen = 1400                                     // Unified outer payload limit
 	RelayMaxFrameLen   = RelayDataHeaderLen + RelayMaxPayloadLen  // 1420 bytes
 )
 
 var (
-	RelayMagicBind = [4]byte{'A', 'D', 'R', '1'}
-	RelayMagicAck  = [4]byte{'A', 'D', 'R', 'K'}
-	RelayMagicData = [4]byte{'A', 'D', 'R', 'D'}
+	RelayMagicBind  = [4]byte{'A', 'D', 'R', '2'}
+	RelayMagicAck   = [4]byte{'A', 'D', 'K', '2'}
+	RelayMagicClose = [4]byte{'A', 'D', 'C', 'L'}
+	RelayMagicData  = [4]byte{'A', 'D', 'R', 'D'}
 )
 
 type RelaySessionID [RelaySessionIDLen]byte
@@ -58,11 +64,9 @@ func ParseRelayToken(hexStr string) (RelayToken, error) {
 	return tok, nil
 }
 
-// EncodeBindFrame produces a replay-resistant 61-byte bind frame carrying a
-// strictly increasing sequence number authenticated with HMAC-SHA256(roleToken).
-func EncodeBindFrame(role byte, id RelaySessionID, seq uint64, token RelayToken) [RelayBindFrameLen]byte {
+func encodeControlFrame(magic [4]byte, role byte, id RelaySessionID, seq uint64, token RelayToken) [RelayBindFrameLen]byte {
 	var frame [RelayBindFrameLen]byte
-	copy(frame[0:4], RelayMagicBind[:])
+	copy(frame[0:4], magic[:])
 	frame[4] = role
 	copy(frame[5:21], id[:])
 	binary.BigEndian.PutUint64(frame[21:29], seq)
@@ -72,9 +76,8 @@ func EncodeBindFrame(role byte, id RelaySessionID, seq uint64, token RelayToken)
 	return frame
 }
 
-// DecodeBindHeader parses an unverified 61-byte bind frame's routing header.
-func DecodeBindHeader(data []byte) (role byte, id RelaySessionID, seq uint64, ok bool) {
-	if len(data) != RelayBindFrameLen || !bytes.Equal(data[0:4], RelayMagicBind[:]) {
+func decodeControlHeader(data []byte, magic [4]byte) (role byte, id RelaySessionID, seq uint64, ok bool) {
+	if len(data) != RelayBindFrameLen || !bytes.Equal(data[0:4], magic[:]) {
 		return 0, id, 0, false
 	}
 	role = data[4]
@@ -86,7 +89,29 @@ func DecodeBindHeader(data []byte) (role byte, id RelaySessionID, seq uint64, ok
 	return role, id, seq, seq > 0
 }
 
-// VerifyBindMAC verifies the bind frame's HMAC-SHA256 against the expected role token.
+// EncodeBindFrame produces a replay-resistant 61-byte bind frame carrying a
+// strictly increasing sequence number authenticated with HMAC-SHA256(roleToken).
+func EncodeBindFrame(role byte, id RelaySessionID, seq uint64, token RelayToken) [RelayBindFrameLen]byte {
+	return encodeControlFrame(RelayMagicBind, role, id, seq, token)
+}
+
+// DecodeBindHeader parses an unverified 61-byte ADR2 bind frame's routing header.
+func DecodeBindHeader(data []byte) (role byte, id RelaySessionID, seq uint64, ok bool) {
+	return decodeControlHeader(data, RelayMagicBind)
+}
+
+// EncodeCloseFrame produces an authenticated 61-byte ADCL close frame so a peer
+// releasing a short-lived relay lease frees its VPS relay quota immediately (#22).
+func EncodeCloseFrame(role byte, id RelaySessionID, seq uint64, token RelayToken) [RelayBindFrameLen]byte {
+	return encodeControlFrame(RelayMagicClose, role, id, seq, token)
+}
+
+// DecodeCloseHeader parses an unverified 61-byte ADCL close frame's routing header.
+func DecodeCloseHeader(data []byte) (role byte, id RelaySessionID, seq uint64, ok bool) {
+	return decodeControlHeader(data, RelayMagicClose)
+}
+
+// VerifyBindMAC verifies a 61-byte bind or close control frame's HMAC-SHA256.
 func VerifyBindMAC(data []byte, token RelayToken) bool {
 	if len(data) != RelayBindFrameLen {
 		return false

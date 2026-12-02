@@ -22,6 +22,9 @@
 state.json
 enroll-token.txt
 config.json
+credentials.json
+secrets/credentials.json
+**/secrets/credentials.json
 
 # Frontend & IDE
 node_modules/

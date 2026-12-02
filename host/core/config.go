@@ -128,15 +128,35 @@ func LoadPublicSettings(path string) (PublicConfig, error) {
 	return pub, nil
 }
 
-// LoadConfig loads both settings.json and credentials.json (for the privileged host service).
+type legacyHostConfig struct {
+	ServerURL         string `json:"server_url"`
+	HostID            string `json:"host_id"`
+	HostName          string `json:"host_name"`
+	HostToken         string `json:"host_token"`
+	ApolloCertSHA256  string `json:"apollo_cert_sha256"`
+	STUNPort          int    `json:"stun_port"`
+	RelayPort         int    `json:"relay_port"`
+	RelayIPv4         string `json:"relay_ipv4,omitempty"`
+	RelayIPv6         string `json:"relay_ipv6,omitempty"`
+	WlanAlias         string `json:"wlan_alias,omitempty"`
+	EnableSmallCursor bool   `json:"enable_small_cursor"`
+	EnableAutoLock    bool   `json:"enable_auto_lock"`
+	AutoLockDelaySec  int    `json:"auto_lock_delay_sec"`
+}
+
+// LoadConfig loads both settings.json and secrets/credentials.json (for the privileged host service).
+// On upgrade from legacy single-file config.json, it transparently migrates host_token into
+// secrets/credentials.json + settings.json and scrubs/removes the legacy plaintext token (#35).
 func LoadConfig(path string) (HostConfig, error) {
 	cfg := DefaultHostConfig()
+	settingsExists := false
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return cfg, err
 		}
 	} else {
+		settingsExists = true
 		raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			return DefaultHostConfig(), err
@@ -157,6 +177,40 @@ func LoadConfig(path string) (HostConfig, error) {
 	} else if !errors.Is(cerr, os.ErrNotExist) {
 		return DefaultHostConfig(), cerr
 	}
+
+	// Transparent one-time upgrade migration from legacy config.json -> settings.json + secrets/credentials.json (#35).
+	if !cfg.IsEnrolled() && !settingsExists {
+		legacyPath := filepath.Join(filepath.Dir(path), "config.json")
+		if legacyPath != path {
+			if lraw, lerr := os.ReadFile(legacyPath); lerr == nil {
+				lraw = bytes.TrimPrefix(lraw, []byte{0xef, 0xbb, 0xbf})
+				var legacy legacyHostConfig
+				if json.Unmarshal(lraw, &legacy) == nil && legacy.HostToken != "" && protocol.IsHexID(legacy.HostID, 16) && legacy.ServerURL != "" {
+					migrated := DefaultHostConfig()
+					migrated.ServerURL = legacy.ServerURL
+					migrated.HostID = legacy.HostID
+					migrated.HostName = legacy.HostName
+					migrated.HostToken = legacy.HostToken
+					migrated.ApolloCertSHA256 = legacy.ApolloCertSHA256
+					migrated.STUNPort = legacy.STUNPort
+					migrated.RelayPort = legacy.RelayPort
+					migrated.RelayIPv4 = legacy.RelayIPv4
+					migrated.RelayIPv6 = legacy.RelayIPv6
+					migrated.WlanAlias = legacy.WlanAlias
+					migrated.EnableSmallCursor = legacy.EnableSmallCursor
+					migrated.EnableAutoLock = legacy.EnableAutoLock
+					migrated.AutoLockDelaySec = legacy.AutoLockDelaySec
+					normalizeDefaults(&migrated)
+					if saveErr := SaveConfig(path, migrated); saveErr == nil {
+						// Scrub & remove legacy config.json so plaintext host_token does not linger on disk.
+						_ = os.Remove(legacyPath)
+						return migrated, nil
+					}
+					return migrated, nil
+				}
+			}
+		}
+	}
 	return cfg, nil
 }
 
@@ -165,9 +219,18 @@ func SaveConfig(path string, cfg HostConfig) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	// Persist secret credentials separately BEFORE updating public settings.
+	credsPath := CredentialsPathFor(path)
+	var prevCreds []byte
+	var hadPrevCreds bool
+	wroteCreds := false
+
+	// Persist secret credentials separately BEFORE updating public settings,
+	// with automatic rollback of credentials.json if settings.json write fails (#18, #35).
 	if cfg.HostToken != "" && cfg.HostID != "" {
-		credsPath := CredentialsPathFor(path)
+		if old, err := os.ReadFile(credsPath); err == nil {
+			prevCreds = old
+			hadPrevCreds = true
+		}
 		if err := os.MkdirAll(filepath.Dir(credsPath), 0700); err != nil {
 			return err
 		}
@@ -181,12 +244,30 @@ func SaveConfig(path string, cfg HostConfig) error {
 		if err := atomicWriteFile(credsPath, credsRaw, 0600); err != nil {
 			return err
 		}
+		wroteCreds = true
 	}
 	encoded, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
+		if wroteCreds {
+			rollbackCreds(credsPath, hadPrevCreds, prevCreds)
+		}
 		return err
 	}
-	return atomicWriteFile(path, encoded, 0644)
+	if err := atomicWriteFile(path, encoded, 0644); err != nil {
+		if wroteCreds {
+			rollbackCreds(credsPath, hadPrevCreds, prevCreds)
+		}
+		return err
+	}
+	return nil
+}
+
+func rollbackCreds(credsPath string, hadPrev bool, prev []byte) {
+	if hadPrev {
+		_ = atomicWriteFile(credsPath, prev, 0600)
+	} else {
+		_ = os.Remove(credsPath)
+	}
 }
 
 func normalizeDefaults(cfg *HostConfig) {

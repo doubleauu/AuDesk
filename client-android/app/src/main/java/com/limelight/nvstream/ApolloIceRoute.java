@@ -184,6 +184,11 @@ public final class ApolloIceRoute implements AutoCloseable {
         String routeLabel = preferIpv6 ? LABEL_RELAY_IPV6 : LABEL_RELAY_IPV4;
         try {
             Class<?> bindings = Class.forName(MOBILE_CLASS);
+            // Verify embedded AAR implements audesk-relay-v2 (ADR2/ADK2/ADCL) rather than a stale 0.1.0 AAR.
+            String wireVer = (String) bindings.getMethod("protocolVersion").invoke(null);
+            if (!"audesk-relay-v2".equals(wireVer)) {
+                throw new IOException("Incompatible AuDesk transport AAR protocolVersion: " + wireVer);
+            }
             Method factory = bindings.getMethod("newRelayClient");
             ApolloRouteSelector.checkCancelled(cancelHandle);
             bridge = new ApolloIceRoute(factory.invoke(null), routeLabel);

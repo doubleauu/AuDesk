@@ -164,6 +164,7 @@ type PendingSession struct {
 type PendingSessionResponse struct {
 	Pending        *PendingSession `json:"pending"`
 	RevokedClients []string        `json:"revoked_clients,omitempty"`
+	RevokedSeq     uint64          `json:"revoked_seq,omitempty"`
 }
 
 type SessionRejectRequest struct {
@@ -256,11 +257,14 @@ func ParsePairURI(raw string) (PairURI, error) {
 
 func ValidateHTTPSURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
+	if strings.ContainsAny(trimmed, "?#") {
+		return "", errors.New("server URL must not contain query or fragment delimiters")
+	}
 	u, err := url.Parse(trimmed)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
 		return "", errors.New("server URL must be a clean https:// origin")
 	}
-	if u.Path != "" && u.Path != "/" {
+	if (u.Path != "" && u.Path != "/") || (u.RawPath != "" && u.RawPath != "/") {
 		return "", errors.New("server URL must be a root https:// origin without a path prefix")
 	}
 	return strings.TrimRight(trimmed, "/"), nil

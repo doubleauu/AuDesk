@@ -603,7 +603,22 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
                                 managerBinder.getUniqueId(), computer.serverCert, crypto);
                     }
 
-                    if (httpConn.getPairState() == PairState.PAIRED) {
+                    boolean pinnedCertMatches = false;
+                    if (computer.serverCert != null) {
+                        if (auDeskProfile == null) {
+                            pinnedCertMatches = true;
+                        } else {
+                            try {
+                                String curFp = ApolloRouteStore.certificateSha256(computer.serverCert);
+                                pinnedCertMatches = auDeskProfile.apolloCertSha256.equalsIgnoreCase(curFp);
+                            } catch (Exception ignored) {
+                                pinnedCertMatches = false;
+                            }
+                        }
+                    }
+
+                    // Never trust plaintext HTTP PairStatus=1 shortcut unless host cert is already pinned & matches QR (#12)!
+                    if (pinnedCertMatches && httpConn.getPairState() == PairState.PAIRED) {
                         // Don't display any toast, but open the app list
                         message = null;
                         success = true;
@@ -653,30 +668,32 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
                             message = getResources().getString(R.string.pair_already_in_progress);
                         }
                         else if (pairState == PairState.PAIRED) {
-                            // Just navigate to the app view without displaying a toast
-                            message = null;
-                            success = true;
-
                             boolean usedBridge = lease != null && lease.isBridged();
                             java.security.cert.X509Certificate pairedCert = pm.getPairedCert();
-                            computer.serverCert = pairedCert;
-                            computer.pairState = PairState.PAIRED;
-                            computer.state = ComputerDetails.State.ONLINE;
-                            if (usedBridge) {
-                                computer.viaAuDeskBridge = true;
-                                computer.activeAddress = null;
-                            }
-
-                            // Persist pinned certificate & PAIRED state to SQLite immediately (#01)
-                            managerBinder.commitPairedComputer(computer.uuid, pairedCert, usedBridge);
-
-                            if (auDeskProfile != null) {
-                                ApolloRouteStore.markApolloPaired(PcView.this, auDeskProfile.apolloCertSha256, computer.uuid);
-                                if (usedBridge) {
-                                    AuDeskBridgeManager.recordRemoteOnline(auDeskProfile.apolloCertSha256, computer);
-                                }
+                            // Persist pinned certificate & PAIRED state to SQLite BEFORE declaring success (#01).
+                            boolean committed = managerBinder.commitPairedComputer(computer.uuid, pairedCert, usedBridge);
+                            if (!committed) {
+                                message = getResources().getString(R.string.pair_fail);
                             } else {
-                                managerBinder.invalidateStateForComputer(computer.uuid);
+                                message = null;
+                                success = true;
+
+                                computer.serverCert = pairedCert;
+                                computer.pairState = PairState.PAIRED;
+                                computer.state = ComputerDetails.State.ONLINE;
+                                if (usedBridge) {
+                                    computer.viaAuDeskBridge = true;
+                                    computer.activeAddress = null;
+                                }
+
+                                if (auDeskProfile != null) {
+                                    ApolloRouteStore.markApolloPaired(PcView.this, auDeskProfile.apolloCertSha256, computer.uuid);
+                                    if (usedBridge) {
+                                        AuDeskBridgeManager.recordRemoteOnline(auDeskProfile.apolloCertSha256, computer);
+                                    }
+                                } else {
+                                    managerBinder.invalidateStateForComputer(computer.uuid);
+                                }
                             }
                         }
                         else {

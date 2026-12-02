@@ -113,6 +113,7 @@ type trayIcon struct {
 	onShow            func()
 	onRec             func()
 	onQuit            func()
+	onLost            func()
 	stopped           bool
 	readyCh           chan bool
 	readyOnce         sync.Once
@@ -123,11 +124,12 @@ var (
 	activeTray   *trayIcon
 )
 
-func startTray(onShow, onRecover, onQuit func()) *trayIcon {
+func startTray(onShow, onRecover, onQuit, onLost func()) *trayIcon {
 	t := &trayIcon{
 		onShow:  onShow,
 		onRec:   onRecover,
 		onQuit:  onQuit,
+		onLost:  onLost,
 		readyCh: make(chan bool, 1),
 	}
 	activeTrayMu.Lock()
@@ -172,9 +174,13 @@ func (t *trayIcon) readdIcon() {
 	t.mu.Lock()
 	nid := t.nid
 	stopped := t.stopped
+	onLost := t.onLost
 	t.mu.Unlock()
 	if !stopped && nid.Hwnd != 0 {
-		_, _, _ = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+		added, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+		if added == 0 && onLost != nil {
+			go onLost()
+		}
 	}
 }
 

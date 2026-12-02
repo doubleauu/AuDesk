@@ -135,6 +135,9 @@ public class ServerHelper {
             gameIntent = new Intent(displayContext, Game.class);
             gameIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         }
+        if (address == null) {
+            throw new IllegalStateException("Cannot start Game without a resolved host address");
+        }
         if(gameIntent == null) gameIntent = new Intent(parent, Game.class);
         gameIntent.putExtra(Game.EXTRA_HOST, address.address);
         if (iceTicket != null) gameIntent.putExtra(Game.EXTRA_ICE_TICKET, iceTicket);
@@ -181,33 +184,72 @@ public class ServerHelper {
             ComputerManagerService.ComputerManagerBinder managerBinder,
             boolean withVDisplay
     ) {
+        doStart(parent, app, computer, managerBinder, withVDisplay, null);
+    }
+
+    @MainThread
+    @RequiresApi(api = Build.VERSION_CODES.O)
+    public static void doStart(
+            Activity parent,
+            NvApp app,
+            ComputerDetails computer,
+            ComputerManagerService.ComputerManagerBinder managerBinder,
+            boolean withVDisplay,
+            Runnable onComplete
+    ) {
+        doStartWithUniqueId(parent, app, computer, managerBinder.getUniqueId(), withVDisplay, onComplete);
+    }
+
+    @MainThread
+    @RequiresApi(api = Build.VERSION_CODES.O)
+    public static void doStartWithUniqueId(
+            Activity parent,
+            NvApp app,
+            ComputerDetails computer,
+            String uniqueId,
+            boolean withVDisplay,
+            Runnable onComplete
+    ) {
         boolean originalRouteAvailable = computer.state != ComputerDetails.State.OFFLINE &&
                 computer.activeAddress != null &&
                 !computer.viaAuDeskBridge &&
                 !AuDeskBridgeManager.isLoopbackAddress(computer.activeAddress);
         if (!ApolloRouteSelector.appliesTo(computer.serverCert)) {
             if (originalRouteAvailable) {
-                parent.startActivity(createStartIntent(parent, app, computer, managerBinder, withVDisplay));
+                parent.startActivity(createStartIntent(parent, app, computer, uniqueId, withVDisplay,
+                        computer.activeAddress, computer.httpsPort, null));
             } else {
                 Toast.makeText(parent, parent.getString(R.string.pair_pc_offline), Toast.LENGTH_SHORT).show();
             }
+            if (onComplete != null) onComplete.run();
             return;
         }
 
-        if (parent.isFinishing() || parent.isDestroyed()) return;
+        if (parent.isFinishing() || parent.isDestroyed()) {
+            if (onComplete != null) onComplete.run();
+            return;
+        }
         PreferenceConfiguration prefConfig = PreferenceConfiguration.readPreferences(parent);
         RouteMode routeMode = RouteMode.fromPreference(prefConfig.apolloRouteMode);
         boolean routeFallback = prefConfig.apolloRouteFallback;
         // Capture the existing launch information instead of updating the saved computer.
         ComputerDetails target = new ComputerDetails(computer);
-        String uniqueId = managerBinder.getUniqueId();
         Context applicationContext = parent.getApplicationContext();
         PendingRouteLaunch launch = new PendingRouteLaunch(parent);
         ProgressDialog dialog = launch.dialog;
         ApolloRouteSelector.CancelHandle cancelHandle = launch.cancelHandle;
+        Runnable notifyDone = () -> {
+            if (onComplete != null) onComplete.run();
+        };
         dialog.setButton(ProgressDialog.BUTTON_NEGATIVE, parent.getText(android.R.string.cancel),
-                (d, which) -> cancelLaunch(parent, launch));
-        dialog.setOnCancelListener(ignored -> cancelLaunch(parent, launch));
+                (d, which) -> {
+                    cancelLaunch(parent, launch);
+                    notifyDone.run();
+                });
+        dialog.setOnCancelListener(ignored -> {
+            cancelLaunch(parent, launch);
+            notifyDone.run();
+        });
         synchronized (pendingRouteLaunches) {
             if (pendingRouteLaunches.containsKey(parent)) return;
             pendingRouteLaunches.put(parent, launch);
@@ -253,6 +295,7 @@ public class ServerHelper {
                         !((LifecycleOwner) parent).getLifecycle().getCurrentState()
                                 .isAtLeast(Lifecycle.State.RESUMED))) {
                     if (bridge != null) bridge.close();
+                    notifyDone.run();
                     return;
                 }
                 if (route == null && !canFallbackToOriginalAddress(routeMode, routeFallback, originalRouteAvailable)) {
@@ -261,6 +304,7 @@ public class ServerHelper {
                                     parent.getString(routeStepLabel(RouteStep.valueOf(routeMode.name()))))
                             : parent.getString(R.string.pair_pc_offline);
                     Toast.makeText(parent, message, Toast.LENGTH_SHORT).show();
+                    notifyDone.run();
                     return;
                 }
                 ComputerDetails.AddressTuple address = route != null ? route.address : target.activeAddress;
@@ -277,6 +321,7 @@ public class ServerHelper {
                 try {
                     parent.startActivity(createStartIntent(parent, app, target, uniqueId, withVDisplay,
                             address, httpsPort, iceTicket));
+                    notifyDone.run();
                 } catch (RuntimeException error) {
                     ApolloIceRoute parked = ApolloIceRoute.take(iceTicket);
                     if (parked != null) parked.close();

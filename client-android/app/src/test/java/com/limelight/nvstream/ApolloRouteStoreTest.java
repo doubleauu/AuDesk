@@ -82,6 +82,8 @@ public class ApolloRouteStoreTest {
                 "audesk://pair?v=2&server=https://audesk.example.com&host=0123456789abcdef&cert=" + cert + "&code=short"
         };
         assertFalse(ApolloRouteStore.isValidServerOrigin("https://audesk.example.com/subpath"));
+        assertFalse(ApolloRouteStore.isValidServerOrigin("https://audesk.example.com?"));
+        assertFalse(ApolloRouteStore.isValidServerOrigin("https://audesk.example.com#"));
         assertTrue(ApolloRouteStore.isValidServerOrigin("https://audesk.example.com/"));
         assertTrue(ApolloRouteStore.isValidServerOrigin("https://audesk.example.com"));
         for (String bad : badInputs) {
@@ -123,7 +125,7 @@ public class ApolloRouteStoreTest {
         assertEquals("[2001:db8::10]:3479", found.getRelayTarget(true));
         assertEquals("203.0.113.10:3479", found.getRelayTarget(false));
 
-        // Dynamic relay endpoint update persists cleanly.
+        // Dynamic relay endpoint update persists cleanly AND empty string clears withdrawn IPv6 (#28).
         ApolloRouteStore.updateRelayEndpoints(fp, 3488, 3489, "203.0.113.99", "2001:db8::99");
         ApolloRouteStore.clearCacheForTest();
         Profile refreshed = ApolloRouteStore.findByCert(cert);
@@ -131,6 +133,23 @@ public class ApolloRouteStoreTest {
         assertEquals("stun:vps1.example.com:3488", refreshed.getStunUrl());
         assertEquals("[2001:db8::99]:3489", refreshed.getRelayTarget(true));
         assertEquals("203.0.113.99:3489", refreshed.getRelayTarget(false));
+
+        ApolloRouteStore.updateRelayEndpoints(fp, 3488, 3489, "203.0.113.99", "");
+        ApolloRouteStore.clearCacheForTest();
+        Profile clearedV6 = ApolloRouteStore.findByCert(cert);
+        assertNotNull(clearedV6);
+        assertFalse("Withdrawn relay_ipv6 must be cleared (#28)", clearedV6.hasRelay(true));
+        assertNull(clearedV6.getRelayTarget(true));
+
+        // Legacy profile JSON missing pending_pc_add & apollo_uuid defaults to pendingPcAdd=true (#13).
+        JSONObject legacyJson = new JSONObject();
+        legacyJson.put("server_url", "https://vps3.example.com");
+        legacyJson.put("host_id", "1122334455667788");
+        legacyJson.put("host_name", "Legacy-PC");
+        legacyJson.put("apollo_cert_sha256", repeatHex("ee", 32));
+        Profile parsedLegacy = Profile.fromJson(legacyJson);
+        assertNotNull(parsedLegacy);
+        assertTrue("Upgraded legacy profile without apollo_uuid must default to pendingPcAdd=true", parsedLegacy.pendingPcAdd);
 
         assertTrue(ApolloRouteStore.removeProfile(context, fp));
         assertFalse(ApolloRouteSelector.appliesTo(cert));
@@ -254,10 +273,8 @@ public class ApolloRouteStoreTest {
     public void crossLanguageJavaSignedRequestsVerifiedByRealGoServer() throws Exception {
         java.io.File repoRoot = locateMonorepoRoot();
         java.io.File goExe = locateGoExecutable(repoRoot);
-        if (repoRoot == null || goExe == null) {
-            // Skip cleanly only if run outside monorepo / without Go toolchain.
-            return;
-        }
+        org.junit.Assume.assumeTrue("Go toolchain and AuDesk monorepo required for cross-language test",
+                repoRoot != null && goExe != null);
 
         int httpPort = findFreeTcpPort();
         int stunPort = findFreeUdpPort();

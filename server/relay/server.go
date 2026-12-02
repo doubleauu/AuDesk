@@ -267,6 +267,10 @@ func (s *Server) serve(conn *net.UDPConn) {
 		}
 		if role, id, seq, ok := protocol.DecodeBindHeader(data); ok {
 			s.handleBind(conn, peer, role, id, seq, data)
+			continue
+		}
+		if role, id, seq, ok := protocol.DecodeCloseHeader(data); ok {
+			s.handleClose(role, id, seq, data)
 		}
 	}
 }
@@ -342,6 +346,43 @@ func (s *Server) handleBind(srcConn *net.UDPConn, srcAddr *net.UDPAddr, role byt
 
 	ack := protocol.EncodeAckFrame(id, seq)
 	_, _ = srcConn.WriteToUDP(ack[:], srcAddr)
+}
+
+// handleClose processes an authenticated ADCL close frame so a peer tearing down
+// a short-lived relay lease frees its per-client/per-host quota immediately (#22).
+func (s *Server) handleClose(role byte, id protocol.RelaySessionID, seq uint64, frame []byte) {
+	s.mu.RLock()
+	sess := s.sessions[id]
+	s.mu.RUnlock()
+	if sess == nil {
+		return
+	}
+	expected := sess.hostToken
+	if role == protocol.RelayRoleClient {
+		expected = sess.clientToken
+	}
+	if !protocol.VerifyBindMAC(frame, expected) {
+		return
+	}
+	sess.mu.Lock()
+	if role == protocol.RelayRoleHost {
+		if seq <= sess.hostLastSeq {
+			sess.mu.Unlock()
+			return
+		}
+		sess.hostLastSeq = seq
+	} else {
+		if seq <= sess.clientLastSeq {
+			sess.mu.Unlock()
+			return
+		}
+		sess.clientLastSeq = seq
+	}
+	sess.mu.Unlock()
+
+	s.mu.Lock()
+	delete(s.sessions, id)
+	s.mu.Unlock()
 }
 
 func (s *Server) gcLoop() {

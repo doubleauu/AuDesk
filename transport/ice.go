@@ -35,6 +35,7 @@ type ICESession struct {
 	mu          sync.Mutex
 	quic        *quic.Conn
 	run         bool
+	closeDone   chan struct{}
 }
 
 func NewICESession(stunURL string, allowLoopback bool) (*ICESession, error) {
@@ -205,7 +206,13 @@ func (s *ICESession) Connect(remote Description, offerer bool, timeout time.Dura
 	if err != nil {
 		return nil, err
 	}
+	doneCh := make(chan struct{})
+	s.mu.Lock()
+	s.quic = connection
+	s.closeDone = doneCh
+	s.mu.Unlock()
 	go func() {
+		defer close(doneCh)
 		select {
 		case <-s.ctx.Done():
 			connection.CloseWithError(0, "ending ICE session")
@@ -214,9 +221,6 @@ func (s *ICESession) Connect(remote Description, offerer bool, timeout time.Dura
 		qTransport.Close()
 		s.agent.Close()
 	}()
-	s.mu.Lock()
-	s.quic = connection
-	s.mu.Unlock()
 	return connection, nil
 }
 
@@ -233,9 +237,17 @@ func (s *ICESession) Close() {
 	s.cancel()
 	s.mu.Lock()
 	connection := s.quic
+	done := s.closeDone
 	s.mu.Unlock()
 	if connection == nil {
 		s.agent.Close()
+		return
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(1500 * time.Millisecond):
+		}
 	}
 }
 

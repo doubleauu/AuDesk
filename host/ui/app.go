@@ -59,6 +59,11 @@ func (a *App) startup(ctx context.Context) {
 		func() { a.ShowWindow() },
 		func() { _ = a.RecoverDisplay() },
 		func() { a.QuitApp() },
+		func() {
+			// Explorer restart failed to re-add tray icon -> restore window so app stays reachable (#41).
+			a.trayActive.Store(false)
+			a.ShowWindow()
+		},
 	)
 	if a.tray.WaitReady(2 * time.Second) {
 		a.trayActive.Store(true)

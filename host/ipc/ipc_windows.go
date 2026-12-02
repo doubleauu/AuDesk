@@ -21,12 +21,13 @@ import (
 	"audesk/protocol"
 
 	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
 )
 
 const (
 	DefaultPipeName = `\\.\pipe\audesk-host-ipc`
 	// Default elevated SDDL grants access strictly to SYSTEM + Built-in Administrators (#05).
-	// Never grants broad Interactive Users (IU); an optional single owner SID may be appended.
+	// Never grants broad Interactive Users (IU); an optional single verified user SID may be appended.
 	adminOnlyPipeSDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 )
 
@@ -34,10 +35,18 @@ var validUserSID = regexp.MustCompile(`^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$`)
 
 func BuildPipeSDDL(operatorSID string) string {
 	sid := strings.TrimSpace(operatorSID)
-	if validUserSID.MatchString(sid) {
-		return adminOnlyPipeSDDL + "(A;;GA;;;" + sid + ")"
+	if !validUserSID.MatchString(sid) {
+		return adminOnlyPipeSDDL
 	}
-	return adminOnlyPipeSDDL
+	winSID, err := windows.StringToSid(sid)
+	if err != nil {
+		return adminOnlyPipeSDDL
+	}
+	// Verify via LSA that the SID actually belongs to a single user account (not a group/alias, #05).
+	if _, _, accType, err := winSID.LookupAccount(""); err != nil || accType != windows.SidTypeUser {
+		return adminOnlyPipeSDDL
+	}
+	return adminOnlyPipeSDDL + "(A;;GA;;;" + sid + ")"
 }
 
 type StatusPayload struct {

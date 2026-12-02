@@ -153,3 +153,52 @@ func recvData(t *testing.T, conn *net.UDPConn, sid protocol.RelaySessionID) []by
 	}
 	return append([]byte(nil), payload...)
 }
+
+func TestRelayAuthenticatedCloseFreesQuotaImmediately(t *testing.T) {
+	srv, err := Start(0, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	sidHex, _, clientTokHex, err := srv.AllocateFor("host1", "client1", 60*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid, _ := protocol.ParseRelaySessionID(sidHex)
+	cliTok, _ := protocol.ParseRelayToken(clientTokHex)
+
+	conn, err := net.DialUDP("udp4", nil, srv.Addr4())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Bind with seq=1, then send forged close (must ignore), then valid ADCL close with seq=2.
+	bind := protocol.EncodeBindFrame(protocol.RelayRoleClient, sid, 1, cliTok)
+	_, _ = conn.Write(bind[:])
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 64)
+	if _, err := conn.Read(buf); err != nil {
+		t.Fatalf("bind ack failed: %v", err)
+	}
+
+	badTok := cliTok
+	badTok[0] ^= 0xff
+	forgedClose := protocol.EncodeCloseFrame(protocol.RelayRoleClient, sid, 2, badTok)
+	_, _ = conn.Write(forgedClose[:])
+	time.Sleep(40 * time.Millisecond)
+	if srv.Stats().ActiveSessions != 1 {
+		t.Fatalf("forged ADCL close dropped session!")
+	}
+
+	validClose := protocol.EncodeCloseFrame(protocol.RelayRoleClient, sid, 2, cliTok)
+	_, _ = conn.Write(validClose[:])
+	deadline := time.Now().Add(time.Second)
+	for srv.Stats().ActiveSessions != 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if srv.Stats().ActiveSessions != 0 {
+		t.Fatalf("valid ADCL close did not release quota immediately: active=%d", srv.Stats().ActiveSessions)
+	}
+}

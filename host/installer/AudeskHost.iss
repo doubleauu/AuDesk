@@ -3,7 +3,7 @@
 ; before compiling with ISCC.exe to produce an all-in-one AudeskHost-Setup.exe.
 
 #define MyAppName "AuDesk Host"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "AuDesk"
 
 [Setup]
@@ -62,10 +62,12 @@ end;
 
 procedure RunAuDeskHostInstaller;
 var
-  ScriptPath, StageDir, AppDir, Params, UninstallParams: String;
+  ScriptPath, StageDir, AppDir, Params, UninstallParams, ErrMsg: String;
   ResultCode, CleanupCode: Integer;
+  IsUpgrade: Boolean;
 begin
   HostInstallSucceeded := False;
+  IsUpgrade := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\AuDeskHostService');
   ScriptPath := ExpandConstant('{app}\scripts\Install-AuDeskHost.ps1');
   StageDir := ExpandConstant('{tmp}\audesk-stage');
   AppDir := ExpandConstant('{app}');
@@ -81,9 +83,29 @@ begin
 
   if ResultCode <> 0 then
   begin
+    // P0 #03 FIX: NEVER run Uninstall-AuDeskHost.ps1 on an upgrade failure OR on a zero-mutation
+    // preflight exit (exit code 10 = active Apollo stream, 11 = preflight error). Only roll back
+    // partial state if a brand-new fresh install failed AFTER starting system mutations.
+    if ResultCode = 10 then
+    begin
+      RaiseException('检测到当前正在进行 Apollo 串流（或无法确认串流空闲），已中止安装/升级并保持原有环境不变。请断开串流后重试。');
+    end;
+    if ResultCode = 11 then
+    begin
+      RaiseException('安装前预检未通过（退出码 11），未修改系统服务或现有配置。');
+    end;
+    if IsUpgrade then
+    begin
+      RaiseException('AuDesk Host 升级失败（PowerShell 退出码 ' + IntToStr(ResultCode) + '），已保留现有服务与配置，未执行卸载。');
+    end;
+
     UninstallParams := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\scripts\Uninstall-AuDeskHost.ps1') + '" -InstallDir "' + AppDir + '"';
-    Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), UninstallParams, '', SW_HIDE, ewWaitUntilTerminated, CleanupCode);
-    RaiseException('AuDesk Host 服务安装或启动失败 (PowerShell 退出码 ' + IntToStr(ResultCode) + ')。请确认当前未处于 Apollo 串流中后重试。');
+    ErrMsg := 'AuDesk Host 全新安装失败（PowerShell 退出码 ' + IntToStr(ResultCode) + '）。';
+    if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), UninstallParams, '', SW_HIDE, ewWaitUntilTerminated, CleanupCode) or (CleanupCode <> 0) then
+    begin
+      ErrMsg := ErrMsg + ' 自动清理回滚未完全成功（退出码 ' + IntToStr(CleanupCode) + '），请手工检查服务与防火墙规则。';
+    end;
+    RaiseException(ErrMsg);
   end;
 
   HostInstallSucceeded := True;

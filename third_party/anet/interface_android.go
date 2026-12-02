@@ -163,6 +163,9 @@ loop:
 		case syscall.NLMSG_DONE:
 			break loop
 		case syscall.RTM_NEWADDR:
+			if len(m.Data) < syscall.SizeofIfAddrmsg {
+				continue
+			}
 			ifam := (*syscall.IfAddrmsg)(unsafe.Pointer(&m.Data[0]))
 			if _, ok := im[ifam.Index]; ok {
 				continue

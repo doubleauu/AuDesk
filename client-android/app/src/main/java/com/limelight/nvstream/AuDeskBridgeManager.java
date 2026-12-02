@@ -140,6 +140,16 @@ public final class AuDeskBridgeManager {
             return bridge != null;
         }
 
+        /** Returns false if this lease was closed or preempted by a higher-priority caller (#14). */
+        public boolean isValid() {
+            if (closed.get()) return false;
+            if (slot != null) {
+                if (slot.preempted || slot.released) return false;
+                if (bridge != null && bridge.isClosed()) return false;
+            }
+            return true;
+        }
+
         @Override
         public void close() {
             if (!closed.compareAndSet(false, true)) return;
@@ -236,7 +246,11 @@ public final class AuDeskBridgeManager {
                 releaseSlot(slot);
                 return null;
             }
-            attachBridge(slot, bridge);
+            if (!attachBridge(slot, bridge)) {
+                bridge.close();
+                releaseSlot(slot);
+                return null;
+            }
             return new Lease(
                     new ComputerDetails.AddressTuple("127.0.0.1", NvHTTP.DEFAULT_HTTP_PORT),
                     DEFAULT_HTTPS_PORT,
@@ -257,9 +271,12 @@ public final class AuDeskBridgeManager {
         return acquireSlot(Priority.STREAM, hostKey, externalCancel);
     }
 
-    /** Binds an established ApolloIceRoute to its reserved Slot so closing the route releases the slot. */
-    public static void attachBridge(Slot slot, ApolloIceRoute bridge) {
-        if (slot == null || bridge == null) return;
+    /**
+     * Binds an established ApolloIceRoute to its reserved Slot so closing the route releases the slot.
+     * Returns false (and closes bridge) if the slot was already preempted or released (#14).
+     */
+    public static boolean attachBridge(Slot slot, ApolloIceRoute bridge) {
+        if (slot == null || bridge == null) return false;
         boolean shouldCloseNow;
         synchronized (LOCK) {
             shouldCloseNow = slot.released || slot.preempted || activeSlot != slot;
@@ -269,9 +286,10 @@ public final class AuDeskBridgeManager {
         }
         if (shouldCloseNow) {
             bridge.close();
-            return;
+            return false;
         }
         bridge.setOnCloseCallback(() -> releaseSlot(slot));
+        return true;
     }
 
     public static void releaseSlot(Slot slot) {
@@ -343,13 +361,9 @@ public final class AuDeskBridgeManager {
                         }
                         long rem = preemptDeadline - System.currentTimeMillis();
                         if (rem <= 0) {
-                            // Force-clear stuck slot if its worker didn't release cleanly.
-                            if (activeSlot == toPreempt) {
-                                toPreempt.released = true;
-                                activeSlot = null;
-                                LOCK.notifyAll();
-                            }
-                            break;
+                            // Never hand out fixed 127.0.0.1 ports while the previous owner has not finished closing (#14).
+                            LimeLog.warning("AuDeskBridgeManager: timed out waiting for preempted slot #" + toPreempt.id + " to release");
+                            return null;
                         }
                         try {
                             LOCK.wait(Math.min(rem, 100L));

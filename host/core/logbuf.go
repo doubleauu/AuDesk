@@ -16,8 +16,9 @@ const (
 )
 
 var (
-	reBearerRedact = regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}`)
-	reSecretRedact = regexp.MustCompile(`(?i)(token|code|secret|password)\s*[:=]\s*[^\s,;]+`)
+	reBearerRedact     = regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}`)
+	reJSONSecretRedact = regexp.MustCompile(`(?i)("(?:host_token|enroll_token|token|password|secret|pair_code|probe_key)"\s*:\s*)"[^"]*"`)
+	reSecretRedact     = regexp.MustCompile(`(?i)(token|code|secret|password)\s*[:=]\s*[^\s,;]+`)
 )
 
 type LogEntry struct {
@@ -75,6 +76,7 @@ func SanitizeLogMessage(raw string) string {
 	}
 	msg := strings.TrimSpace(b.String())
 	msg = reBearerRedact.ReplaceAllString(msg, "${1}[REDACTED]")
+	msg = reJSONSecretRedact.ReplaceAllString(msg, `${1}"[REDACTED]"`)
 	msg = reSecretRedact.ReplaceAllString(msg, "${1}=[REDACTED]")
 	if len(msg) > maxLogLineChars {
 		msg = msg[:maxLogLineChars] + "..."
@@ -105,8 +107,16 @@ func (l *LogBuffer) Log(level, component, format string, args ...any) {
 			_ = l.file.Close()
 			l.file = nil
 			l.written = 0
-			_ = os.Rename(l.filePath, l.filePath+".prev")
-			l.openLogFileLocked()
+			prevPath := l.filePath + ".prev"
+			_ = os.Remove(prevPath)
+			if err := os.Rename(l.filePath, prevPath); err != nil {
+				// Fallback to truncating the active log file so size never grows unbounded (#34).
+				if f, openErr := os.OpenFile(l.filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600); openErr == nil {
+					l.file = f
+				}
+			} else {
+				l.openLogFileLocked()
+			}
 		}
 		if l.file != nil {
 			n, _ := fmt.Fprintf(l.file, "%s [%s] [%s] %s\n", entry.Timestamp, entry.Level, entry.Component, entry.Message)

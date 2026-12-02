@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -42,17 +43,20 @@ func main() {
 	}
 
 	cfg := loadEffectiveSettings(pipeName)
+	exitCode := 0
 	switch group {
 	case "cursor":
 		handleCursor(pipeName, action, cfg)
 	case "lock":
-		handleLock(pipeName, action, cfg)
+		if !handleLock(pipeName, action, cfg) {
+			exitCode = 1
+		}
 	case "_lock_worker":
 		if len(os.Args) >= 5 {
 			runLockWorker(pipeName, os.Args[2], os.Args[3], os.Args[4])
 		}
 	}
-	os.Exit(0)
+	os.Exit(exitCode)
 }
 
 func loadEffectiveSettings(pipeName string) core.PublicConfig {
@@ -101,25 +105,29 @@ func lockStatePath() string {
 	return filepath.Join(base, "AuDeskHost", "autolock-state.json")
 }
 
-func withLockMutex(fn func()) {
+// withLockMutex serializes lock-state mutations across processes on a pinned OS thread
+// (required because Windows Mutex ownership is thread-affine, #38). Never falls back to lockless execution.
+func withLockMutex(fn func()) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	namePtr, err := windows.UTF16PtrFromString(autoLockMutexName)
 	if err != nil {
-		fn()
-		return
+		return fmt.Errorf("mutex name: %w", err)
 	}
 	handle, err := windows.CreateMutex(nil, false, namePtr)
-	if err != nil && handle == 0 {
-		fn()
-		return
+	if handle == 0 {
+		return fmt.Errorf("CreateMutex: %w", err)
 	}
 	defer windows.CloseHandle(handle)
 
 	waitRes, err := windows.WaitForSingleObject(handle, 3000)
 	if err != nil || (waitRes != windows.WAIT_OBJECT_0 && waitRes != uint32(windows.WAIT_ABANDONED)) {
-		return
+		return fmt.Errorf("WaitForSingleObject failed (res=%d err=%v)", waitRes, err)
 	}
 	defer windows.ReleaseMutex(handle)
 	fn()
+	return nil
 }
 
 func writeLockStateLocked(st lockState) {
@@ -142,29 +150,36 @@ func readLockStateLocked() lockState {
 	return st
 }
 
-func handleLock(pipeName, action string, cfg core.PublicConfig) {
+func handleLock(pipeName, action string, cfg core.PublicConfig) bool {
 	switch action {
 	case "cancel":
-		withLockMutex(func() {
+		if err := withLockMutex(func() {
 			writeLockStateLocked(lockState{})
-		})
+		}); err != nil {
+			reportEvent(pipeName, "lock_cancel", "error: "+err.Error())
+			return false
+		}
 		reportEvent(pipeName, "lock_cancel", "cancelled pending auto-lock")
+		return true
 	case "pause", "end":
 		if !cfg.EnableAutoLock {
 			reportEvent(pipeName, "lock_"+action, "skipped (disabled)")
-			return
+			return true
 		}
 		token := fmt.Sprintf("%d-%d", time.Now().UnixNano(), os.Getpid())
-		withLockMutex(func() {
+		if err := withLockMutex(func() {
 			writeLockStateLocked(lockState{Token: token, Mode: action, CreatedAt: time.Now().Unix()})
-		})
+		}); err != nil {
+			reportEvent(pipeName, "lock_"+action, "error: "+err.Error())
+			return false
+		}
 		delay := cfg.AutoLockDelaySec
 		if delay < 0 {
 			delay = core.DefaultAutoLockDelay
 		}
 		exe, err := os.Executable()
 		if err != nil {
-			return
+			return false
 		}
 		cmd := exec.Command(exe, "_lock_worker", token, action, fmt.Sprintf("%d", delay))
 		cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -173,8 +188,11 @@ func handleLock(pipeName, action string, cfg core.PublicConfig) {
 		}
 		if err := cmd.Start(); err == nil {
 			reportEvent(pipeName, "lock_"+action, fmt.Sprintf("scheduled lock in %ds", delay))
+			return true
 		}
+		return false
 	}
+	return true
 }
 
 func runLockWorker(pipeName, token, mode, delayStr string) {
@@ -188,7 +206,7 @@ func runLockWorker(pipeName, token, mode, delayStr string) {
 	}
 
 	var outcome string
-	withLockMutex(func() {
+	if err := withLockMutex(func() {
 		cur := readLockStateLocked()
 		if cur.Token != token {
 			return // Cancelled or superseded by a newer generation (#38).
@@ -197,7 +215,7 @@ func runLockWorker(pipeName, token, mode, delayStr string) {
 			outcome = "skipped: Apollo stream state=" + string(state)
 			return
 		}
-		if info, err := syswin.QueryCurrentSessionLock(); err == nil && info.Locked {
+		if info, err := syswin.QueryCurrentSessionLock(); err == nil && info.Known && info.Locked {
 			outcome = "skipped: desktop already locked"
 			writeLockStateLocked(lockState{})
 			return
@@ -209,7 +227,9 @@ func runLockWorker(pipeName, token, mode, delayStr string) {
 		// Still holding mutex + matching token -> clear atomically without clobbering newer generations!
 		writeLockStateLocked(lockState{})
 		outcome = "desktop locked"
-	})
+	}); err != nil {
+		outcome = "mutex error: " + err.Error()
+	}
 	if outcome != "" {
 		reportEvent(pipeName, "lock_"+mode, outcome)
 	}
