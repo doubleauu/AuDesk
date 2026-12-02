@@ -4,8 +4,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	maxLogLineChars   = 512
+	maxDiskLogBytes   = 5 * 1024 * 1024 // 5 MiB per file, rotates to .prev
+)
+
+var (
+	reBearerRedact = regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}`)
+	reSecretRedact = regexp.MustCompile(`(?i)(token|code|secret|password)\s*[:=]\s*[^\s,;]+`)
 )
 
 type LogEntry struct {
@@ -15,12 +27,15 @@ type LogEntry struct {
 	Message   string `json:"message"`
 }
 
-// LogBuffer keeps a bounded in-memory ring of sanitized log lines and optionally appends to disk.
+// LogBuffer keeps a bounded in-memory ring of sanitized log lines and appends
+// to a size-rotated disk log file (never storing raw credentials or newlines).
 type LogBuffer struct {
-	mu      sync.Mutex
-	max     int
-	entries []LogEntry
-	file    *os.File
+	mu       sync.Mutex
+	max      int
+	entries  []LogEntry
+	filePath string
+	file     *os.File
+	written  int64
 }
 
 func NewLogBuffer(maxEntries int, filePath string) *LogBuffer {
@@ -28,24 +43,55 @@ func NewLogBuffer(maxEntries int, filePath string) *LogBuffer {
 		maxEntries = 300
 	}
 	lb := &LogBuffer{
-		max:     maxEntries,
-		entries: make([]LogEntry, 0, maxEntries),
+		max:      maxEntries,
+		entries:  make([]LogEntry, 0, maxEntries),
+		filePath: filePath,
 	}
 	if filePath != "" {
-		_ = os.MkdirAll(filepath.Dir(filePath), 0700)
-		if f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
-			lb.file = f
-		}
+		lb.openLogFileLocked()
 	}
 	return lb
 }
 
+func (l *LogBuffer) openLogFileLocked() {
+	_ = os.MkdirAll(filepath.Dir(l.filePath), 0700)
+	if f, err := os.OpenFile(l.filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
+		l.file = f
+		if st, err := f.Stat(); err == nil {
+			l.written = st.Size()
+		}
+	}
+}
+
+func SanitizeLogMessage(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r == '\r' || r == '\n' || r == '\t' {
+			b.WriteByte(' ')
+		} else if r >= 32 && r != 127 {
+			b.WriteRune(r)
+		}
+	}
+	msg := strings.TrimSpace(b.String())
+	msg = reBearerRedact.ReplaceAllString(msg, "${1}[REDACTED]")
+	msg = reSecretRedact.ReplaceAllString(msg, "${1}=[REDACTED]")
+	if len(msg) > maxLogLineChars {
+		msg = msg[:maxLogLineChars] + "..."
+	}
+	return msg
+}
+
 func (l *LogBuffer) Log(level, component, format string, args ...any) {
-	msg := fmt.Sprintf(format, args...)
+	msg := SanitizeLogMessage(fmt.Sprintf(format, args...))
+	comp := SanitizeLogMessage(component)
+	if len(comp) > 24 {
+		comp = comp[:24]
+	}
 	entry := LogEntry{
 		Timestamp: time.Now().Format("2006-01-02 15:04:05"),
 		Level:     level,
-		Component: component,
+		Component: comp,
 		Message:   msg,
 	}
 	l.mu.Lock()
@@ -55,7 +101,17 @@ func (l *LogBuffer) Log(level, component, format string, args ...any) {
 		l.entries = append(l.entries, entry)
 	}
 	if l.file != nil {
-		_, _ = fmt.Fprintf(l.file, "%s [%s] [%s] %s\n", entry.Timestamp, entry.Level, entry.Component, entry.Message)
+		if l.written >= maxDiskLogBytes {
+			_ = l.file.Close()
+			l.file = nil
+			l.written = 0
+			_ = os.Rename(l.filePath, l.filePath+".prev")
+			l.openLogFileLocked()
+		}
+		if l.file != nil {
+			n, _ := fmt.Fprintf(l.file, "%s [%s] [%s] %s\n", entry.Timestamp, entry.Level, entry.Component, entry.Message)
+			l.written += int64(n)
+		}
 	}
 	l.mu.Unlock()
 }

@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -18,13 +19,14 @@ import (
 )
 
 type Config struct {
-	PublicURL        string
-	STUNPort         int
-	RelayPort        int
-	RelayIPv4        string
-	RelayIPv6        string
-	HostPollWait     time.Duration
-	ClientAnswerWait time.Duration
+	PublicURL         string
+	STUNPort          int
+	RelayPort         int
+	RelayIPv4         string
+	RelayIPv6         string
+	TrustedProxyCIDRs []netip.Prefix
+	HostPollWait      time.Duration
+	ClientAnswerWait  time.Duration
 }
 
 type Server struct {
@@ -51,18 +53,26 @@ func NewServer(cfg Config, st *store.Store, rel *relay.Server) *Server {
 	if cfg.ClientAnswerWait <= 0 {
 		cfg.ClientAnswerWait = 3 * time.Second
 	}
+	var releaseFn func(string)
+	if rel != nil {
+		releaseFn = rel.Release
+	}
 	s := &Server{
 		cfg:        cfg,
 		store:      st,
 		relay:      rel,
-		rendezvous: NewRendezvous(),
+		rendezvous: NewRendezvous(releaseFn),
 		replay:     protocol.NewReplayCache(protocol.MaxReplayEntries, 2*protocol.TimeWindowSeconds+1),
-		pairLimit:  newIPRateLimiter(12, time.Minute),
+		pairLimit:  newIPRateLimiter(12, time.Minute, 4096),
 		mux:        http.NewServeMux(),
 		nowFunc:    time.Now,
 	}
 	s.registerRoutes()
 	return s
+}
+
+func (s *Server) Close() {
+	s.rendezvous.Close()
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -74,6 +84,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("POST /api/v2/hosts/enroll", s.handleEnrollHost)
+	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/rotate", s.handleRotateHost)
 	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/pair-codes", s.handleCreatePairCode)
 	s.mux.HandleFunc("POST /api/v2/pair/claim", s.handleClaimPair)
 	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/clients", s.handleListClients)
@@ -83,6 +94,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/sessions", s.handleCreateSession)
 	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/sessions/pending", s.handleWaitPending)
 	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/sessions/{sessionId}/answer", s.handleSubmitAnswer)
+	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/sessions/{sessionId}/reject", s.handleRejectSession)
 	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/sessions/{sessionId}", s.handleGetSession)
 }
 
@@ -106,7 +118,7 @@ func (s *Server) handleEnrollHost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	host, hostToken, err := s.store.EnrollHost(req.HostID, req.Name, req.ApolloCertSHA256)
+	host, hostToken, err := s.store.EnrollHost(req.Name, req.ApolloCertSHA256)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -114,6 +126,33 @@ func (s *Server) handleEnrollHost(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, protocol.EnrollHostResponse{
 		HostID:    host.HostID,
 		HostToken: hostToken,
+		STUNPort:  s.cfg.STUNPort,
+		RelayPort: s.cfg.RelayPort,
+		RelayIPv4: s.cfg.RelayIPv4,
+		RelayIPv6: s.cfg.RelayIPv6,
+	})
+}
+
+func (s *Server) handleRotateHost(w http.ResponseWriter, r *http.Request) {
+	hostID := r.PathValue("hostId")
+	curToken := bearerToken(r)
+	var req protocol.RotateHostRequest
+	if _, err := readJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	host, newToken, err := s.store.RotateHost(hostID, curToken, req.Name, req.ApolloCertSHA256)
+	if err != nil {
+		code := http.StatusBadRequest
+		if strings.Contains(err.Error(), "unauthorized") {
+			code = http.StatusUnauthorized
+		}
+		writeError(w, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, protocol.EnrollHostResponse{
+		HostID:    host.HostID,
+		HostToken: newToken,
 		STUNPort:  s.cfg.STUNPort,
 		RelayPort: s.cfg.RelayPort,
 		RelayIPv4: s.cfg.RelayIPv4,
@@ -161,7 +200,7 @@ func (s *Server) handleCreatePairCode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClaimPair(w http.ResponseWriter, r *http.Request) {
-	if !s.pairLimit.Allow(clientIP(r), s.nowFunc()) {
+	if !s.pairLimit.Allow(s.clientIP(r), s.nowFunc()) {
 		writeError(w, http.StatusTooManyRequests, "too many pairing attempts")
 		return
 	}
@@ -171,7 +210,6 @@ func (s *Server) handleClaimPair(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// Require Proof-of-Possession signature matching the submitted client certificate.
 	cert, certFP, err := protocol.ParseCertificatePEM(req.ClientCertPEM)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -188,8 +226,12 @@ func (s *Server) handleClaimPair(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "client certificate proof-of-possession failed")
 		return
 	}
-	if !s.replay.CheckAndMark("pair:"+certFP+":"+nonce, s.nowFunc()) {
+	switch s.replay.CheckAndMarkForOwner("pair:"+certFP, "pair:"+certFP+":"+nonce, s.nowFunc()) {
+	case protocol.ReplayDuplicate:
 		writeError(w, http.StatusUnauthorized, "replayed request nonce")
+		return
+	case protocol.ReplayCapacityFull:
+		writeError(w, http.StatusTooManyRequests, "replay protection capacity reached")
 		return
 	}
 
@@ -231,16 +273,25 @@ func (s *Server) handleRevokeClient(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	clientID := r.PathValue("clientId")
-	removed, err := s.store.RevokeClient(host.HostID, clientID)
+	clientID, err := protocol.NormalizeFingerprint(r.PathValue("clientId"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	removed, err := s.store.RevokeClient(host.HostID, clientID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if !removed {
 		writeError(w, http.StatusNotFound, "client not found")
 		return
 	}
+	// Immediately terminate active relay tunnels, cancel pending signaling, and alert Host to close ICE tunnels.
+	if s.relay != nil {
+		s.relay.RevokeClient(host.HostID, clientID)
+	}
+	s.rendezvous.RevokeClient(host.HostID, clientID)
 	writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
 }
 
@@ -328,9 +379,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid relay_offer fingerprint")
 			return
 		}
-		sessionIDHex, hostTok, clientTok, err := s.relay.Allocate(relay.DefaultIdleTimeout)
+		sessionIDHex, hostTok, clientTok, err := s.relay.AllocateFor(host.HostID, clientFP, relay.DefaultIdleTimeout)
 		if err != nil {
-			writeError(w, http.StatusServiceUnavailable, err.Error())
+			writeError(w, http.StatusTooManyRequests, err.Error())
 			return
 		}
 		hostTicket := &protocol.RelayTicket{
@@ -350,6 +401,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 		id, err := s.rendezvous.EnqueueSession(host.HostID, clientFP, protocol.SessionModeRelay, nil, hostTicket)
 		if err != nil {
+			s.relay.Release(sessionIDHex)
 			writeError(w, http.StatusInternalServerError, "failed to create relay session")
 			return
 		}
@@ -370,8 +422,11 @@ func (s *Server) handleWaitPending(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.store.TouchHost(host.HostID)
-	pending := s.rendezvous.WaitPending(r.Context(), host.HostID, s.cfg.HostPollWait)
-	writeJSON(w, http.StatusOK, protocol.PendingSessionResponse{Pending: pending})
+	pending, revoked := s.rendezvous.WaitPending(r.Context(), host.HostID, s.cfg.HostPollWait)
+	writeJSON(w, http.StatusOK, protocol.PendingSessionResponse{
+		Pending:        pending,
+		RevokedClients: revoked,
+	})
 }
 
 func (s *Server) handleSubmitAnswer(w http.ResponseWriter, r *http.Request) {
@@ -404,6 +459,27 @@ func (s *Server) handleSubmitAnswer(w http.ResponseWriter, r *http.Request) {
 		req.RelayAnswer.Fingerprint = cleanFP
 	}
 	if err := s.rendezvous.SubmitAnswer(host.HostID, sessionID, req); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleRejectSession(w http.ResponseWriter, r *http.Request) {
+	host, ok := s.authHost(w, r)
+	if !ok {
+		return
+	}
+	sessionID := r.PathValue("sessionId")
+	if !protocol.IsHexID(sessionID, 32) {
+		writeError(w, http.StatusBadRequest, "invalid session_id")
+		return
+	}
+	var req protocol.SessionRejectRequest
+	if body, err := readBody(w, r); err == nil && len(bytes.TrimSpace(body)) > 0 {
+		_ = decodeStrictJSON(body, &req)
+	}
+	if err := s.rendezvous.RejectSession(host.HostID, sessionID, req.Reason); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -466,12 +542,45 @@ func (s *Server) authClient(w http.ResponseWriter, r *http.Request) (*store.Host
 		writeError(w, http.StatusUnauthorized, "invalid client signature")
 		return nil, "", nil, false
 	}
-	if !s.replay.CheckAndMark(hostID+":"+clientFP+":"+nonce, s.nowFunc()) {
+	switch s.replay.CheckAndMarkForOwner(clientFP, hostID+":"+clientFP+":"+nonce, s.nowFunc()) {
+	case protocol.ReplayDuplicate:
 		writeError(w, http.StatusUnauthorized, "replayed request nonce")
+		return nil, "", nil, false
+	case protocol.ReplayCapacityFull:
+		writeError(w, http.StatusTooManyRequests, "replay protection capacity reached")
 		return nil, "", nil, false
 	}
 	s.store.TouchClient(hostID, clientFP)
 	return host, clientFP, body, true
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		remoteHost = r.RemoteAddr
+	}
+	remoteAddr, parseErr := netip.ParseAddr(strings.Trim(remoteHost, "[]"))
+	if parseErr == nil {
+		remoteAddr = remoteAddr.Unmap()
+		if s.isTrustedProxy(remoteAddr) {
+			if forwarded := strings.TrimSpace(r.Header.Get("X-Real-IP")); forwarded != "" {
+				if parsed, err := netip.ParseAddr(strings.Trim(forwarded, "[]")); err == nil {
+					return parsed.Unmap().String()
+				}
+			}
+		}
+		return remoteAddr.String()
+	}
+	return remoteHost
+}
+
+func (s *Server) isTrustedProxy(addr netip.Addr) bool {
+	for _, p := range s.cfg.TrustedProxyCIDRs {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateICEDescription(d *protocol.ICEDescription) error {
@@ -553,29 +662,24 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-func clientIP(r *http.Request) string {
-	if ip := strings.TrimSpace(r.Header.Get("X-Real-IP")); ip != "" {
-		return ip
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
-	}
-	return r.RemoteAddr
-}
-
 type ipRateLimiter struct {
-	mu      sync.Mutex
-	max     int
-	window  time.Duration
-	buckets map[string][]time.Time
+	mu         sync.Mutex
+	max        int
+	window     time.Duration
+	maxBuckets int
+	buckets    map[string][]time.Time
+	lastSweep  time.Time
 }
 
-func newIPRateLimiter(max int, window time.Duration) *ipRateLimiter {
+func newIPRateLimiter(max int, window time.Duration, maxBuckets int) *ipRateLimiter {
+	if maxBuckets <= 0 {
+		maxBuckets = 4096
+	}
 	return &ipRateLimiter{
-		max:     max,
-		window:  window,
-		buckets: make(map[string][]time.Time),
+		max:        max,
+		window:     window,
+		maxBuckets: maxBuckets,
+		buckets:    make(map[string][]time.Time),
 	}
 }
 
@@ -583,14 +687,18 @@ func (l *ipRateLimiter) Allow(ip string, now time.Time) bool {
 	cutoff := now.Add(-l.window)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.buckets) > 4096 {
+	if len(l.buckets) >= l.maxBuckets && now.Sub(l.lastSweep) >= 5*time.Second {
+		l.lastSweep = now
 		for k, times := range l.buckets {
-			if len(times) == 0 || times[len(times)-1].Before(cutoff) {
+			if len(times) == 0 || !times[len(times)-1].After(cutoff) {
 				delete(l.buckets, k)
 			}
 		}
 	}
-	times := l.buckets[ip]
+	times, exists := l.buckets[ip]
+	if !exists && len(l.buckets) >= l.maxBuckets {
+		return false // Hard cap under distributed flood.
+	}
 	kept := times[:0]
 	for _, t := range times {
 		if t.After(cutoff) {

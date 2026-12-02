@@ -266,6 +266,7 @@ func (p *Publisher) syncOnce(ctx context.Context, lastPublish *time.Time) {
 	}
 
 	rebound := false
+	ipv6Changed := false
 	if cur == nil || cur.candidate.IP != cand.IP || cur.candidate.Prefix != cand.Prefix || cur.candidate.Name != cand.Name {
 		p.closeBinding()
 		b, err := p.startBinding(*cand)
@@ -274,6 +275,7 @@ func (p *Publisher) syncOnce(ctx context.Context, lastPublish *time.Time) {
 			return
 		}
 		p.mu.Lock()
+		prevPublished := p.status.LastPublished
 		p.binding = b
 		p.status = Status{
 			Active:        true,
@@ -281,14 +283,20 @@ func (p *Publisher) syncOnce(ctx context.Context, lastPublish *time.Time) {
 			IPv4:          cand.IP.String(),
 			Prefix:        cand.Prefix.Bits(),
 			UDPPort:       b.conn.LocalAddr().(*net.UDPAddr).Port,
+			LastPublished: prevPublished,
 		}
 		p.mu.Unlock()
 		cur = b
 		rebound = true
 		p.log("INFO", "LAN UDP probe ready on "+cand.Name+" ("+cand.IP.String()+")")
+	} else if cur.candidate.IPv6 != cand.IPv6 {
+		p.mu.Lock()
+		cur.candidate.IPv6 = cand.IPv6
+		p.mu.Unlock()
+		ipv6Changed = true
 	}
 
-	if p.publish != nil && (rebound || time.Since(*lastPublish) >= PublishInterval) {
+	if p.publish != nil && (rebound || ipv6Changed || time.Since(*lastPublish) >= PublishInterval) {
 		pubCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := p.publish(pubCtx, protocol.LanRoutePublish{
 			IPv4:     cur.candidate.IP.String(),

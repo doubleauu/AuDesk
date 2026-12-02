@@ -74,6 +74,7 @@ public class ComputerDetails {
     public State state;
     public int permission = -1;
     public AddressTuple activeAddress;
+    public boolean viaAuDeskBridge;
     public int httpsPort;
     public int externalPort;
     public PairingManager.PairState pairState;
@@ -125,7 +126,12 @@ public class ComputerDetails {
         this.name = details.name;
         this.uuid = details.uuid;
         this.permission = details.permission;
-        if (details.activeAddress != null) {
+        if (details.viaAuDeskBridge) {
+            this.viaAuDeskBridge = true;
+            this.activeAddress = null;
+        }
+        else if (details.activeAddress != null) {
+            this.viaAuDeskBridge = false;
             this.activeAddress = details.activeAddress;
         }
         // We can get IPv4 loopback addresses with GS IPv6 Forwarder

@@ -267,8 +267,11 @@ loop:
 		case syscall.NLMSG_DONE:
 			break loop
 		case syscall.RTM_NEWADDR:
+			if len(m.Data) < syscall.SizeofIfAddrmsg {
+				continue
+			}
 			ifam := (*syscall.IfAddrmsg)(unsafe.Pointer(&m.Data[0]))
-			if len(ift) != 0 || ifi.Index == int(ifam.Index) {
+			if ifi == nil || ifi.Index == int(ifam.Index) {
 				attrs, err := syscall.ParseNetlinkRouteAttr(&m)
 				if err != nil {
 					return nil, os.NewSyscallError("parsenetlinkrouteattr", err)
@@ -285,9 +288,6 @@ loop:
 
 func newAddr(ifam *syscall.IfAddrmsg, attrs []syscall.NetlinkRouteAttr) net.Addr {
 	var ipPointToPoint bool
-	// Seems like we need to make sure whether the IP interface
-	// stack consists of IP point-to-point numbered or unnumbered
-	// addressing.
 	for _, a := range attrs {
 		if a.Attr.Type == syscall.IFA_LOCAL {
 			ipPointToPoint = true
@@ -295,13 +295,22 @@ func newAddr(ifam *syscall.IfAddrmsg, attrs []syscall.NetlinkRouteAttr) net.Addr
 		}
 	}
 	for _, a := range attrs {
+		if a.Attr.Type != syscall.IFA_ADDRESS && a.Attr.Type != syscall.IFA_LOCAL {
+			continue
+		}
 		if ipPointToPoint && a.Attr.Type == syscall.IFA_ADDRESS {
 			continue
 		}
 		switch ifam.Family {
 		case syscall.AF_INET:
+			if len(a.Value) != net.IPv4len {
+				continue
+			}
 			return &net.IPNet{IP: net.IPv4(a.Value[0], a.Value[1], a.Value[2], a.Value[3]), Mask: net.CIDRMask(int(ifam.Prefixlen), 8*net.IPv4len)}
 		case syscall.AF_INET6:
+			if len(a.Value) != net.IPv6len {
+				continue
+			}
 			ifa := &net.IPNet{IP: make(net.IP, net.IPv6len), Mask: net.CIDRMask(int(ifam.Prefixlen), 8*net.IPv6len)}
 			copy(ifa.IP, a.Value[:])
 			return ifa

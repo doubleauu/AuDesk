@@ -29,6 +29,7 @@ import com.limelight.utils.ServerHelper;
 import com.limelight.nvstream.ApolloIceRoute;
 import com.limelight.nvstream.ApolloRouteSelector;
 import com.limelight.nvstream.ApolloRouteStore;
+import com.limelight.nvstream.AuDeskBridgeManager;
 
 import android.app.Service;
 import android.content.ComponentName;
@@ -143,7 +144,8 @@ public class ComputerManagerService extends Service {
                     // If the active address is a site-local address (RFC 1918),
                     // then use STUN to populate the external address field if
                     // it's not set already.
-                    if (details.remoteAddress == null) {
+                    if (details.remoteAddress == null && details.activeAddress != null &&
+                            !AuDeskBridgeManager.isLoopbackAddress(details.activeAddress)) {
                         InetAddress addr = InetAddress.getByName(details.activeAddress.address);
                         if (addr.isSiteLocalAddress()) {
                             populateExternalAddress(details);
@@ -264,6 +266,19 @@ public class ComputerManagerService extends Service {
             return ComputerManagerService.this.addComputerBlocking(fakeDetails);
         }
 
+        /**
+         * Adds or refreshes an AuDesk-bound host over an already-established lease address.
+         * Never stores 127.0.0.1 as a persistent manual/active address when bridged (#01, #02).
+         */
+        public ComputerDetails addAuDeskComputerBlocking(ComputerDetails.AddressTuple probeAddr, boolean isBridged) {
+            return ComputerManagerService.this.addAuDeskComputerBlocking(probeAddr, isBridged);
+        }
+
+        /** Persists newly pinned serverCert & PAIRED state to SQLite immediately after pairing (#01). */
+        public void commitPairedComputer(String uuid, java.security.cert.X509Certificate serverCert, boolean viaAuDeskBridge) {
+            ComputerManagerService.this.commitPairedComputer(uuid, serverCert, viaAuDeskBridge);
+        }
+
         public void removeComputer(ComputerDetails computer) {
             ComputerManagerService.this.removeComputer(computer);
         }
@@ -301,6 +316,10 @@ public class ComputerManagerService extends Service {
                         // from wiping this change out
                         synchronized (tuple.networkLock) {
                             tuple.computer.state = ComputerDetails.State.UNKNOWN;
+                            ApolloRouteStore.Profile p = ApolloRouteStore.findForComputer(tuple.computer);
+                            if (p != null) {
+                                AuDeskBridgeManager.invalidateOnlineCache(p.apolloCertSha256);
+                            }
                         }
                     }
                 }
@@ -503,6 +522,102 @@ public class ComputerManagerService extends Service {
         }
     }
 
+    public ComputerDetails addAuDeskComputerBlocking(ComputerDetails.AddressTuple probeAddr, boolean isBridged) {
+        if (probeAddr == null) return null;
+        ComputerDetails seed = new ComputerDetails();
+        ComputerDetails polled = tryPollIp(seed, probeAddr);
+        if (polled == null || polled.uuid == null) {
+            return null;
+        }
+
+        // Preserve any already-pinned cert for this UUID and re-poll for accurate pairState.
+        synchronized (pollingTuples) {
+            for (PollingTuple tuple : pollingTuples) {
+                if (tuple.computer.uuid != null && tuple.computer.uuid.equals(polled.uuid)) {
+                    seed.uuid = tuple.computer.uuid;
+                    seed.serverCert = tuple.computer.serverCert;
+                    break;
+                }
+            }
+        }
+        if (seed.serverCert != null) {
+            ComputerDetails repolled = tryPollIp(seed, probeAddr);
+            if (repolled != null) {
+                polled = repolled;
+            }
+            polled.serverCert = seed.serverCert;
+        }
+
+        polled.state = ComputerDetails.State.ONLINE;
+        if (isBridged || AuDeskBridgeManager.isLoopbackAddress(probeAddr)) {
+            polled.viaAuDeskBridge = true;
+            polled.activeAddress = null;
+            polled.localAddress = null;
+            polled.remoteAddress = null;
+            polled.manualAddress = null;
+        } else {
+            polled.viaAuDeskBridge = false;
+            polled.activeAddress = probeAddr;
+            polled.manualAddress = probeAddr;
+        }
+
+        if (getLocalDatabaseReference()) {
+            try {
+                ComputerDetails existing = dbManager.getComputerByUUID(polled.uuid);
+                if (existing != null) {
+                    existing.update(polled);
+                    dbManager.updateComputer(existing);
+                    polled = existing;
+                } else {
+                    dbManager.updateComputer(polled);
+                }
+            } finally {
+                releaseLocalDatabaseReference();
+            }
+        }
+
+        addTuple(polled);
+        if (listener != null) {
+            listener.notifyComputerUpdated(polled);
+        }
+        return polled;
+    }
+
+    public void commitPairedComputer(String uuid, java.security.cert.X509Certificate serverCert, boolean viaAuDeskBridge) {
+        if (uuid == null || serverCert == null) return;
+        ComputerDetails target = null;
+        synchronized (pollingTuples) {
+            for (PollingTuple tuple : pollingTuples) {
+                if (uuid.equals(tuple.computer.uuid)) {
+                    synchronized (tuple.networkLock) {
+                        tuple.computer.serverCert = serverCert;
+                        tuple.computer.pairState = PairingManager.PairState.PAIRED;
+                        tuple.computer.state = ComputerDetails.State.ONLINE;
+                        if (viaAuDeskBridge) {
+                            tuple.computer.viaAuDeskBridge = true;
+                            tuple.computer.activeAddress = null;
+                        }
+                        target = new ComputerDetails(tuple.computer);
+                    }
+                    break;
+                }
+            }
+        }
+        if (target != null && getLocalDatabaseReference()) {
+            try {
+                ComputerDetails existing = dbManager.getComputerByUUID(uuid);
+                if (existing != null) {
+                    existing.update(target);
+                    dbManager.updateComputer(existing);
+                } else {
+                    dbManager.updateComputer(target);
+                }
+            } finally {
+                releaseLocalDatabaseReference();
+            }
+        }
+    }
+
     public void removeComputer(ComputerDetails computer) {
         if (!getLocalDatabaseReference()) {
             return;
@@ -698,57 +813,67 @@ public class ComputerManagerService extends Service {
             ipv6Info.interrupt();
         }
 
-        if (ApolloRouteSelector.appliesTo(details.serverCert)) {
-            ApolloRouteStore.Profile v2Profile = ApolloRouteStore.findByCert(details.serverCert);
-            if (v2Profile != null) {
-                com.limelight.nvstream.http.LimelightCryptoProvider crypto =
-                        PlatformBinding.getCryptoProvider(ComputerManagerService.this);
-                // 1. Try dynamic campus/LAN candidate first (zero tunnel overhead).
-                ComputerDetails.AddressTuple lanAddr = ApolloRouteSelector.discoverVerifiedLanAddressV2(
-                        v2Profile, crypto, null);
-                if (lanAddr != null && uniqueAddresses.add(lanAddr)) {
-                    ComputerDetails result = tryPollIp(details, lanAddr);
-                    if (result != null && result.pairState == PairingManager.PairState.PAIRED) {
-                        result.activeAddress = lanAddr;
-                        result.externalPort = details.externalPort;
-                        return result;
-                    }
+        ApolloRouteStore.Profile v2Profile = ApolloRouteStore.findForComputer(details);
+        if (v2Profile != null) {
+            com.limelight.nvstream.http.LimelightCryptoProvider crypto =
+                    PlatformBinding.getCryptoProvider(ComputerManagerService.this);
+            // 1. Try dynamic campus/LAN candidate first (zero tunnel overhead).
+            ComputerDetails.AddressTuple lanAddr = ApolloRouteSelector.discoverVerifiedLanAddressV2(
+                    v2Profile, crypto, null);
+            if (lanAddr != null && uniqueAddresses.add(lanAddr)) {
+                ComputerDetails result = tryPollIp(details, lanAddr);
+                if (result != null) {
+                    result.viaAuDeskBridge = false;
+                    result.activeAddress = lanAddr;
+                    result.externalPort = details.externalPort;
+                    return result;
                 }
-                // 2. Fall back to a brief temporary AuDesk UDP Relay probe (skipped if a stream bridge is active).
-                if (!ApolloIceRoute.hasActiveBridge()) {
-                    for (boolean ipv6 : new boolean[]{true, false}) {
-                        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-                        if (!v2Profile.hasRelay(ipv6)) continue;
-                        try (ApolloIceRoute probeBridge = ApolloIceRoute.connectRelayV2(v2Profile, ipv6, crypto, null)) {
-                            if (probeBridge == null) continue;
-                            ComputerDetails.AddressTuple loopback = new ComputerDetails.AddressTuple("127.0.0.1", NvHTTP.DEFAULT_HTTP_PORT);
-                            ComputerDetails result = tryPollIp(details, loopback);
-                            if (result != null && result.pairState == PairingManager.PairState.PAIRED) {
-                                result.activeAddress = details.activeAddress != null ? details.activeAddress : loopback;
-                                result.localAddress = null;
-                                result.remoteAddress = null;
-                                result.externalPort = details.externalPort;
-                                return result;
-                            }
+            }
+            // 2. Reuse recent remote online snapshot to avoid 1.5s tunnel churn (#02, #14).
+            ComputerDetails cached = AuDeskBridgeManager.getCachedRemoteOnline(v2Profile.apolloCertSha256, details.uuid);
+            if (cached != null) {
+                return cached;
+            }
+            // 3. Acquire a low-priority BACKGROUND lease (ICE -> Relay IPv6 -> Relay IPv4, #14, #24).
+            // Never preempts interactive/stream leases and never stores 127.0.0.1 as a reusable activeAddress (#02).
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquire(
+                    v2Profile, crypto, AuDeskBridgeManager.Priority.BACKGROUND, true, null)) {
+                if (lease != null) {
+                    ComputerDetails result = tryPollIp(details, lease.address);
+                    if (result != null) {
+                        if (lease.isBridged()) {
+                            result.viaAuDeskBridge = true;
+                            result.activeAddress = null;
+                            result.localAddress = null;
+                            result.remoteAddress = null;
+                            result.httpsPort = lease.httpsPort;
+                            result.externalPort = details.externalPort;
+                            AuDeskBridgeManager.recordRemoteOnline(v2Profile.apolloCertSha256, result);
+                        } else {
+                            result.viaAuDeskBridge = false;
+                            result.activeAddress = lease.address;
+                            result.externalPort = details.externalPort;
                         }
-                    }
-                }
-            } else {
-                for (boolean ipv6 : new boolean[]{true, false}) {
-                    if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-
-                    ComputerDetails.AddressTuple relay = ApolloRouteSelector.relayAddress(ipv6);
-                    if (relay == null || !uniqueAddresses.add(relay)) continue;
-
-                    ComputerDetails result = tryPollIp(details, relay);
-                    if (result != null && result.pairState == PairingManager.PairState.PAIRED) {
-                        result.activeAddress = relay;
-                        // The relay's reported LocalIP must not replace the saved LAN address.
-                        result.localAddress = null;
-                        result.remoteAddress = null;
-                        result.externalPort = details.externalPort;
                         return result;
                     }
+                }
+            }
+        } else if (ApolloRouteSelector.appliesTo(details.serverCert)) {
+            for (boolean ipv6 : new boolean[]{true, false}) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+
+                ComputerDetails.AddressTuple relay = ApolloRouteSelector.relayAddress(ipv6);
+                if (relay == null || !uniqueAddresses.add(relay)) continue;
+
+                ComputerDetails result = tryPollIp(details, relay);
+                if (result != null && result.pairState == PairingManager.PairState.PAIRED) {
+                    result.activeAddress = relay;
+                    // The relay's reported LocalIP must not replace the saved LAN address.
+                    result.localAddress = null;
+                    result.remoteAddress = null;
+                    result.externalPort = details.externalPort;
+                    return result;
                 }
             }
         }
@@ -760,7 +885,7 @@ public class ComputerManagerService extends Service {
         // Poll all addresses in parallel to speed up the process
         LimeLog.info("Starting parallel poll for "+details.name+" ("+details.localAddress +", "+details.remoteAddress +", "+details.manualAddress+", "+details.ipv6Address+")");
         ComputerDetails polledDetails = parallelPollPc(details);
-        LimeLog.info("Parallel poll for "+details.name+" returned address: "+details.activeAddress);
+        LimeLog.info("Parallel poll for "+details.name+" returned address: "+ (polledDetails != null && polledDetails.viaAuDeskBridge ? "<audesk-tunnel>" : details.activeAddress));
 
         if (polledDetails != null) {
             details.update(polledDetails);
@@ -802,6 +927,7 @@ public class ComputerManagerService extends Service {
                 @Override
                 public void onAvailable(Network network) {
                     LimeLog.info("Resetting PC state for new available network");
+                    AuDeskBridgeManager.invalidateAllOnlineCache();
                     synchronized (pollingTuples) {
                         for (PollingTuple tuple : pollingTuples) {
                             tuple.computer.state = ComputerDetails.State.UNKNOWN;
@@ -815,6 +941,7 @@ public class ComputerManagerService extends Service {
                 @Override
                 public void onLost(Network network) {
                     LimeLog.info("Offlining PCs due to network loss");
+                    AuDeskBridgeManager.invalidateAllOnlineCache();
                     synchronized (pollingTuples) {
                         for (PollingTuple tuple : pollingTuples) {
                             tuple.computer.state = ComputerDetails.State.OFFLINE;
@@ -925,22 +1052,7 @@ public class ComputerManagerService extends Service {
                         PollingTuple tuple = getPollingTuple(computer);
 
                         try {
-                            NvHTTP http = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer), computer.httpsPort, idManager.getUniqueId(),
-                                    computer.serverCert, PlatformBinding.getCryptoProvider(ComputerManagerService.this));
-
-                            String appList;
-                            if (tuple != null) {
-                                // If we're polling this machine too, grab the network lock
-                                // while doing the app list request to prevent other requests
-                                // from being issued in the meantime.
-                                synchronized (tuple.networkLock) {
-                                    appList = http.getAppListRaw();
-                                }
-                            }
-                            else {
-                                // No polling is happening now, so we just call it directly
-                                appList = http.getAppListRaw();
-                            }
+                            String appList = fetchAppListRaw(computer, tuple);
 
                             List<NvApp> list = NvHTTP.getAppListByReader(new StringReader(appList));
                             if (list.isEmpty()) {
@@ -989,6 +1101,58 @@ public class ComputerManagerService extends Service {
             };
             thread.setName("App list polling thread for " + computer.name);
             thread.start();
+        }
+
+        private String fetchAppListRaw(ComputerDetails computer, PollingTuple tuple) throws IOException, XmlPullParserException {
+            com.limelight.nvstream.http.LimelightCryptoProvider crypto =
+                    PlatformBinding.getCryptoProvider(ComputerManagerService.this);
+            ApolloRouteStore.Profile auDeskProfile = ApolloRouteStore.findForComputer(computer);
+
+            // 1. Try direct address if present and not marked bridged/loopback.
+            if (computer.activeAddress != null && !computer.viaAuDeskBridge &&
+                    !AuDeskBridgeManager.isLoopbackAddress(computer.activeAddress)) {
+                try {
+                    NvHTTP directHttp = new NvHTTP(computer.activeAddress, computer.httpsPort,
+                            idManager.getUniqueId(), computer.serverCert, crypto);
+                    if (tuple != null) {
+                        synchronized (tuple.networkLock) {
+                            return directHttp.getAppListRaw();
+                        }
+                    }
+                    return directHttp.getAppListRaw();
+                } catch (IOException directErr) {
+                    if (auDeskProfile == null) {
+                        throw directErr;
+                    }
+                    LimeLog.info("Direct app list failed, falling back to AuDesk lease: " + directErr.getMessage());
+                }
+            }
+
+            if (auDeskProfile == null) {
+                throw new IOException("No active address for " + computer.name);
+            }
+
+            // 2. Acquire an INTERACTIVE AuDesk route lease and hold it open until the full XML response is read (#02).
+            try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquire(
+                    auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, true, null)) {
+                if (lease == null) {
+                    throw new IOException("Unable to acquire AuDesk tunnel for app list");
+                }
+                NvHTTP tunnelHttp = new NvHTTP(lease.address, lease.httpsPort,
+                        idManager.getUniqueId(), computer.serverCert, crypto);
+                String raw;
+                if (tuple != null) {
+                    synchronized (tuple.networkLock) {
+                        raw = tunnelHttp.getAppListRaw();
+                    }
+                } else {
+                    raw = tunnelHttp.getAppListRaw();
+                }
+                if (lease.isBridged()) {
+                    AuDeskBridgeManager.recordRemoteOnline(auDeskProfile.apolloCertSha256, computer);
+                }
+                return raw;
+            }
         }
 
         public void stop() {

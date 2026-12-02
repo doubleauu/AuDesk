@@ -38,10 +38,17 @@ type ICESession struct {
 }
 
 func NewICESession(stunURL string, allowLoopback bool) (*ICESession, error) {
-	return newICESession(stunURL, allowLoopback)
+	return NewICESessionContext(context.Background(), stunURL, allowLoopback)
 }
 
-func newICESession(stunURL string, allowLoopback bool, extra ...ice.AgentOption) (*ICESession, error) {
+func NewICESessionContext(parent context.Context, stunURL string, allowLoopback bool) (*ICESession, error) {
+	return newICESession(parent, stunURL, allowLoopback)
+}
+
+func newICESession(parent context.Context, stunURL string, allowLoopback bool, extra ...ice.AgentOption) (*ICESession, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
 	options := []ice.AgentOption{
 		ice.WithNetworkTypes([]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}),
 		ice.WithCandidateTypes([]ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive}),
@@ -86,7 +93,7 @@ func newICESession(stunURL string, allowLoopback bool, extra ...ice.AgentOption)
 		agent.Close()
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	s := &ICESession{agent: agent, cert: cert, fingerprint: fp, ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	if err = agent.OnCandidate(func(candidate ice.Candidate) {
 		if candidate == nil {

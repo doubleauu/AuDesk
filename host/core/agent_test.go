@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -44,6 +45,7 @@ func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
 	}
 	defer relSrv.Close()
 
+	defer st.Close()
 	apiSrv := api.NewServer(api.Config{
 		PublicURL:        "https://audesk.example.com",
 		STUNPort:         stunSrv.Addr4().Port,
@@ -52,12 +54,14 @@ func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
 		HostPollWait:     1 * time.Second,
 		ClientAnswerWait: 2 * time.Second,
 	}, st, relSrv)
+	defer apiSrv.Close()
 	httpSrv := httptest.NewServer(apiSrv)
 	defer httpSrv.Close()
 
 	tmpDir := t.TempDir()
+	settingsPath := filepath.Join(tmpDir, "settings.json")
 	agent, err := NewAgent(AgentOptions{
-		ConfigPath:       filepath.Join(tmpDir, "config.json"),
+		ConfigPath:       settingsPath,
 		LogPath:          filepath.Join(tmpDir, "host.log"),
 		LANProbePort:     0,
 		AllowHTTPForTest: true,
@@ -192,5 +196,39 @@ func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
 	snap := agent.Snapshot()
 	if !snap.ServerOnline || len(snap.ActiveTunnels) == 0 {
 		t.Fatalf("expected online agent with active tunnel, got %+v", snap)
+	}
+
+	// Verify secret separation (#35): settings.json must NOT contain host_token; credentials.json holds it.
+	settingsRaw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(settingsRaw), "host_token") || strings.Contains(string(settingsRaw), agent.Config().HostToken) {
+		t.Fatal("settings.json leaked host_token")
+	}
+	if _, err := os.Stat(CredentialsPathFor(settingsPath)); err != nil {
+		t.Fatalf("credentials.json missing: %v", err)
+	}
+
+	// Revoking client must immediately terminate Relay forwarding AND Host active tunnels (#07)!
+	if err := agent.RevokeClient(ctx, clientFP); err != nil {
+		t.Fatalf("RevokeClient failed: %v", err)
+	}
+	if active := relSrv.Stats().ActiveSessions; active != 0 {
+		t.Fatalf("expected 0 active relay sessions after revoke, got %d", active)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(agent.Snapshot().ActiveTunnels) != 0 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if tunnels := agent.Snapshot().ActiveTunnels; len(tunnels) != 0 {
+		t.Fatalf("expected 0 host active tunnels after revoke, got %+v", tunnels)
+	}
+	// Verify revoked client can no longer exchange datagrams through the dead tunnel.
+	_ = conn.SendDatagram([]byte("after-revoke-probe"))
+	recvCtx, recvCancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer recvCancel()
+	if got, err := conn.ReceiveDatagram(recvCtx); err == nil {
+		t.Fatalf("expected datagram failure after revoke, got %q", string(got))
 	}
 }

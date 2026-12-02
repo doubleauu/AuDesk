@@ -13,6 +13,7 @@ import (
 const (
 	sessionOfferLifetime = 35 * time.Second
 	maxSessionsPerHost   = 8
+	rendezvousGCInterval = 20 * time.Second
 )
 
 type lanEntry struct {
@@ -33,14 +34,16 @@ type signalingSession struct {
 	iceAnswer        *protocol.ICEDescription
 	relayHostTicket  *protocol.RelayTicket
 	relayAnswer      *protocol.RelayAnswer
+	terminalStatus   string // "", "answered", "busy", "cancelled", "expired"
 	deadline         time.Time
 	claimed          bool
-	answeredCh       chan struct{}
+	doneCh           chan struct{}
 }
 
 type hostMailbox struct {
-	notify chan struct{}
-	queue  []*signalingSession
+	notify         chan struct{}
+	queue          []*signalingSession
+	revokedClients []string
 }
 
 type Rendezvous struct {
@@ -48,15 +51,43 @@ type Rendezvous struct {
 	lan       map[string]lanEntry
 	mailboxes map[string]*hostMailbox
 	sessions  map[string]*signalingSession
+	onRelease func(relaySessionID string)
 	nowFunc   func() time.Time
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
-func NewRendezvous() *Rendezvous {
-	return &Rendezvous{
+func NewRendezvous(onRelease func(relaySessionID string)) *Rendezvous {
+	r := &Rendezvous{
 		lan:       make(map[string]lanEntry),
 		mailboxes: make(map[string]*hostMailbox),
 		sessions:  make(map[string]*signalingSession),
+		onRelease: onRelease,
 		nowFunc:   time.Now,
+		closed:    make(chan struct{}),
+	}
+	go r.gcLoop()
+	return r
+}
+
+func (r *Rendezvous) Close() {
+	r.closeOnce.Do(func() {
+		close(r.closed)
+	})
+}
+
+func (r *Rendezvous) gcLoop() {
+	ticker := time.NewTicker(rendezvousGCInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.closed:
+			return
+		case <-ticker.C:
+			r.mu.Lock()
+			r.pruneLocked(r.nowFunc())
+			r.mu.Unlock()
+		}
 	}
 }
 
@@ -138,29 +169,73 @@ func (r *Rendezvous) EnqueueSession(
 		iceOffer:         iceOffer,
 		relayHostTicket:  relayHostTicket,
 		deadline:         now.Add(sessionOfferLifetime),
-		answeredCh:       make(chan struct{}),
+		doneCh:           make(chan struct{}),
 	}
 
+	var releaseID string
 	r.mu.Lock()
 	r.pruneLocked(now)
 	mb := r.mailboxLocked(hostID)
 	if len(mb.queue) >= maxSessionsPerHost {
-		// Drop oldest pending item to keep fresh client attempts responsive.
 		dropped := mb.queue[0]
 		mb.queue = mb.queue[1:]
+		if dropped.terminalStatus == "" {
+			dropped.terminalStatus = "busy"
+			close(dropped.doneCh)
+		}
+		if dropped.relayHostTicket != nil {
+			releaseID = dropped.relayHostTicket.SessionID
+		}
 		delete(r.sessions, dropped.id)
 	}
 	mb.queue = append(mb.queue, sess)
 	r.sessions[id] = sess
-	select {
-	case mb.notify <- struct{}{}:
-	default:
-	}
+	r.signalMailboxLocked(mb)
 	r.mu.Unlock()
+
+	if releaseID != "" && r.onRelease != nil {
+		r.onRelease(releaseID)
+	}
 	return id, nil
 }
 
-func (r *Rendezvous) WaitPending(ctx context.Context, hostID string, timeout time.Duration) *protocol.PendingSession {
+// RevokeClient immediately cancels any pending sessions for clientFP, releases
+// their relay allocations, and notifies the host so it drops active ICE tunnels.
+func (r *Rendezvous) RevokeClient(hostID, clientFP string) {
+	var toRelease []string
+	r.mu.Lock()
+	for id, sess := range r.sessions {
+		if sess.hostID == hostID && sess.clientCertSHA256 == clientFP {
+			if sess.terminalStatus == "" {
+				sess.terminalStatus = "cancelled"
+				close(sess.doneCh)
+			}
+			if sess.relayHostTicket != nil {
+				toRelease = append(toRelease, sess.relayHostTicket.SessionID)
+			}
+			delete(r.sessions, id)
+		}
+	}
+	mb := r.mailboxLocked(hostID)
+	kept := mb.queue[:0]
+	for _, s := range mb.queue {
+		if s.clientCertSHA256 != clientFP {
+			kept = append(kept, s)
+		}
+	}
+	mb.queue = kept
+	mb.revokedClients = append(mb.revokedClients, clientFP)
+	r.signalMailboxLocked(mb)
+	r.mu.Unlock()
+
+	if r.onRelease != nil {
+		for _, rid := range toRelease {
+			r.onRelease(rid)
+		}
+	}
+}
+
+func (r *Rendezvous) WaitPending(ctx context.Context, hostID string, timeout time.Duration) (*protocol.PendingSession, []string) {
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -169,29 +244,40 @@ func (r *Rendezvous) WaitPending(ctx context.Context, hostID string, timeout tim
 		now := r.nowFunc()
 		r.pruneLocked(now)
 		mb := r.mailboxLocked(hostID)
+
+		var revoked []string
+		if len(mb.revokedClients) > 0 {
+			revoked = append([]string(nil), mb.revokedClients...)
+			mb.revokedClients = nil
+		}
+
+		var pending *protocol.PendingSession
 		for len(mb.queue) > 0 {
 			sess := mb.queue[0]
 			mb.queue = mb.queue[1:]
-			if !sess.deadline.After(now) || sess.claimed {
+			if !sess.deadline.After(now) || sess.claimed || sess.terminalStatus != "" {
 				continue
 			}
 			sess.claimed = true
-			out := &protocol.PendingSession{
+			pending = &protocol.PendingSession{
 				ID:               sess.id,
 				Mode:             sess.mode,
 				ClientCertSHA256: sess.clientCertSHA256,
 				ICEOffer:         sess.iceOffer,
 				Relay:            sess.relayHostTicket,
 			}
+			break
+		}
+		if pending != nil || len(revoked) > 0 {
 			r.mu.Unlock()
-			return out
+			return pending, revoked
 		}
 		notifyCh := mb.notify
 		r.mu.Unlock()
 
 		select {
 		case <-waitCtx.Done():
-			return nil
+			return nil, nil
 		case <-notifyCh:
 		}
 	}
@@ -203,27 +289,46 @@ func (r *Rendezvous) SubmitAnswer(hostID, sessionID string, req protocol.Session
 
 	now := r.nowFunc()
 	sess, ok := r.sessions[sessionID]
-	if !ok || sess.hostID != hostID || !sess.deadline.After(now) {
-		return errors.New("session not found or expired")
+	if !ok || sess.hostID != hostID || !sess.deadline.After(now) || sess.terminalStatus != "" {
+		return errors.New("session not found, expired, or already completed")
 	}
 	if sess.mode == protocol.SessionModeICE {
 		if req.ICEAnswer == nil {
 			return errors.New("missing ice_answer")
-		}
-		if sess.iceAnswer != nil {
-			return errors.New("session already answered")
 		}
 		sess.iceAnswer = req.ICEAnswer
 	} else {
 		if req.RelayAnswer == nil {
 			return errors.New("missing relay_answer")
 		}
-		if sess.relayAnswer != nil {
-			return errors.New("session already answered")
-		}
 		sess.relayAnswer = req.RelayAnswer
 	}
-	close(sess.answeredCh)
+	sess.terminalStatus = "answered"
+	close(sess.doneCh)
+	return nil
+}
+
+func (r *Rendezvous) RejectSession(hostID, sessionID, reason string) error {
+	if reason != "busy" && reason != "cancelled" {
+		reason = "busy"
+	}
+	var releaseID string
+	r.mu.Lock()
+	sess, ok := r.sessions[sessionID]
+	if !ok || sess.hostID != hostID || sess.terminalStatus != "" {
+		r.mu.Unlock()
+		return errors.New("session not found or already completed")
+	}
+	sess.terminalStatus = reason
+	if sess.relayHostTicket != nil {
+		releaseID = sess.relayHostTicket.SessionID
+	}
+	close(sess.doneCh)
+	r.mu.Unlock()
+
+	if releaseID != "" && r.onRelease != nil {
+		r.onRelease(releaseID)
+	}
 	return nil
 }
 
@@ -231,15 +336,15 @@ func (r *Rendezvous) WaitAnswer(ctx context.Context, hostID, clientCertSHA256, s
 	r.mu.Lock()
 	now := r.nowFunc()
 	sess, ok := r.sessions[sessionID]
-	if !ok || sess.hostID != hostID || sess.clientCertSHA256 != clientCertSHA256 || !sess.deadline.After(now) {
+	if !ok || sess.hostID != hostID || sess.clientCertSHA256 != clientCertSHA256 {
 		r.mu.Unlock()
 		return protocol.SessionStatusResponse{Status: "expired"}
 	}
-	if resp, ready := sessionAnsweredResponse(sess); ready {
+	if resp, done := sessionTerminalResponse(sess, now); done {
 		r.mu.Unlock()
 		return resp
 	}
-	ch := sess.answeredCh
+	ch := sess.doneCh
 	mode := sess.mode
 	r.mu.Unlock()
 
@@ -255,29 +360,32 @@ func (r *Rendezvous) WaitAnswer(ctx context.Context, hostID, clientCertSHA256, s
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	sess, ok = r.sessions[sessionID]
-	if !ok || !sess.deadline.After(r.nowFunc()) {
+	if !ok {
 		return protocol.SessionStatusResponse{Status: "expired"}
 	}
-	if resp, ready := sessionAnsweredResponse(sess); ready {
+	if resp, done := sessionTerminalResponse(sess, r.nowFunc()); done {
 		return resp
 	}
 	return protocol.SessionStatusResponse{Status: "pending", Mode: sess.mode}
 }
 
-func sessionAnsweredResponse(sess *signalingSession) (protocol.SessionStatusResponse, bool) {
-	if sess.mode == protocol.SessionModeICE && sess.iceAnswer != nil {
-		return protocol.SessionStatusResponse{
-			Status:    "answered",
-			Mode:      sess.mode,
-			ICEAnswer: sess.iceAnswer,
-		}, true
-	}
-	if sess.mode == protocol.SessionModeRelay && sess.relayAnswer != nil {
+func sessionTerminalResponse(sess *signalingSession, now time.Time) (protocol.SessionStatusResponse, bool) {
+	if sess.terminalStatus == "answered" {
 		return protocol.SessionStatusResponse{
 			Status:      "answered",
 			Mode:        sess.mode,
+			ICEAnswer:   sess.iceAnswer,
 			RelayAnswer: sess.relayAnswer,
 		}, true
+	}
+	if sess.terminalStatus != "" {
+		return protocol.SessionStatusResponse{
+			Status: sess.terminalStatus,
+			Mode:   sess.mode,
+		}, true
+	}
+	if !sess.deadline.After(now) {
+		return protocol.SessionStatusResponse{Status: "expired", Mode: sess.mode}, true
 	}
 	return protocol.SessionStatusResponse{}, false
 }
@@ -291,10 +399,41 @@ func (r *Rendezvous) mailboxLocked(hostID string) *hostMailbox {
 	return mb
 }
 
+func (r *Rendezvous) signalMailboxLocked(mb *hostMailbox) {
+	select {
+	case mb.notify <- struct{}{}:
+	default:
+	}
+}
+
 func (r *Rendezvous) pruneLocked(now time.Time) {
+	for hostID, entry := range r.lan {
+		if !entry.expiresAt.After(now) {
+			delete(r.lan, hostID)
+		}
+	}
 	for id, sess := range r.sessions {
 		if !sess.deadline.After(now) {
+			if sess.terminalStatus == "" {
+				sess.terminalStatus = "expired"
+				close(sess.doneCh)
+				if sess.relayHostTicket != nil && r.onRelease != nil {
+					go r.onRelease(sess.relayHostTicket.SessionID)
+				}
+			}
 			delete(r.sessions, id)
+		}
+	}
+	for hostID, mb := range r.mailboxes {
+		kept := mb.queue[:0]
+		for _, s := range mb.queue {
+			if s.deadline.After(now) && s.terminalStatus == "" {
+				kept = append(kept, s)
+			}
+		}
+		mb.queue = kept
+		if len(mb.queue) == 0 && len(mb.revokedClients) == 0 && len(mb.notify) == 0 {
+			delete(r.mailboxes, hostID)
 		}
 	}
 }

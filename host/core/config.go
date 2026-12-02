@@ -12,16 +12,21 @@ import (
 )
 
 const (
-	DefaultDataDir         = `C:\ProgramData\AuDeskHost`
-	DefaultAutoLockDelay   = 3
-	DefaultConfigFileName  = "config.json"
+	DefaultDataDir        = `C:\ProgramData\AuDeskHost`
+	DefaultAutoLockDelay  = 3
+	DefaultConfigFileName = "settings.json"
+	DefaultCredsSubdir    = "secrets"
+	DefaultCredsFileName  = "credentials.json"
 )
 
+// HostConfig holds the full runtime configuration inside the privileged host service.
+// Non-secret settings are persisted in settings.json; the host_token is isolated
+// in credentials.json (SYSTEM + Administrators only, never readable by UI/Hook).
 type HostConfig struct {
 	ServerURL         string `json:"server_url"`
 	HostID            string `json:"host_id"`
 	HostName          string `json:"host_name"`
-	HostToken         string `json:"host_token"`
+	HostToken         string `json:"-"` // Persisted exclusively in credentials.json (#35)
 	ApolloCertSHA256  string `json:"apollo_cert_sha256"`
 	STUNPort          int    `json:"stun_port"`
 	RelayPort         int    `json:"relay_port"`
@@ -33,7 +38,12 @@ type HostConfig struct {
 	AutoLockDelaySec  int    `json:"auto_lock_delay_sec"`
 }
 
-// PublicConfig is the secret-free view exposed over IPC to the GUI.
+type hostCredentials struct {
+	HostID    string `json:"host_id"`
+	HostToken string `json:"host_token"`
+}
+
+// PublicConfig is the secret-free view exposed over IPC and readable from settings.json.
 type PublicConfig struct {
 	Enrolled          bool   `json:"enrolled"`
 	ServerURL         string `json:"server_url"`
@@ -55,6 +65,10 @@ func DefaultConfigPath() string {
 		return env
 	}
 	return filepath.Join(DefaultDataDir, DefaultConfigFileName)
+}
+
+func CredentialsPathFor(settingsPath string) string {
+	return filepath.Join(filepath.Dir(settingsPath), DefaultCredsSubdir, DefaultCredsFileName)
 }
 
 func DefaultHostConfig() HostConfig {
@@ -94,27 +108,54 @@ func (c HostConfig) Public() PublicConfig {
 	}
 }
 
-func LoadConfig(path string) (HostConfig, error) {
+// LoadPublicSettings reads only non-secret settings.json (safe for UI/Hook in degraded mode).
+func LoadPublicSettings(path string) (PublicConfig, error) {
 	cfg := DefaultHostConfig()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return cfg, nil
+			return cfg.Public(), nil
 		}
-		return cfg, err
+		return cfg.Public(), err
 	}
 	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return DefaultHostConfig(), err
+		return DefaultHostConfig().Public(), err
 	}
-	if cfg.STUNPort == 0 {
-		cfg.STUNPort = protocol.DefaultSTUNPort
+	normalizeDefaults(&cfg)
+	pub := cfg.Public()
+	pub.Enrolled = cfg.ServerURL != "" && protocol.IsHexID(cfg.HostID, 16)
+	return pub, nil
+}
+
+// LoadConfig loads both settings.json and credentials.json (for the privileged host service).
+func LoadConfig(path string) (HostConfig, error) {
+	cfg := DefaultHostConfig()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return cfg, err
+		}
+	} else {
+		raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return DefaultHostConfig(), err
+		}
 	}
-	if cfg.RelayPort == 0 {
-		cfg.RelayPort = protocol.DefaultRelayPort
-	}
-	if cfg.AutoLockDelaySec < 0 || cfg.AutoLockDelaySec > 300 {
-		cfg.AutoLockDelaySec = DefaultAutoLockDelay
+	normalizeDefaults(&cfg)
+
+	credsPath := CredentialsPathFor(path)
+	if craw, cerr := os.ReadFile(credsPath); cerr == nil {
+		craw = bytes.TrimPrefix(craw, []byte{0xef, 0xbb, 0xbf})
+		var creds hostCredentials
+		if err := json.Unmarshal(craw, &creds); err != nil {
+			return DefaultHostConfig(), err
+		}
+		if creds.HostID != "" && creds.HostID == cfg.HostID {
+			cfg.HostToken = creds.HostToken
+		}
+	} else if !errors.Is(cerr, os.ErrNotExist) {
+		return DefaultHostConfig(), cerr
 	}
 	return cfg, nil
 }
@@ -124,10 +165,44 @@ func SaveConfig(path string, cfg HostConfig) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
+	// Persist secret credentials separately BEFORE updating public settings.
+	if cfg.HostToken != "" && cfg.HostID != "" {
+		credsPath := CredentialsPathFor(path)
+		if err := os.MkdirAll(filepath.Dir(credsPath), 0700); err != nil {
+			return err
+		}
+		credsRaw, err := json.MarshalIndent(hostCredentials{
+			HostID:    cfg.HostID,
+			HostToken: cfg.HostToken,
+		}, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := atomicWriteFile(credsPath, credsRaw, 0600); err != nil {
+			return err
+		}
+	}
 	encoded, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
+	return atomicWriteFile(path, encoded, 0644)
+}
+
+func normalizeDefaults(cfg *HostConfig) {
+	if cfg.STUNPort == 0 {
+		cfg.STUNPort = protocol.DefaultSTUNPort
+	}
+	if cfg.RelayPort == 0 {
+		cfg.RelayPort = protocol.DefaultRelayPort
+	}
+	if cfg.AutoLockDelaySec < 0 || cfg.AutoLockDelaySec > 300 {
+		cfg.AutoLockDelaySec = DefaultAutoLockDelay
+	}
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".cfg-*")
 	if err != nil {
 		return err
@@ -139,7 +214,7 @@ func SaveConfig(path string, cfg HostConfig) error {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	if _, err := tmp.Write(encoded); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -147,7 +222,7 @@ func SaveConfig(path string, cfg HostConfig) error {
 		_ = tmp.Close()
 		return err
 	}
-	_ = tmp.Chmod(0600)
+	_ = tmp.Chmod(perm)
 	if err := tmp.Close(); err != nil {
 		return err
 	}

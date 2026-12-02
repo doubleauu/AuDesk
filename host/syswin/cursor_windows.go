@@ -3,8 +3,10 @@
 package syswin
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -52,8 +54,11 @@ var standardCursorRoles = []cursorRole{
 }
 
 // ApplySmallCursor switches the interactive user session cursors to 16x16px
-// (DPI-aware), replacing stream-cursor.ps1 natively with zero PowerShell lag.
+// (DPI-aware on a locked OS thread), replacing stream-cursor.ps1 natively (#38).
 func ApplySmallCursor() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	prevDPI, _, _ := procSetThreadDpiAwarenessCtx.Call(^uintptr(3)) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4)
 	defer func() {
 		if prevDPI != 0 {
@@ -67,6 +72,7 @@ func ApplySmallCursor() error {
 	}
 	defer key.Close()
 
+	applied := 0
 	for _, role := range standardCursorRoles {
 		rawPath, _, err := key.GetStringValue(role.regName)
 		if err != nil || rawPath == "" {
@@ -93,6 +99,10 @@ func ApplySmallCursor() error {
 			_ = RestoreCursor()
 			return fmt.Errorf("SetSystemCursor failed for %s: %w", role.regName, err)
 		}
+		applied++
+	}
+	if applied == 0 {
+		return errors.New("no cursor files were found to apply")
 	}
 	return nil
 }

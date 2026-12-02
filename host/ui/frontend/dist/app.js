@@ -4,8 +4,9 @@
   let currentDash = null;
   let allLogs = [];
   let qrTimer = null;
-  let settingsPopulated = false;
-  let enrollPopulated = false;
+  let appliedCfgVersion = -1;
+  let settingsDirty = false;
+  let enrollDirty = false;
 
   const $ = (id) => document.getElementById(id);
 
@@ -84,12 +85,22 @@
       setBadge('badgeApollo', '未安装', 'err');
     }
     $('valApolloInstalled').textContent = apollo.installed ? '已安装' : '未检测到';
-    $('valApolloStream').textContent = apollo.stream_active
-      ? '串流进行中 (UDP ' + (apollo.active_udp_ports || []).join(',') + ')'
-      : '空闲';
+    if (apollo.stream_state === 'unknown') {
+      $('valApolloStream').textContent = '状态未知（已启用安全保护）';
+    } else if (apollo.stream_active) {
+      $('valApolloStream').textContent = '串流进行中 (UDP ' + (apollo.active_udp_ports || []).join(',') + ')';
+    } else {
+      $('valApolloStream').textContent = '空闲';
+    }
     $('valApolloCert').textContent = shortHash(apollo.cert_sha256);
     $('valApolloCert').title = apollo.cert_sha256 || '';
-    $('valDesktopLock').textContent = dash.lock_info && dash.lock_info.locked ? '已锁屏' : '已解锁 (Session ' + ((dash.lock_info && dash.lock_info.session_id) ?? '-') + ')';
+    if (!dash.lock_info || !dash.lock_info.known) {
+      $('valDesktopLock').textContent = '未知';
+    } else {
+      $('valDesktopLock').textContent = dash.lock_info.locked
+        ? '已锁屏'
+        : '已解锁 (Session ' + dash.lock_info.session_id + ')';
+    }
 
     // VPS Card
     if (!cfg.enrolled) {
@@ -143,33 +154,42 @@
     }
     $('valLastRoute').textContent = agent.last_route_label || '--';
 
-    // Pre-fill enroll form once
-    if (!enrollPopulated) {
-      if (cfg.server_url) $('inServerURL').value = cfg.server_url;
-      if (cfg.host_name) $('inHostName').value = cfg.host_name;
-      const certVal = cfg.apollo_cert_sha256 || apollo.cert_sha256 || '';
-      if (certVal) $('inApolloCert').value = certVal;
-      if (cfg.host_name || certVal) enrollPopulated = true;
+    // Dynamically sync WLAN dropdown options (both additions and removals, #40)
+    const sel = $('selWlanAlias');
+    const prevSel = sel.value;
+    const ifaces = st.lan_interfaces || [];
+    const targetList = [''].concat(ifaces);
+    if (cfg.wlan_alias && !targetList.includes(cfg.wlan_alias)) {
+      targetList.push(cfg.wlan_alias);
+    }
+    const curOpts = Array.from(sel.options).map((o) => o.value);
+    if (curOpts.length !== targetList.length || curOpts.some((v, idx) => v !== targetList[idx])) {
+      sel.textContent = '';
+      targetList.forEach((val) => {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = val === '' ? '自动选择（优先 Wi-Fi / 物理网卡）' : val;
+        sel.appendChild(opt);
+      });
+      sel.value = targetList.includes(prevSel) ? prevSel : (cfg.wlan_alias || '');
     }
 
-    // Populate WLAN dropdown & settings once
-    const sel = $('selWlanAlias');
-    const ifaces = st.lan_interfaces || [];
-    const existingOpts = new Set(Array.from(sel.options).map((o) => o.value));
-    ifaces.forEach((name) => {
-      if (!existingOpts.has(name)) {
-        const opt = document.createElement('option');
-        opt.value = name;
-        opt.textContent = name;
-        sel.appendChild(opt);
+    // Refresh forms whenever backend config_version advances and user is not actively editing (#40)
+    const cfgVer = dash.service_connected ? (agent.config_version || 1) : 0;
+    if (cfgVer !== appliedCfgVersion) {
+      if (!enrollDirty) {
+        if (cfg.server_url) $('inServerURL').value = cfg.server_url;
+        if (cfg.host_name) $('inHostName').value = cfg.host_name;
+        const certVal = cfg.apollo_cert_sha256 || apollo.cert_sha256 || '';
+        if (certVal) $('inApolloCert').value = certVal;
       }
-    });
-    if (!settingsPopulated) {
-      $('chkSmallCursor').checked = !!cfg.enable_small_cursor;
-      $('chkAutoLock').checked = !!cfg.enable_auto_lock;
-      $('inAutoLockDelay').value = cfg.auto_lock_delay_sec ?? 3;
-      sel.value = cfg.wlan_alias || '';
-      settingsPopulated = true;
+      if (!settingsDirty) {
+        $('chkSmallCursor').checked = !!cfg.enable_small_cursor;
+        $('chkAutoLock').checked = !!cfg.enable_auto_lock;
+        $('inAutoLockDelay').value = cfg.auto_lock_delay_sec ?? 3;
+        sel.value = cfg.wlan_alias || '';
+      }
+      appliedCfgVersion = cfgVer;
     }
   }
 
@@ -204,10 +224,10 @@
         revokeBtn.className = 'btn danger small';
         revokeBtn.textContent = '撤销授权';
         revokeBtn.addEventListener('click', async () => {
-          if (!confirm(`确定撤销设备「${c.device_name}」的访问权限？`)) return;
+          if (!confirm(`确定撤销设备「${c.device_name}」的 AuDesk 访问权限？\n\n此操作将立即断开该设备的活跃 ICE / 中继隧道；若该设备曾直接配对本机 Apollo 局域网，请同步在 Apollo Web 管理台移除。`)) return;
           try {
             await api().RevokeClient(c.client_cert_sha256);
-            showToast('已撤销该设备授权');
+            showToast('已撤销该设备授权并断开其活跃隧道');
             refreshClients();
           } catch (e) {
             showToast('撤销失败: ' + e, true);
@@ -276,6 +296,13 @@
   $('btnOpenApolloWeb').addEventListener('click', openWeb);
   $('btnOpenApolloWeb2').addEventListener('click', openWeb);
 
+  ['inServerURL', 'inEnrollToken', 'inHostName', 'inApolloCert'].forEach((id) => {
+    $(id).addEventListener('input', () => { enrollDirty = true; });
+  });
+  ['chkSmallCursor', 'chkAutoLock', 'inAutoLockDelay', 'selWlanAlias'].forEach((id) => {
+    $(id).addEventListener('change', () => { settingsDirty = true; });
+  });
+
   $('enrollForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     try {
@@ -286,6 +313,7 @@
         $('inApolloCert').value
       );
       $('inEnrollToken').value = '';
+      enrollDirty = false;
       showToast('注册成功，后台服务已自动连接 VPS');
       await refreshDashboard();
       await refreshClients();
@@ -336,6 +364,7 @@
         $('chkAutoLock').checked,
         parseInt($('inAutoLockDelay').value, 10) || 0
       );
+      settingsDirty = false;
       showToast('配置已保存并立即生效');
       refreshDashboard();
     } catch (e) {
@@ -371,10 +400,11 @@
   });
 
   $('btnRestartApollo').addEventListener('click', async () => {
-    const active = currentDash && currentDash.status && currentDash.status.apollo && currentDash.status.apollo.stream_active;
-    if (active) {
+    const apollo = currentDash && currentDash.status && currentDash.status.apollo;
+    const activeOrUnknown = apollo && (apollo.stream_active || apollo.stream_state === 'unknown');
+    if (activeOrUnknown) {
       openGuardModal({
-        title: '当前检测到活跃 Apollo 串流',
+        title: apollo.stream_state === 'unknown' ? '无法确认串流状态' : '当前检测到活跃 Apollo 串流',
         desc: '立即重启 ApolloService 会中断当前远控画面！建议选择“等待空闲后自动重启”，或确认后再强制执行。',
         showWaitIdle: true,
         onWaitIdle: async () => {
@@ -416,10 +446,11 @@
   });
 
   $('btnResetVDD').addEventListener('click', async () => {
-    const active = currentDash && currentDash.status && currentDash.status.apollo && currentDash.status.apollo.stream_active;
-    if (active) {
+    const apollo = currentDash && currentDash.status && currentDash.status.apollo;
+    const activeOrUnknown = apollo && (apollo.stream_active || apollo.stream_state === 'unknown');
+    if (activeOrUnknown) {
       openGuardModal({
-        title: '检测到活跃串流，谨慎重置虚拟屏',
+        title: apollo.stream_state === 'unknown' ? '无法确认串流状态，谨慎重置虚拟屏' : '检测到活跃串流，谨慎重置虚拟屏',
         desc: '重置 SudoMaker 虚拟显示适配器会导致正在使用虚拟屏的远控会话黑屏断流。是否仍要强制执行？',
         showWaitIdle: false,
         onForce: async () => {

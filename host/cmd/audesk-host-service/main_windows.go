@@ -20,8 +20,9 @@ import (
 const ServiceName = "AuDeskHostService"
 
 type hostService struct {
-	opts     core.AgentOptions
-	pipeName string
+	opts        core.AgentOptions
+	pipeName    string
+	operatorSID string
 }
 
 func (m *hostService) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
@@ -35,7 +36,7 @@ func (m *hostService) Execute(_ []string, r <-chan svc.ChangeRequest, changes ch
 	agent.Start()
 	defer agent.Stop()
 
-	ipcSrv, err := ipc.StartServer(m.pipeName, agent)
+	ipcSrv, err := ipc.StartServerWithOperator(m.pipeName, m.operatorSID, agent)
 	if err != nil {
 		agent.LogBuffer().Error("ipc", "Failed to start Named Pipe IPC: %v", err)
 		return false, 2
@@ -57,9 +58,10 @@ func (m *hostService) Execute(_ []string, r <-chan svc.ChangeRequest, changes ch
 }
 
 func main() {
-	configPath := flag.String("config", core.DefaultConfigPath(), "path to AuDesk host config.json")
+	configPath := flag.String("config", core.DefaultConfigPath(), "path to AuDesk host settings.json")
 	logPath := flag.String("log", filepath.Join(core.DefaultDataDir, "host-service.log"), "path to sanitized service log")
 	pipeName := flag.String("pipe", ipc.DefaultPipeName, "Windows Named Pipe path for GUI/hook IPC")
+	operatorSID := flag.String("operator-sid", "", "optional single Windows user SID authorized for IPC alongside SYSTEM and Administrators")
 	lanPort := flag.Int("lan-port", protocol.DefaultProbePort, "UDP port for authenticated LAN probes")
 	console := flag.Bool("console", false, "run interactively in console (sandbox / dev mode)")
 	flag.Parse()
@@ -73,7 +75,7 @@ func main() {
 
 	inService, err := svc.IsWindowsService()
 	if err == nil && inService && !*console {
-		if err := svc.Run(ServiceName, &hostService{opts: opts, pipeName: *pipeName}); err != nil {
+		if err := svc.Run(ServiceName, &hostService{opts: opts, pipeName: *pipeName, operatorSID: *operatorSID}); err != nil {
 			log.Fatalf("Windows service failed: %v", err)
 		}
 		return
@@ -86,7 +88,7 @@ func main() {
 	agent.Start()
 	defer agent.Stop()
 
-	ipcSrv, err := ipc.StartServer(*pipeName, agent)
+	ipcSrv, err := ipc.StartServerWithOperator(*pipeName, *operatorSID, agent)
 	if err != nil {
 		log.Fatalf("start IPC server: %v", err)
 	}

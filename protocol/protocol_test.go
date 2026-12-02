@@ -83,6 +83,24 @@ func TestRequestSigningRSAAndECDSA(t *testing.T) {
 	}
 }
 
+func TestValidateHTTPSURLStrictOrigin(t *testing.T) {
+	if clean, err := ValidateHTTPSURL("https://audesk.example.com/"); err != nil || clean != "https://audesk.example.com" {
+		t.Fatalf("valid origin rejected: %q %v", clean, err)
+	}
+	for _, bad := range []string{
+		"http://audesk.example.com",
+		"https://audesk.example.com/subpath",
+		"https://audesk.example.com/a/b",
+		"https://user:pass@audesk.example.com",
+		"https://audesk.example.com?x=1",
+		"https://audesk.example.com#frag",
+	} {
+		if _, err := ValidateHTTPSURL(bad); err == nil {
+			t.Fatalf("invalid origin accepted: %q", bad)
+		}
+	}
+}
+
 func TestPairURIRoundTrip(t *testing.T) {
 	code, _ := RandomToken(32)
 	in := PairURI{
@@ -105,21 +123,32 @@ func TestPairURIRoundTrip(t *testing.T) {
 	}
 }
 
-func TestReplayCache(t *testing.T) {
-	cache := NewReplayCache(4, 10)
+func TestReplayCacheNeverEvictsUnexpired(t *testing.T) {
+	cache := NewReplayCache(3, 10)
 	base := time.Unix(1700000000, 0)
-	if !cache.CheckAndMark("k1", base) {
-		t.Fatal("first mark failed")
+	if cache.CheckAndMarkForOwner("u1", "k1", base) != ReplayAccepted {
+		t.Fatal("k1 failed")
 	}
-	if cache.CheckAndMark("k1", base.Add(5*time.Second)) {
-		t.Fatal("replay within TTL was accepted")
+	if cache.CheckAndMarkForOwner("u1", "k2", base.Add(1*time.Second)) != ReplayAccepted {
+		t.Fatal("k2 failed")
 	}
-	if !cache.CheckAndMark("k1", base.Add(11*time.Second)) {
-		t.Fatal("key after TTL expiry should be accepted")
+	if cache.CheckAndMarkForOwner("u1", "k3", base.Add(2*time.Second)) != ReplayAccepted {
+		t.Fatal("k3 failed")
+	}
+	// Cache full with unexpired entries -> new key must be rejected instead of evicting k1.
+	if cache.CheckAndMarkForOwner("u1", "k4", base.Add(3*time.Second)) != ReplayCapacityFull {
+		t.Fatal("expected ReplayCapacityFull")
+	}
+	if cache.CheckAndMarkForOwner("u1", "k1", base.Add(4*time.Second)) != ReplayDuplicate {
+		t.Fatal("k1 was forgotten before TTL expired")
+	}
+	// After k1 expires, k4 is accepted cleanly.
+	if cache.CheckAndMarkForOwner("u1", "k4", base.Add(11*time.Second)) != ReplayAccepted {
+		t.Fatal("k4 should succeed after k1 expired")
 	}
 }
 
-func TestRelayWireCodec(t *testing.T) {
+func TestRelayWireCodecAndFrameLimit(t *testing.T) {
 	idHex, _ := RandomHex(RelaySessionIDLen)
 	tokHex, _ := RandomHex(RelayTokenLen)
 	id, err := ParseRelaySessionID(idHex)
@@ -130,21 +159,38 @@ func TestRelayWireCodec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bind := EncodeBindFrame(RelayRoleClient, id, tok)
-	role, gotID, gotTok, ok := DecodeBindFrame(bind[:])
-	if !ok || role != RelayRoleClient || gotID != id || gotTok != tok {
-		t.Fatalf("bind decode mismatch: ok=%v role=%d", ok, role)
+	bind := EncodeBindFrame(RelayRoleClient, id, 42, tok)
+	role, gotID, seq, ok := DecodeBindHeader(bind[:])
+	if !ok || role != RelayRoleClient || gotID != id || seq != 42 {
+		t.Fatalf("bind header mismatch: ok=%v role=%d seq=%d", ok, role, seq)
 	}
-	ack := EncodeAckFrame(id)
-	gotAckID, ok := DecodeAckFrame(ack[:])
-	if !ok || gotAckID != id {
+	if !VerifyBindMAC(bind[:], tok) {
+		t.Fatal("valid bind MAC rejected")
+	}
+	badTok := tok
+	badTok[0] ^= 0xff
+	if VerifyBindMAC(bind[:], badTok) {
+		t.Fatal("wrong token accepted")
+	}
+
+	ack := EncodeAckFrame(id, 42)
+	gotAckID, gotAckSeq, ok := DecodeAckFrame(ack[:])
+	if !ok || gotAckID != id || gotAckSeq != 42 {
 		t.Fatal("ack decode mismatch")
 	}
+
 	buf := make([]byte, RelayDataHeaderLen+5)
 	WriteDataHeader(buf, id)
 	copy(buf[RelayDataHeaderLen:], []byte("hello"))
 	gotDataID, payload, ok := DecodeDataFrame(buf)
 	if !ok || gotDataID != id || string(payload) != "hello" {
 		t.Fatal("data decode mismatch")
+	}
+
+	// Oversized frame > RelayMaxFrameLen must be rejected.
+	oversized := make([]byte, RelayMaxFrameLen+1)
+	WriteDataHeader(oversized, id)
+	if _, _, ok := DecodeDataFrame(oversized); ok {
+		t.Fatal("oversized relay frame was accepted")
 	}
 }

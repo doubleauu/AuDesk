@@ -3,6 +3,8 @@ param(
     [string]$BinariesDir = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'dist'),
     [string]$InstallDir = 'C:\Program Files\AuDeskHost',
     [string]$DataDir = 'C:\ProgramData\AuDeskHost',
+    [string]$OperatorSid = '',
+    [switch]$AdminOnlyPipe,
     [string]$ApolloBundleDir,
     [switch]$ConfigureApolloHooks,
     [switch]$ForceWhileStreaming
@@ -10,14 +12,90 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Resolve-NormalizedPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    return [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+}
+
+function Copy-FileIfDifferent {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    $srcNorm = Resolve-NormalizedPath -Path $Source
+    $dstNorm = Resolve-NormalizedPath -Path $Destination
+    if ($srcNorm -ieq $dstNorm) {
+        Write-Host "Skipping self-copy (already in place): $dstNorm"
+        return
+    }
+    Copy-Item -Force -LiteralPath $srcNorm -Destination $dstNorm
+}
+
+function ConvertTo-JsonArray {
+    param([AllowNull()]$Items)
+    if ($null -eq $Items) {
+        return '[]'
+    }
+    $arr = @($Items)
+    if ($arr.Count -eq 0) {
+        return '[]'
+    }
+    if ($arr.Count -eq 1) {
+        return '[' + ($arr[0] | ConvertTo-Json -Compress -Depth 6) + ']'
+    }
+    return ($arr | ConvertTo-Json -Compress -Depth 6)
+}
+
+function Merge-ApolloHookArray {
+    param(
+        [AllowEmptyString()][string]$ExistingJson,
+        [Parameter(Mandatory = $true)][hashtable]$AuDeskEntry
+    )
+    $kept = New-Object System.Collections.Generic.List[object]
+    $trimmed = if ($null -eq $ExistingJson) { '' } else { $ExistingJson.Trim() }
+    if ($trimmed -ne '') {
+        try {
+            $parsed = $trimmed | ConvertFrom-Json
+        } catch {
+            throw "Existing sunshine.conf hook value is not valid JSON; refusing to overwrite: $_"
+        }
+        foreach ($item in @($parsed)) {
+            if ($null -eq $item) { continue }
+            $isAuDesk = $false
+            foreach ($prop in @('do', 'undo', 'pause')) {
+                $val = $item.$prop
+                if ($val -is [string] -and $val -imatch 'audesk-hook\.exe') {
+                    $isAuDesk = $true
+                    break
+                }
+            }
+            if (-not $isAuDesk) {
+                $kept.Add($item)
+            }
+        }
+    }
+    $kept.Add([PSCustomObject]$AuDeskEntry)
+    return ConvertTo-JsonArray -Items $kept.ToArray()
+}
+
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Install-AuDeskHost.ps1 requires an elevated Administrator PowerShell.'
 }
 
-$activePorts = Get-NetUDPEndpoint -LocalPort 47998,47999,48000 -ErrorAction SilentlyContinue
-if ($activePorts -and -not $ForceWhileStreaming) {
+# Refuse install while Apollo is actively streaming, and fail closed if UDP table query errors (#19).
+$activePorts = @()
+try {
+    $allUdp = Get-NetUDPEndpoint -ErrorAction Stop
+    $activePorts = @($allUdp | Where-Object { $_.LocalPort -in @(47998, 47999, 48000) })
+} catch {
+    if (-not $ForceWhileStreaming) {
+        throw "Unable to query active Apollo UDP stream ports (fail-closed): $_"
+    }
+    Write-Warning "UDP endpoint check failed, continuing because -ForceWhileStreaming was specified: $_"
+}
+if ($activePorts.Count -gt 0 -and -not $ForceWhileStreaming) {
     throw 'Active Apollo stream detected (UDP 47998-48000). Disconnect stream before installing or pass -ForceWhileStreaming.'
 }
 
@@ -30,6 +108,20 @@ foreach ($f in @($serviceExe, $hookExe, $uiExe)) {
     }
 }
 
+# Validate optional single operator SID (#05). Never grants broad Interactive Users (IU).
+$sidRegex = '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$'
+$resolvedOperatorSid = ''
+if (-not $AdminOnlyPipe) {
+    if ($OperatorSid -ne '') {
+        if ($OperatorSid -notmatch $sidRegex) {
+            throw "Invalid -OperatorSid '$OperatorSid' (expected S-1-5-21-... domain/machine user SID)."
+        }
+        $resolvedOperatorSid = $OperatorSid
+    } elseif ($identity.User.Value -match $sidRegex) {
+        $resolvedOperatorSid = $identity.User.Value
+    }
+}
+
 # 1. Optionally install bundled stable Apollo runtime if Apollo is not yet installed.
 $apolloDir = 'C:\Program Files\Apollo'
 if ($ApolloBundleDir -and (Test-Path -LiteralPath $ApolloBundleDir -PathType Container) -and -not (Test-Path (Join-Path $apolloDir 'sunshine.exe'))) {
@@ -39,16 +131,27 @@ if ($ApolloBundleDir -and (Test-Path -LiteralPath $ApolloBundleDir -PathType Con
     $vddInf = Get-ChildItem -Path (Join-Path $apolloDir 'drivers') -Recurse -Filter '*.inf' -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($vddInf) {
         & pnputil.exe /add-driver $vddInf.FullName /install | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "pnputil failed to install Apollo VDD driver (exit $LASTEXITCODE)" }
     }
 }
 
-# 2. Create protected ProgramData directory (SYSTEM + Administrators + current interactive user).
+# 2. Create protected ProgramData directory + strictly isolated secrets subdirectory (#35).
+#    - $DataDir: SYSTEM + Administrators Full, optional single operator RX (settings.json + sanitized logs only).
+#    - $DataDir\secrets: SYSTEM + Administrators Full ONLY (credentials.json with host_token never readable by interactive UI/hook).
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
-$userSid = $identity.User.Value
-& icacls.exe $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' ("*" + $userSid + ":(OI)(CI)RX") | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Failed to apply restrictive ACL on ProgramData\AuDeskHost' }
+$dataAclArgs = @($DataDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+if ($resolvedOperatorSid -ne '') {
+    $dataAclArgs += ('*' + $resolvedOperatorSid + ':(OI)(CI)RX')
+}
+& icacls.exe @dataAclArgs | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Failed to apply restrictive ACL on $DataDir (exit $LASTEXITCODE)" }
 
-# 3. Stop existing AuDeskHostService if present, copy binaries.
+$secretsDir = Join-Path $DataDir 'secrets'
+New-Item -ItemType Directory -Force -Path $secretsDir | Out-Null
+& icacls.exe $secretsDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Failed to apply SYSTEM/Administrators-only ACL on $secretsDir (exit $LASTEXITCODE)" }
+
+# 3. Stop existing AuDeskHostService if present, deploy binaries without self-copy (#03).
 $svcName = 'AuDeskHostService'
 if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {
     Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
@@ -57,22 +160,49 @@ if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {
 Get-Process -Name 'audesk-host-ui' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-Copy-Item -Force -LiteralPath $serviceExe -Destination (Join-Path $InstallDir 'audesk-host-service.exe')
-Copy-Item -Force -LiteralPath $hookExe -Destination (Join-Path $InstallDir 'audesk-hook.exe')
-Copy-Item -Force -LiteralPath $uiExe -Destination (Join-Path $InstallDir 'audesk-host-ui.exe')
-
 $installedService = Join-Path $InstallDir 'audesk-host-service.exe'
 $installedHook = Join-Path $InstallDir 'audesk-hook.exe'
 $installedUI = Join-Path $InstallDir 'audesk-host-ui.exe'
 
-# 4. Register / update Windows Service (Session 0, auto-start).
-$svcBinPath = '"{0}" -config "{1}" -log "{2}"' -f $installedService, (Join-Path $DataDir 'config.json'), (Join-Path $DataDir 'host-service.log')
+Copy-FileIfDifferent -Source $serviceExe -Destination $installedService
+Copy-FileIfDifferent -Source $hookExe -Destination $installedHook
+Copy-FileIfDifferent -Source $uiExe -Destination $installedUI
+
+# Write product install manifest for safe manifest-only uninstallation (#20).
+$manifestFiles = New-Object System.Collections.Generic.List[string]
+$manifestFiles.Add('audesk-host-service.exe')
+$manifestFiles.Add('audesk-hook.exe')
+$manifestFiles.Add('audesk-host-ui.exe')
+foreach ($relScript in @('scripts\Install-AuDeskHost.ps1', 'scripts\Uninstall-AuDeskHost.ps1')) {
+    if (Test-Path -LiteralPath (Join-Path $InstallDir $relScript) -PathType Leaf) {
+        $manifestFiles.Add($relScript)
+    }
+}
+$manifestObj = [ordered]@{
+    product        = 'AuDeskHost'
+    schema_version = 1
+    installed_at   = (Get-Date).ToUniversalTime().ToString('o')
+    files          = $manifestFiles.ToArray()
+}
+$manifestPath = Join-Path $InstallDir '.audesk-manifest.json'
+[System.IO.File]::WriteAllText($manifestPath, ($manifestObj | ConvertTo-Json -Depth 4), [System.Text.UTF8Encoding]::new($false))
+
+# 4. Register / update Windows Service (Session 0, auto-start) using split settings.json and scoped operator SID (#05, #35).
+$settingsPath = Join-Path $DataDir 'settings.json'
+$logPath = Join-Path $DataDir 'host-service.log'
+$svcBinPath = '"{0}" -config "{1}" -log "{2}"' -f $installedService, $settingsPath, $logPath
+if ($resolvedOperatorSid -ne '') {
+    $svcBinPath += (' -operator-sid "{0}"' -f $resolvedOperatorSid)
+}
+
 if (-not (Get-Service -Name $svcName -ErrorAction SilentlyContinue)) {
     & sc.exe create $svcName binPath= $svcBinPath start= auto DisplayName= "AuDesk Host Service" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed for $svcName (exit $LASTEXITCODE)" }
     & sc.exe description $svcName "AuDesk WireGuard-free ICE/QUIC Relay and LAN Discovery Service" | Out-Null
     & sc.exe failure $svcName reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
 } else {
     & sc.exe config $svcName binPath= $svcBinPath start= auto | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed for $svcName (exit $LASTEXITCODE)" }
 }
 
 # 5. Scoped Windows Firewall rules (ICE UDP 47320-47399 + LAN probe UDP 49017).
@@ -92,22 +222,70 @@ foreach ($r in $rules) {
 Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' `
     -Name 'AuDeskHostUI' -Value ('"{0}" -minimized' -f $installedUI)
 
-# 7. Optionally configure Apollo sunshine.conf hooks (with automatic backup).
+# 7. Optionally merge AuDesk Apollo hooks into sunshine.conf while preserving existing user commands (#20).
 if ($ConfigureApolloHooks) {
     $confPath = Join-Path $apolloDir 'config\sunshine.conf'
     if (Test-Path -LiteralPath $confPath -PathType Leaf) {
         $backup = $confPath + '.pre-audesk-' + (Get-Date -Format 'yyyyMMddHHmmss')
         Copy-Item -LiteralPath $confPath -Destination $backup
-        $prepJson = '[{"do":"\"' + ($installedHook -replace '\\','\\\\') + '\" cursor small","undo":"\"' + ($installedHook -replace '\\','\\\\') + '\" cursor restore","elevated":false}]'
-        $stateJson = '[{"do":"\"' + ($installedHook -replace '\\','\\\\') + '\" lock cancel","pause":"\"' + ($installedHook -replace '\\','\\\\') + '\" lock pause","undo":"\"' + ($installedHook -replace '\\','\\\\') + '\" lock end","elevated":false}]'
-        $lines = Get-Content -LiteralPath $confPath
-        $lines = $lines | Where-Object { $_ -notmatch '^\s*global_prep_cmd\s*=' -and $_ -notmatch '^\s*global_state_cmd\s*=' }
-        $lines += "global_prep_cmd = $prepJson"
-        $lines += "global_state_cmd = $stateJson"
-        Set-Content -LiteralPath $confPath -Value $lines -Encoding UTF8
-        Write-Host "Updated Apollo hooks in $confPath (backup saved to $backup)"
+
+        $rawLines = @([System.IO.File]::ReadAllLines($confPath))
+        $existingPrep = ''
+        $existingState = ''
+        foreach ($line in $rawLines) {
+            if ($line -match '^\s*global_prep_cmd\s*=\s*(.*)$') { $existingPrep = $Matches[1] }
+            if ($line -match '^\s*global_state_cmd\s*=\s*(.*)$') { $existingState = $Matches[1] }
+        }
+
+        $prepEntry = [ordered]@{
+            do       = ('"{0}" cursor small' -f $installedHook)
+            undo     = ('"{0}" cursor restore' -f $installedHook)
+            elevated = $false
+        }
+        $stateEntry = [ordered]@{
+            do       = ('"{0}" lock cancel' -f $installedHook)
+            pause    = ('"{0}" lock pause' -f $installedHook)
+            undo     = ('"{0}" lock end' -f $installedHook)
+            elevated = $false
+        }
+
+        $mergedPrep = Merge-ApolloHookArray -ExistingJson $existingPrep -AuDeskEntry $prepEntry
+        $mergedState = Merge-ApolloHookArray -ExistingJson $existingState -AuDeskEntry $stateEntry
+
+        $outLines = New-Object System.Collections.Generic.List[string]
+        $wrotePrep = $false
+        $wroteState = $false
+        foreach ($line in $rawLines) {
+            if ($line -match '^\s*global_prep_cmd\s*=') {
+                if (-not $wrotePrep) {
+                    $outLines.Add("global_prep_cmd = $mergedPrep")
+                    $wrotePrep = $true
+                }
+                continue
+            }
+            if ($line -match '^\s*global_state_cmd\s*=') {
+                if (-not $wroteState) {
+                    $outLines.Add("global_state_cmd = $mergedState")
+                    $wroteState = $true
+                }
+                continue
+            }
+            $outLines.Add($line)
+        }
+        if (-not $wrotePrep) { $outLines.Add("global_prep_cmd = $mergedPrep") }
+        if (-not $wroteState) { $outLines.Add("global_state_cmd = $mergedState") }
+
+        [System.IO.File]::WriteAllLines($confPath, $outLines.ToArray(), [System.Text.UTF8Encoding]::new($false))
+        Write-Host "Merged AuDesk hooks into $confPath while preserving existing entries (backup saved to $backup)"
     }
 }
 
+# 8. Start service and explicitly verify Running state (#03).
 Start-Service -Name $svcName
-Write-Host "AuDesk Host installed and service started successfully."
+$svcObj = Get-Service -Name $svcName
+$svcObj.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(15))
+$svcObj.Refresh()
+if ($svcObj.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
+    throw "Service $svcName failed to enter Running state (current state: $($svcObj.Status))."
+}
+Write-Host "AuDesk Host installed and service verified Running."

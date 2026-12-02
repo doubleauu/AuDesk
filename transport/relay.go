@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"audesk/protocol"
@@ -14,7 +15,9 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-const relayKeepAliveInterval = 15 * time.Second
+// Keepalive interval stays well below QUIC MaxIdleTimeout (12s) so NAT port
+// changes trigger rapid re-binding before QUIC declares idle timeout.
+const relayKeepAliveInterval = 4 * time.Second
 
 // RelaySession establishes an end-to-end authenticated QUIC tunnel over an
 // Audesk single-port UDP relay (IPv4 or IPv6), replacing WireGuard fallback.
@@ -23,6 +26,7 @@ type RelaySession struct {
 	fingerprint string
 	ctx         context.Context
 	cancel      context.CancelFunc
+	seq         atomic.Uint64
 
 	mu           sync.Mutex
 	run          bool
@@ -31,11 +35,18 @@ type RelaySession struct {
 }
 
 func NewRelaySession() (*RelaySession, error) {
+	return NewRelaySessionContext(context.Background())
+}
+
+func NewRelaySessionContext(parent context.Context) (*RelaySession, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
 	cert, fp, err := MakeEphemeralCert()
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	return &RelaySession{
 		cert:        cert,
 		fingerprint: fp,
@@ -48,9 +59,10 @@ func (r *RelaySession) Fingerprint() string {
 	return r.fingerprint
 }
 
-// Connect binds to the VPS UDP relay, waits for relay ACK, and runs the
-// mutually pinned QUIC handshake over the relay socket.
-// role must be protocol.RelayRoleClient (initiator=true) or protocol.RelayRoleHost (initiator=false).
+// Connect binds to the VPS UDP relay using an HMAC-authenticated monotonic
+// sequence frame, waits for matching ACK, and runs the mutually pinned QUIC
+// handshake. If Connect fails at any stage (including QUIC after bind ACK),
+// resources are released and r remains reusable for a fallback address family.
 func (r *RelaySession) Connect(
 	relayAddr string,
 	sessionIDHex string,
@@ -74,7 +86,7 @@ func (r *RelaySession) Connect(
 	r.mu.Lock()
 	if r.run {
 		r.mu.Unlock()
-		return nil, errors.New("relay session already used")
+		return nil, errors.New("relay session already in use")
 	}
 	r.run = true
 	r.mu.Unlock()
@@ -104,7 +116,6 @@ func (r *RelaySession) Connect(
 		resetOnErr()
 		return nil, fmt.Errorf("dial relay UDP: %w", err)
 	}
-	// Best-effort larger socket buffers for bursty high-bitrate video streams.
 	_ = udpConn.SetReadBuffer(2 * 1024 * 1024)
 	_ = udpConn.SetWriteBuffer(2 * 1024 * 1024)
 
@@ -116,6 +127,7 @@ func (r *RelaySession) Connect(
 		sessionID: sessionID,
 		role:      role,
 		roleToken: roleToken,
+		seq:       &r.seq,
 		local:     hostSynth,
 		remote:    clientSynth,
 	}
@@ -124,7 +136,7 @@ func (r *RelaySession) Connect(
 	}
 
 	if err := packet.bind(ctx); err != nil {
-		udpConn.Close()
+		_ = udpConn.Close()
 		resetOnErr()
 		return nil, fmt.Errorf("relay bind handshake: %w", err)
 	}
@@ -134,7 +146,6 @@ func (r *RelaySession) Connect(
 	go func() {
 		ticker := time.NewTicker(relayKeepAliveInterval)
 		defer ticker.Stop()
-		bindFrame := protocol.EncodeBindFrame(role, sessionID, roleToken)
 		for {
 			select {
 			case <-keepaliveDone:
@@ -142,6 +153,8 @@ func (r *RelaySession) Connect(
 			case <-r.ctx.Done():
 				return
 			case <-ticker.C:
+				nextSeq := r.seq.Add(1)
+				bindFrame := protocol.EncodeBindFrame(role, sessionID, nextSeq, roleToken)
 				_, _ = udpConn.Write(bindFrame[:])
 			}
 		}
@@ -150,7 +163,8 @@ func (r *RelaySession) Connect(
 	connection, qTransport, err := connectPinnedQUIC(ctx, packet, packet.remote, r.cert, remoteFingerprint, initiator)
 	if err != nil {
 		close(keepaliveDone)
-		udpConn.Close()
+		_ = udpConn.Close()
+		resetOnErr()
 		return nil, err
 	}
 
@@ -163,12 +177,12 @@ func (r *RelaySession) Connect(
 	go func() {
 		select {
 		case <-r.ctx.Done():
-			connection.CloseWithError(0, "ending relay session")
+			_ = connection.CloseWithError(0, "ending relay session")
 		case <-connection.Context().Done():
 		}
 		close(keepaliveDone)
-		qTransport.Close()
-		udpConn.Close()
+		_ = qTransport.Close()
+		_ = udpConn.Close()
 	}()
 	return connection, nil
 }
@@ -188,16 +202,18 @@ type relayPacketConn struct {
 	sessionID     protocol.RelaySessionID
 	role          byte
 	roleToken     protocol.RelayToken
+	seq           *atomic.Uint64
 	local, remote *net.UDPAddr
 }
 
 func (p *relayPacketConn) bind(ctx context.Context) error {
-	bindFrame := protocol.EncodeBindFrame(p.role, p.sessionID, p.roleToken)
 	var buf [64]byte
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		seqNum := p.seq.Add(1)
+		bindFrame := protocol.EncodeBindFrame(p.role, p.sessionID, seqNum, p.roleToken)
 		if _, err := p.conn.Write(bindFrame[:]); err != nil {
 			return err
 		}
@@ -214,29 +230,36 @@ func (p *relayPacketConn) bind(ctx context.Context) error {
 			}
 			return err
 		}
-		if id, ok := protocol.DecodeAckFrame(buf[:n]); ok && id == p.sessionID {
+		if id, ackSeq, ok := protocol.DecodeAckFrame(buf[:n]); ok && id == p.sessionID && ackSeq >= 1 {
 			return nil
 		}
 	}
 }
 
 func (p *relayPacketConn) ReadFrom(dst []byte) (int, net.Addr, error) {
-	var raw [2048]byte
+	// Read 2 extra bytes beyond RelayMaxFrameLen to detect & discard oversized frames whole.
+	var raw [protocol.RelayMaxFrameLen + 2]byte
 	for {
 		n, err := p.conn.Read(raw[:])
 		if err != nil {
 			return 0, nil, err
 		}
-		// Ignore periodic bind ACKs during normal QUIC streaming.
-		if _, isAck := protocol.DecodeAckFrame(raw[:n]); isAck {
+		if n > protocol.RelayMaxFrameLen {
+			continue
+		}
+		if _, _, isAck := protocol.DecodeAckFrame(raw[:n]); isAck {
 			continue
 		}
 		id, payload, ok := protocol.DecodeDataFrame(raw[:n])
 		if !ok || id != p.sessionID {
 			continue
 		}
-		copied := copy(dst, payload)
-		return copied, p.remote, nil
+		// Never silently truncate a QUIC packet if caller buffer is smaller than payload.
+		if len(payload) > len(dst) {
+			continue
+		}
+		copy(dst, payload)
+		return len(payload), p.remote, nil
 	}
 }
 
@@ -244,10 +267,10 @@ func (p *relayPacketConn) WriteTo(payload []byte, destination net.Addr) (int, er
 	if destination == nil || destination.String() != p.remote.String() {
 		return 0, errors.New("destination is outside this relay session")
 	}
-	if len(payload)+protocol.RelayDataHeaderLen > 1600 {
-		return 0, errors.New("relay packet exceeds maximum frame size")
+	if len(payload) == 0 || len(payload) > protocol.RelayMaxPayloadLen {
+		return 0, errors.New("relay packet exceeds maximum unified payload size")
 	}
-	var frame [1600]byte
+	var frame [protocol.RelayMaxFrameLen]byte
 	protocol.WriteDataHeader(frame[:protocol.RelayDataHeaderLen], p.sessionID)
 	copy(frame[protocol.RelayDataHeaderLen:], payload)
 	if _, err := p.conn.Write(frame[:protocol.RelayDataHeaderLen+len(payload)]); err != nil {

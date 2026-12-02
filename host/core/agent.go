@@ -29,8 +29,15 @@ type ActiveTunnel struct {
 	StartedAt        int64  `json:"started_at"`
 }
 
+type managedTunnel struct {
+	info       ActiveTunnel
+	clientFP   string
+	cancelFunc context.CancelFunc
+}
+
 type AgentStatus struct {
 	Config         PublicConfig   `json:"config"`
+	ConfigVersion  uint64         `json:"config_version"`
 	ServerOnline   bool           `json:"server_online"`
 	ServerRTTMs    int64          `json:"server_rtt_ms"`
 	ServerError    string         `json:"server_error,omitempty"`
@@ -58,12 +65,15 @@ type Agent struct {
 	pollClient *http.Client
 	lanPub     *lan.Publisher
 
+	cfgWriteMu sync.Mutex // Serializes config mutations + disk persistence + worker restart (#18)
+
 	mu             sync.RWMutex
 	cfg            HostConfig
+	cfgVersion     uint64
 	serverOnline   bool
 	serverRTTMs    int64
 	serverErr      string
-	activeTunnels  map[string]ActiveTunnel
+	activeTunnels  map[string]*managedTunnel
 	lastRouteLabel string
 	lastSessionAt  int64
 
@@ -87,7 +97,7 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 	}
 
 	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
-	baseTransport.Proxy = nil // Never hijack local/relay signaling through system proxies.
+	baseTransport.Proxy = nil
 
 	noRedirect := func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -100,7 +110,8 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 		opts:          opts,
 		logs:          logs,
 		cfg:           cfg,
-		activeTunnels: make(map[string]ActiveTunnel),
+		cfgVersion:    1,
+		activeTunnels: make(map[string]*managedTunnel),
 		rootCtx:       rootCtx,
 		rootCancel:    rootCancel,
 		httpClient: &http.Client{
@@ -154,10 +165,11 @@ func (a *Agent) Snapshot() AgentStatus {
 	a.mu.RLock()
 	tunnels := make([]ActiveTunnel, 0, len(a.activeTunnels))
 	for _, t := range a.activeTunnels {
-		tunnels = append(tunnels, t)
+		tunnels = append(tunnels, t.info)
 	}
 	status := AgentStatus{
 		Config:         a.cfg.Public(),
+		ConfigVersion:  a.cfgVersion,
 		ServerOnline:   a.serverOnline,
 		ServerRTTMs:    a.serverRTTMs,
 		ServerError:    a.serverErr,
@@ -189,13 +201,11 @@ func (a *Agent) Enroll(ctx context.Context, serverURL, enrollToken, hostName, ap
 		return PublicConfig{}, errors.New("enroll token is too short")
 	}
 
-	a.mu.RLock()
-	existingID := a.cfg.HostID
-	a.mu.RUnlock()
+	a.cfgWriteMu.Lock()
+	defer a.cfgWriteMu.Unlock()
 
 	var resp protocol.EnrollHostResponse
 	err = a.doJSON(ctx, a.httpClient, "POST", cleanURL+"/api/v2/hosts/enroll", enrollToken, protocol.EnrollHostRequest{
-		HostID:           existingID,
 		Name:             cleanName,
 		ApolloCertSHA256: cleanCert,
 	}, &resp)
@@ -203,46 +213,64 @@ func (a *Agent) Enroll(ctx context.Context, serverURL, enrollToken, hostName, ap
 		a.logs.Error("enroll", "Host enrollment failed: %v", err)
 		return PublicConfig{}, err
 	}
+	if !protocol.IsHexID(resp.HostID, 16) || strings.TrimSpace(resp.HostToken) == "" ||
+		resp.STUNPort <= 0 || resp.STUNPort > 65535 || resp.RelayPort <= 0 || resp.RelayPort > 65535 {
+		return PublicConfig{}, errors.New("server returned incomplete enrollment response")
+	}
 
-	a.mu.Lock()
-	a.cfg.ServerURL = cleanURL
-	a.cfg.HostID = resp.HostID
-	a.cfg.HostName = cleanName
-	a.cfg.HostToken = resp.HostToken
-	a.cfg.ApolloCertSHA256 = cleanCert
-	a.cfg.STUNPort = resp.STUNPort
-	a.cfg.RelayPort = resp.RelayPort
-	a.cfg.RelayIPv4 = resp.RelayIPv4
-	a.cfg.RelayIPv6 = resp.RelayIPv6
-	newCfg := a.cfg
-	a.mu.Unlock()
+	candidate := a.Config()
+	candidate.ServerURL = cleanURL
+	candidate.HostID = resp.HostID
+	candidate.HostName = cleanName
+	candidate.HostToken = resp.HostToken
+	candidate.ApolloCertSHA256 = cleanCert
+	candidate.STUNPort = resp.STUNPort
+	candidate.RelayPort = resp.RelayPort
+	candidate.RelayIPv4 = resp.RelayIPv4
+	candidate.RelayIPv6 = resp.RelayIPv6
 
-	if err := SaveConfig(a.opts.ConfigPath, newCfg); err != nil {
+	// Persist atomically BEFORE committing to memory or switching workers (#18).
+	if err := SaveConfig(a.opts.ConfigPath, candidate); err != nil {
 		return PublicConfig{}, fmt.Errorf("save host config: %w", err)
 	}
-	a.logs.Info("enroll", "Enrolled host %s (%s) with server", newCfg.HostName, newCfg.HostID)
+
+	a.mu.Lock()
+	a.cfg = candidate
+	a.cfgVersion++
+	a.serverOnline = false
+	a.serverRTTMs = 0
+	a.mu.Unlock()
+
+	a.logs.Info("enroll", "Enrolled host %s (%s) with server", candidate.HostName, candidate.HostID)
 	a.restartWorkers()
-	return newCfg.Public(), nil
+	return candidate.Public(), nil
 }
 
 func (a *Agent) UpdateSettings(wlanAlias string, enableSmallCursor, enableAutoLock bool, autoLockDelaySec int) (PublicConfig, error) {
 	if autoLockDelaySec < 0 || autoLockDelaySec > 300 {
 		return PublicConfig{}, errors.New("auto_lock_delay_sec must be 0..300")
 	}
-	a.mu.Lock()
-	a.cfg.WlanAlias = strings.TrimSpace(wlanAlias)
-	a.cfg.EnableSmallCursor = enableSmallCursor
-	a.cfg.EnableAutoLock = enableAutoLock
-	a.cfg.AutoLockDelaySec = autoLockDelaySec
-	newCfg := a.cfg
-	a.mu.Unlock()
+	a.cfgWriteMu.Lock()
+	defer a.cfgWriteMu.Unlock()
 
-	if err := SaveConfig(a.opts.ConfigPath, newCfg); err != nil {
+	candidate := a.Config()
+	candidate.WlanAlias = strings.TrimSpace(wlanAlias)
+	candidate.EnableSmallCursor = enableSmallCursor
+	candidate.EnableAutoLock = enableAutoLock
+	candidate.AutoLockDelaySec = autoLockDelaySec
+
+	if err := SaveConfig(a.opts.ConfigPath, candidate); err != nil {
 		return PublicConfig{}, err
 	}
-	a.lanPub.SetPreferredAlias(newCfg.WlanAlias)
+
+	a.mu.Lock()
+	a.cfg = candidate
+	a.cfgVersion++
+	a.mu.Unlock()
+
+	a.lanPub.SetPreferredAlias(candidate.WlanAlias)
 	a.logs.Info("config", "Updated host settings (small_cursor=%v, auto_lock=%v, delay=%ds)", enableSmallCursor, enableAutoLock, autoLockDelaySec)
-	return newCfg.Public(), nil
+	return candidate.Public(), nil
 }
 
 func (a *Agent) CreatePairCode(ctx context.Context, ttlSeconds int) (protocol.CreatePairCodeResponse, error) {
@@ -259,6 +287,9 @@ func (a *Agent) CreatePairCode(ctx context.Context, ttlSeconds int) (protocol.Cr
 	)
 	if err != nil {
 		return protocol.CreatePairCodeResponse{}, err
+	}
+	if resp.PairCode == "" {
+		return protocol.CreatePairCodeResponse{}, errors.New("server returned empty pair_code")
 	}
 	if resp.PairURI == "" && strings.HasPrefix(cfg.ServerURL, "https://") {
 		if uri, err := protocol.FormatPairURI(protocol.PairURI{
@@ -306,8 +337,26 @@ func (a *Agent) RevokeClient(ctx context.Context, clientCertSHA256 string) error
 	); err != nil {
 		return err
 	}
-	a.logs.Warn("pair", "Revoked client %s...", cleanFP[:12])
+	disconnected := a.disconnectClient(cleanFP)
+	a.logs.Warn("pair", "Revoked client %s (closed %d active tunnel(s))", shortID(cleanFP, 12), disconnected)
 	return nil
+}
+
+// disconnectClient immediately terminates all active ICE/Relay tunnels belonging to clientFP (#07).
+func (a *Agent) disconnectClient(clientFP string) int {
+	cleanFP := strings.ToLower(strings.TrimSpace(clientFP))
+	var cancels []context.CancelFunc
+	a.mu.RLock()
+	for _, t := range a.activeTunnels {
+		if t.clientFP == cleanFP && t.cancelFunc != nil {
+			cancels = append(cancels, t.cancelFunc)
+		}
+	}
+	a.mu.RUnlock()
+	for _, fn := range cancels {
+		fn()
+	}
+	return len(cancels)
 }
 
 func (a *Agent) ProbeServerHealth(ctx context.Context) (int64, error) {
@@ -321,6 +370,9 @@ func (a *Agent) ProbeServerHealth(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	rtt := time.Since(start).Milliseconds()
+	if rtt < 1 {
+		rtt = 1
+	}
 	a.mu.Lock()
 	a.serverRTTMs = rtt
 	a.mu.Unlock()
@@ -333,6 +385,7 @@ func (a *Agent) restartWorkers() {
 		a.runCancel()
 	}
 	a.loopMu.Unlock()
+	// Wait for LAN worker, polling worker, AND all active handlePending tunnels to exit (#17)!
 	a.wg.Wait()
 
 	cfg := a.Config()
@@ -369,13 +422,13 @@ func (a *Agent) pollLoop(ctx context.Context) {
 	slots := make(chan struct{}, 2)
 	a.logs.Info("signal", "Connected signaling worker for host %s", a.Config().HostID)
 	wasOffline := false
+	hasMeasuredRTT := false
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		cfg := a.Config()
-		start := time.Now()
 		var resp protocol.PendingSessionResponse
 		err := a.doJSON(ctx, a.pollClient, "GET", cfg.ServerURL+"/api/v2/hosts/"+cfg.HostID+"/sessions/pending", cfg.HostToken, nil, &resp)
 		if err != nil {
@@ -384,7 +437,7 @@ func (a *Agent) pollLoop(ctx context.Context) {
 			}
 			a.mu.Lock()
 			a.serverOnline = false
-			a.serverErr = err.Error()
+			a.serverErr = SanitizeLogMessage(err.Error())
 			a.mu.Unlock()
 			if !wasOffline {
 				a.logs.Warn("signal", "Server signaling unavailable: %v", err)
@@ -401,16 +454,15 @@ func (a *Agent) pollLoop(ctx context.Context) {
 		a.mu.Lock()
 		a.serverOnline = true
 		a.serverErr = ""
-		if resp.Pending != nil {
-			a.serverRTTMs = time.Since(start).Milliseconds()
-		}
 		a.mu.Unlock()
 		if wasOffline {
 			a.logs.Info("signal", "Server signaling restored")
 			wasOffline = false
+			hasMeasuredRTT = false
 		}
-		// Measure quick health RTT on first connect if not yet measured.
-		if a.Snapshot().ServerRTTMs == 0 {
+		// Measure genuine RTT via independent /healthz probe (#40).
+		if !hasMeasuredRTT {
+			hasMeasuredRTT = true
 			go func() {
 				pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 				defer cancel()
@@ -418,28 +470,73 @@ func (a *Agent) pollLoop(ctx context.Context) {
 			}()
 		}
 
+		// Handle server-pushed client revocations immediately (#07).
+		for _, revokedFP := range resp.RevokedClients {
+			if cleanFP, err := protocol.NormalizeFingerprint(revokedFP); err == nil {
+				if n := a.disconnectClient(cleanFP); n > 0 {
+					a.logs.Warn("bridge", "Disconnected %d active tunnel(s) for revoked client %s", n, shortID(cleanFP, 12))
+				}
+			}
+		}
+
 		if resp.Pending == nil {
+			continue
+		}
+		if !protocol.IsHexID(resp.Pending.ID, 32) {
+			a.logs.Warn("signal", "Ignoring malformed pending session id")
 			continue
 		}
 		select {
 		case slots <- struct{}{}:
 			pending := resp.Pending
+			a.wg.Add(1)
 			go func() {
+				defer a.wg.Done()
 				defer func() { <-slots }()
 				a.handlePending(ctx, cfg, pending)
 			}()
 		default:
-			a.logs.Warn("signal", "Ignoring incoming session %s: both bridge slots busy", resp.Pending.ID[:8])
+			busyID := resp.Pending.ID
+			a.logs.Warn("signal", "Rejecting session %s: both bridge slots busy", shortID(busyID, 8))
+			go func(id string) {
+				rCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				defer cancel()
+				_ = a.doJSON(rCtx, a.httpClient, "POST",
+					cfg.ServerURL+"/api/v2/hosts/"+cfg.HostID+"/sessions/"+id+"/reject",
+					cfg.HostToken, protocol.SessionRejectRequest{Reason: "busy"}, nil)
+			}(busyID)
 		}
 	}
 }
 
-func (a *Agent) handlePending(ctx context.Context, cfg HostConfig, pending *protocol.PendingSession) {
-	shortClient := pending.ClientCertSHA256
-	if len(shortClient) > 12 {
-		shortClient = shortClient[:12]
+func (a *Agent) handlePending(parentCtx context.Context, cfg HostConfig, pending *protocol.PendingSession) {
+	tunnelCtx, tunnelCancel := context.WithCancel(parentCtx)
+	defer tunnelCancel()
+
+	fullClientFP := strings.ToLower(strings.TrimSpace(pending.ClientCertSHA256))
+	shortClient := shortID(fullClientFP, 12)
+	shortSess := shortID(pending.ID, 8)
+	a.logs.Info("bridge", "Incoming %s session %s from client %s", pending.Mode, shortSess, shortClient)
+
+	// Register early so revocation during handshake also aborts this session!
+	a.mu.Lock()
+	a.activeTunnels[pending.ID] = &managedTunnel{
+		info: ActiveTunnel{
+			SessionID:        pending.ID,
+			Mode:             pending.Mode,
+			Path:             "connecting...",
+			ClientCertPrefix: shortClient,
+			StartedAt:        time.Now().Unix(),
+		},
+		clientFP:   fullClientFP,
+		cancelFunc: tunnelCancel,
 	}
-	a.logs.Info("bridge", "Incoming %s session %s from client %s", pending.Mode, pending.ID[:8], shortClient)
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		delete(a.activeTunnels, pending.ID)
+		a.mu.Unlock()
+	}()
 
 	var (
 		conn      *quic.Conn
@@ -450,44 +547,36 @@ func (a *Agent) handlePending(ctx context.Context, cfg HostConfig, pending *prot
 
 	switch pending.Mode {
 	case protocol.SessionModeICE:
-		conn, pathLabel, closeFn, err = a.acceptICE(ctx, cfg, pending)
+		conn, pathLabel, closeFn, err = a.acceptICE(tunnelCtx, cfg, pending)
 	case protocol.SessionModeRelay:
-		conn, pathLabel, closeFn, err = a.acceptRelay(ctx, cfg, pending)
+		conn, pathLabel, closeFn, err = a.acceptRelay(tunnelCtx, cfg, pending)
 	default:
 		a.logs.Warn("bridge", "Unsupported session mode %q", pending.Mode)
 		return
 	}
 	if err != nil {
-		a.logs.Warn("bridge", "Session %s (%s) failed: %v", pending.ID[:8], pending.Mode, err)
+		a.logs.Warn("bridge", "Session %s (%s) failed: %v", shortSess, pending.Mode, err)
 		return
 	}
 	defer closeFn()
 
-	tunnel := ActiveTunnel{
-		SessionID:        pending.ID,
-		Mode:             pending.Mode,
-		Path:             pathLabel,
-		ClientCertPrefix: shortClient,
-		StartedAt:        time.Now().Unix(),
-	}
+	now := time.Now().Unix()
 	a.mu.Lock()
-	a.activeTunnels[pending.ID] = tunnel
+	if mt, ok := a.activeTunnels[pending.ID]; ok {
+		mt.info.Path = pathLabel
+		mt.info.StartedAt = now
+	}
 	a.lastRouteLabel = pathLabel
-	a.lastSessionAt = tunnel.StartedAt
+	a.lastSessionAt = now
 	a.mu.Unlock()
-	defer func() {
-		a.mu.Lock()
-		delete(a.activeTunnels, pending.ID)
-		a.mu.Unlock()
-	}()
 
-	a.logs.Info("bridge", "Session %s established via %s", pending.ID[:8], pathLabel)
+	a.logs.Info("bridge", "Session %s established via %s", shortSess, pending.Mode)
 	serveFn := transport.ServeHost
 	if a.opts.ServeConnOverride != nil {
 		serveFn = a.opts.ServeConnOverride
 	}
-	if err := serveFn(conn); err != nil && ctx.Err() == nil {
-		a.logs.Info("bridge", "Session %s ended: %v", pending.ID[:8], err)
+	if err := serveFn(conn); err != nil && tunnelCtx.Err() == nil {
+		a.logs.Info("bridge", "Session %s ended: %v", shortSess, err)
 	}
 }
 
@@ -505,7 +594,7 @@ func (a *Agent) acceptICE(ctx context.Context, cfg HostConfig, pending *protocol
 			stunURL = "stun:" + net.JoinHostPort(u.Hostname(), fmt.Sprintf("%d", port))
 		}
 	}
-	sess, err := transport.NewICESession(stunURL, a.opts.AllowLoopbackICE)
+	sess, err := transport.NewICESessionContext(ctx, stunURL, a.opts.AllowLoopbackICE)
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -531,7 +620,7 @@ func (a *Agent) acceptICE(ctx context.Context, cfg HostConfig, pending *protocol
 		sess.Close()
 		return nil, "", nil, err
 	}
-	return conn, "ICE " + sess.SelectedPath(), sess.Close, nil
+	return conn, "ICE P2P", sess.Close, nil
 }
 
 func (a *Agent) acceptRelay(ctx context.Context, cfg HostConfig, pending *protocol.PendingSession) (*quic.Conn, string, func(), error) {
@@ -539,7 +628,7 @@ func (a *Agent) acceptRelay(ctx context.Context, cfg HostConfig, pending *protoc
 		return nil, "", nil, errors.New("missing relay ticket")
 	}
 	rt := pending.Relay
-	sess, err := transport.NewRelaySession()
+	sess, err := transport.NewRelaySessionContext(ctx)
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -566,9 +655,17 @@ func (a *Agent) acceptRelay(ctx context.Context, cfg HostConfig, pending *protoc
 
 	var lastErr error
 	for _, target := range targets {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
 		conn, err := sess.Connect(target, rt.SessionID, rt.Token, rt.PeerFingerprint, protocol.RelayRoleHost, 6*time.Second)
 		if err == nil {
-			return conn, sess.SelectedPath(), sess.Close, nil
+			label := "UDP Relay (IPv4)"
+			if strings.Contains(sess.SelectedPath(), "udp6") {
+				label = "UDP Relay (IPv6)"
+			}
+			return conn, label, sess.Close, nil
 		}
 		lastErr = err
 	}
@@ -595,6 +692,13 @@ func candidateRelayTargets(serverURL string, rt *protocol.RelayTicket) []string 
 		}
 	}
 	return out
+}
+
+func shortID(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
 }
 
 func (a *Agent) validateServerURL(raw string) (string, error) {
@@ -645,7 +749,10 @@ func (a *Agent) doJSON(ctx context.Context, client *http.Client, method, targetU
 		}
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	if out != nil && len(raw) > 0 {
+	if out != nil {
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return errors.New("unexpected empty JSON response body")
+		}
 		if err := json.Unmarshal(raw, out); err != nil {
 			return fmt.Errorf("decode response: %w", err)
 		}

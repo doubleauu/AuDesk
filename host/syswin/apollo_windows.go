@@ -28,22 +28,32 @@ const (
 	ApolloWebUIURL    = "https://localhost:47990"
 )
 
+type StreamActivity string
+
+const (
+	StreamIdle    StreamActivity = "idle"
+	StreamActive  StreamActivity = "active"
+	StreamUnknown StreamActivity = "unknown"
+)
+
 var (
-	ErrStreamActive = errors.New("an Apollo streaming session is currently active")
+	ErrStreamActive        = errors.New("an Apollo streaming session is currently active")
+	ErrStreamStateUnknown  = errors.New("cannot determine Apollo stream activity safely")
 
 	modIphlpapi             = windows.NewLazySystemDLL("iphlpapi.dll")
 	procGetExtendedUdpTable = modIphlpapi.NewProc("GetExtendedUdpTable")
 )
 
 type ApolloStatus struct {
-	Installed      bool     `json:"installed"`
-	InstallDir     string   `json:"install_dir"`
-	ServiceState   string   `json:"service_state"` // "running", "stopped", "starting", "stopping", "missing", "unknown"
-	StreamActive   bool     `json:"stream_active"`
-	ActiveUDPPorts []uint16 `json:"active_udp_ports,omitempty"`
-	CertSHA256     string   `json:"cert_sha256,omitempty"`
-	WebUIURL       string   `json:"web_ui_url"`
-	Elevated       bool     `json:"elevated"`
+	Installed      bool           `json:"installed"`
+	InstallDir     string         `json:"install_dir"`
+	ServiceState   string         `json:"service_state"` // "running", "stopped", "starting", "stopping", "missing", "unknown"
+	StreamState    StreamActivity `json:"stream_state"`  // "idle", "active", "unknown"
+	StreamActive   bool           `json:"stream_active"`
+	ActiveUDPPorts []uint16       `json:"active_udp_ports,omitempty"`
+	CertSHA256     string         `json:"cert_sha256,omitempty"`
+	WebUIURL       string         `json:"web_ui_url"`
+	Elevated       bool           `json:"elevated"`
 }
 
 func ApolloInstallDir() string {
@@ -60,14 +70,15 @@ func IsElevated() bool {
 func DetectApolloStatus() ApolloStatus {
 	dir := ApolloInstallDir()
 	_, exeErr := os.Stat(filepath.Join(dir, "sunshine.exe"))
-	ports, _ := ActiveStreamUDPPorts()
+	state, ports, _ := ProbeStreamActivity()
 	certFP, _ := ReadApolloCertFingerprint(dir)
 
 	return ApolloStatus{
 		Installed:      exeErr == nil,
 		InstallDir:     dir,
 		ServiceState:   QueryServiceState(ApolloServiceName),
-		StreamActive:   len(ports) > 0,
+		StreamState:    state,
+		StreamActive:   state == StreamActive,
 		ActiveUDPPorts: ports,
 		CertSHA256:     certFP,
 		WebUIURL:       ApolloWebUIURL,
@@ -75,8 +86,6 @@ func DetectApolloStatus() ApolloStatus {
 	}
 }
 
-// QueryServiceState inspects a Windows service using minimal read-only rights
-// (works from both standard user and elevated/SYSTEM processes).
 func QueryServiceState(serviceName string) string {
 	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
@@ -125,9 +134,9 @@ func QueryServiceState(serviceName string) string {
 	}
 }
 
-// ActiveStreamUDPPorts checks Windows UDP listener tables (IPv4 + IPv6) for
-// Apollo's active streaming media ports 47998, 47999, 48000 natively via iphlpapi.
-func ActiveStreamUDPPorts() ([]uint16, error) {
+// ProbeStreamActivity returns a tri-state result (StreamActive / StreamIdle / StreamUnknown)
+// by inspecting both IPv4 and IPv6 Windows UDP tables for Apollo ports 47998-48000 (#19).
+func ProbeStreamActivity() (StreamActivity, []uint16, error) {
 	found := make(map[uint16]bool)
 	type familySpec struct {
 		family     uint32
@@ -141,11 +150,11 @@ func ActiveStreamUDPPorts() ([]uint16, error) {
 	for _, spec := range specs {
 		var size uint32
 		r1, _, _ := procGetExtendedUdpTable.Call(0, uintptr(unsafe.Pointer(&size)), 0, uintptr(spec.family), 1, 0)
+		if r1 == 0 && size == 0 {
+			continue
+		}
 		if r1 != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) {
-			if r1 == 0 {
-				continue
-			}
-			return nil, fmt.Errorf("GetExtendedUdpTable size query failed: %d", r1)
+			return StreamUnknown, nil, fmt.Errorf("GetExtendedUdpTable size query failed (%d)", r1)
 		}
 		var buf []byte
 		var res uintptr
@@ -164,11 +173,11 @@ func ActiveStreamUDPPorts() ([]uint16, error) {
 			}
 		}
 		if res != 0 || len(buf) < 4 {
-			continue
+			return StreamUnknown, nil, fmt.Errorf("GetExtendedUdpTable read failed (%d)", res)
 		}
 		count := int(binary.LittleEndian.Uint32(buf[:4]))
 		if 4+count*spec.rowSize > len(buf) {
-			continue
+			return StreamUnknown, nil, errors.New("GetExtendedUdpTable returned truncated table")
 		}
 		for i := 0; i < count; i++ {
 			off := 4 + i*spec.rowSize + spec.portOffset
@@ -184,11 +193,17 @@ func ActiveStreamUDPPorts() ([]uint16, error) {
 			out = append(out, p)
 		}
 	}
-	return out, nil
+	if len(out) > 0 {
+		return StreamActive, out, nil
+	}
+	return StreamIdle, nil, nil
 }
 
-// ReadApolloCertFingerprint reads only Apollo's public host certificate PEM and
-// returns its lowercase 64-hex SHA-256 fingerprint (never touches private keys).
+func ActiveStreamUDPPorts() ([]uint16, error) {
+	_, ports, err := ProbeStreamActivity()
+	return ports, err
+}
+
 func ReadApolloCertFingerprint(installDir string) (string, error) {
 	if installDir == "" {
 		installDir = ApolloInstallDir()
@@ -197,7 +212,6 @@ func ReadApolloCertFingerprint(installDir string) (string, error) {
 		filepath.Join(installDir, "config", "credentials", "cacert.pem"),
 		filepath.Join(installDir, "config", "sunshine_cert.pem"),
 	}
-	// Check sunshine.conf for an explicit `cert = ...` setting (read-only).
 	if rawConf, err := os.ReadFile(filepath.Join(installDir, "config", "sunshine.conf")); err == nil {
 		for _, line := range strings.Split(string(rawConf), "\n") {
 			line = strings.TrimSpace(line)
@@ -237,12 +251,15 @@ func ReadApolloCertFingerprint(installDir string) (string, error) {
 	return "", errors.New("Apollo public certificate not found")
 }
 
-// RestartApolloService safely restarts ApolloService (requires elevation/SYSTEM).
-// Refuses when an active stream is detected unless force is true.
+// RestartApolloService safely restarts ApolloService; refuses on BOTH StreamActive and StreamUnknown unless force=true (#19).
 func RestartApolloService(ctx context.Context, force bool) error {
 	if !force {
-		if ports, err := ActiveStreamUDPPorts(); err == nil && len(ports) > 0 {
+		state, _, _ := ProbeStreamActivity()
+		if state == StreamActive {
 			return ErrStreamActive
+		}
+		if state == StreamUnknown {
+			return ErrStreamStateUnknown
 		}
 	}
 	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
@@ -288,14 +305,14 @@ func RestartApolloService(ctx context.Context, force bool) error {
 	return errors.New("ApolloService did not reach running state in time")
 }
 
-// WaitIdleAndRestartApollo waits until Apollo has no active stream for 3 seconds, then restarts it.
+// WaitIdleAndRestartApollo counts ONLY confirmed StreamIdle samples before restarting (#19).
 func WaitIdleAndRestartApollo(ctx context.Context) error {
 	idleCount := 0
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		ports, _ := ActiveStreamUDPPorts()
-		if len(ports) == 0 {
+		state, _, _ := ProbeStreamActivity()
+		if state == StreamIdle {
 			idleCount++
 			if idleCount >= 3 {
 				return RestartApolloService(ctx, false)
@@ -311,18 +328,21 @@ func WaitIdleAndRestartApollo(ctx context.Context) error {
 	}
 }
 
-// SwitchToInternalDisplay switches Windows display topology back to the built-in display.
 func SwitchToInternalDisplay() error {
 	cmd := exec.Command("DisplaySwitch.exe", "/internal")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return cmd.Start()
 }
 
-// ResetVirtualDisplay restarts SudoMaker Virtual Display Adapter devices via pnputil.
+// ResetVirtualDisplay restarts strictly SudoMaker VDD devices via pnputil (#19).
 func ResetVirtualDisplay(ctx context.Context, force bool) error {
 	if !force {
-		if ports, err := ActiveStreamUDPPorts(); err == nil && len(ports) > 0 {
+		state, _, _ := ProbeStreamActivity()
+		if state == StreamActive {
 			return ErrStreamActive
+		}
+		if state == StreamUnknown {
+			return ErrStreamStateUnknown
 		}
 	}
 	listCmd := exec.CommandContext(ctx, "pnputil.exe", "/enum-devices", "/class", "Display")
@@ -345,6 +365,7 @@ func ResetVirtualDisplay(ctx context.Context, force bool) error {
 	return nil
 }
 
+// findSudoMakerInstances matches strictly SudoMaker VDD identifiers (never broad generic "virtual display").
 func findSudoMakerInstances(pnputilOutput string) []string {
 	var ids []string
 	var currentID string
@@ -369,7 +390,7 @@ func findSudoMakerInstances(pnputilOutput string) []string {
 				currentID = strings.TrimSpace(parts[1])
 			}
 		}
-		if strings.Contains(lower, "sudomaker") || strings.Contains(lower, "virtual display") {
+		if strings.Contains(lower, "sudomaker") || strings.Contains(lower, "suy_vdd") || strings.Contains(lower, "sudovda") {
 			isSudoMaker = true
 		}
 	}

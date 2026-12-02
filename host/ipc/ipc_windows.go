@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -24,9 +25,20 @@ import (
 
 const (
 	DefaultPipeName = `\\.\pipe\audesk-host-ipc`
-	// SYSTEM + Administrators + Interactive Users only (no remote SMB access).
-	elevatedPipeSDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)"
+	// Default elevated SDDL grants access strictly to SYSTEM + Built-in Administrators (#05).
+	// Never grants broad Interactive Users (IU); an optional single owner SID may be appended.
+	adminOnlyPipeSDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 )
+
+var validUserSID = regexp.MustCompile(`^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$`)
+
+func BuildPipeSDDL(operatorSID string) string {
+	sid := strings.TrimSpace(operatorSID)
+	if validUserSID.MatchString(sid) {
+		return adminOnlyPipeSDDL + "(A;;GA;;;" + sid + ")"
+	}
+	return adminOnlyPipeSDDL
+}
 
 type StatusPayload struct {
 	Agent         core.AgentStatus     `json:"agent"`
@@ -68,6 +80,10 @@ type Server struct {
 }
 
 func StartServer(pipeName string, agent *core.Agent) (*Server, error) {
+	return StartServerWithOperator(pipeName, "", agent)
+}
+
+func StartServerWithOperator(pipeName, operatorSID string, agent *core.Agent) (*Server, error) {
 	if pipeName == "" {
 		pipeName = DefaultPipeName
 	}
@@ -77,7 +93,7 @@ func StartServer(pipeName string, agent *core.Agent) (*Server, error) {
 		MessageMode:      false,
 	}
 	if syswin.IsElevated() {
-		pipeCfg.SecurityDescriptor = elevatedPipeSDDL
+		pipeCfg.SecurityDescriptor = BuildPipeSDDL(operatorSID)
 	}
 	ln, err := winio.ListenPipe(pipeName, pipeCfg)
 	if err != nil {
@@ -231,7 +247,7 @@ func (s *Server) handleRestartApollo(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := syswin.RestartApolloService(r.Context(), opt.Force); err != nil {
 		code := http.StatusInternalServerError
-		if errors.Is(err, syswin.ErrStreamActive) {
+		if errors.Is(err, syswin.ErrStreamActive) || errors.Is(err, syswin.ErrStreamStateUnknown) {
 			code = http.StatusConflict
 		}
 		writeErr(w, code, err.Error())
@@ -246,7 +262,7 @@ func (s *Server) handleResetVDD(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&opt)
 	if err := syswin.ResetVirtualDisplay(r.Context(), opt.Force); err != nil {
 		code := http.StatusInternalServerError
-		if errors.Is(err, syswin.ErrStreamActive) {
+		if errors.Is(err, syswin.ErrStreamActive) || errors.Is(err, syswin.ErrStreamStateUnknown) {
 			code = http.StatusConflict
 		}
 		writeErr(w, code, err.Error())
@@ -271,7 +287,16 @@ func (s *Server) handleHookEvent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid hook event")
 		return
 	}
-	s.agent.LogBuffer().Info("hook", "%s %s", ev.Event, ev.Message)
+	allowed := map[string]bool{
+		"cursor_small": true, "cursor_restore": true,
+		"lock_pause": true, "lock_end": true, "lock_cancel": true,
+		"display_recover": true,
+	}
+	if !allowed[ev.Event] {
+		writeErr(w, http.StatusBadRequest, "unsupported hook event")
+		return
+	}
+	s.agent.LogBuffer().Info("hook", "%s: %s", ev.Event, core.SanitizeLogMessage(ev.Message))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

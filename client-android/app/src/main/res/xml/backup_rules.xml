@@ -2,4 +2,7 @@
 <full-backup-content>
     <!-- Don't sync preferences because it often contains device-specific data -->
     <exclude domain="sharedpref" path="."/>
+    <!-- Never export or sync client RSA identity keypair across devices (#10) -->
+    <exclude domain="file" path="client.key"/>
+    <exclude domain="file" path="client.crt"/>
 </full-backup-content>

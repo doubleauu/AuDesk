@@ -51,6 +51,7 @@ public final class ApolloIceRoute implements AutoCloseable {
     private final Method closeMethod;
     private final String label;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private volatile Runnable onCloseCallback;
 
     private ApolloIceRoute(Object peer) throws ReflectiveOperationException {
         this(peer, LABEL);
@@ -63,12 +64,29 @@ public final class ApolloIceRoute implements AutoCloseable {
         ACTIVE_BRIDGES.incrementAndGet();
     }
 
+    static ApolloIceRoute createForTest(Object peer, String label) throws ReflectiveOperationException {
+        return new ApolloIceRoute(peer, label);
+    }
+
     public String getLabel() {
         return label;
     }
 
+    public boolean isClosed() {
+        return closed.get();
+    }
+
+    public void setOnCloseCallback(Runnable callback) {
+        this.onCloseCallback = callback;
+        if (closed.get() && callback != null) {
+            Runnable cb = this.onCloseCallback;
+            this.onCloseCallback = null;
+            if (cb != null) cb.run();
+        }
+    }
+
     public static boolean hasActiveBridge() {
-        return ACTIVE_BRIDGES.get() > 0;
+        return ACTIVE_BRIDGES.get() > 0 || AuDeskBridgeManager.hasActiveSlot();
     }
 
     /** Connects via AuDesk API v2 direct ICE P2P using a runtime host profile. */
@@ -111,7 +129,10 @@ public final class ApolloIceRoute implements AutoCloseable {
             for (int attempt = 0; attempt < 4 && answer == null; attempt++) {
                 JSONObject status = queryV2(client, pollUrl, "GET", EMPTY_BODY, identity, cancelHandle);
                 answer = status.optJSONObject("ice_answer");
-                if ("expired".equals(status.optString("status"))) break;
+                String st = status.optString("status", "");
+                if ("expired".equals(st) || "busy".equals(st) || "cancelled".equals(st)) {
+                    throw new IOException("AuDesk ICE session ended: " + st);
+                }
             }
             if (answer == null) {
                 throw new IOException("No ICE answer");
@@ -202,7 +223,10 @@ public final class ApolloIceRoute implements AutoCloseable {
             for (int attempt = 0; attempt < 4 && relayAnswer == null; attempt++) {
                 JSONObject status = queryV2(client, pollUrl, "GET", EMPTY_BODY, identity, cancelHandle);
                 relayAnswer = status.optJSONObject("relay_answer");
-                if ("expired".equals(status.optString("status"))) break;
+                String st = status.optString("status", "");
+                if ("expired".equals(st) || "busy".equals(st) || "cancelled".equals(st)) {
+                    throw new IOException("AuDesk relay session ended: " + st);
+                }
             }
             if (relayAnswer == null) {
                 throw new IOException("No relay answer from host");
@@ -395,6 +419,15 @@ public final class ApolloIceRoute implements AutoCloseable {
             closeMethod.invoke(peer);
         } catch (ReflectiveOperationException error) {
             LimeLog.warning("AuDesk bridge cleanup failed");
+        } finally {
+            Runnable cb = onCloseCallback;
+            onCloseCallback = null;
+            if (cb != null) {
+                try {
+                    cb.run();
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 }

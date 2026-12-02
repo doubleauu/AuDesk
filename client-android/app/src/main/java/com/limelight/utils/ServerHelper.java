@@ -25,8 +25,11 @@ import com.limelight.nvstream.ApolloIceRoute;
 import com.limelight.nvstream.ApolloRouteSelector;
 import com.limelight.nvstream.ApolloRouteSelector.RouteMode;
 import com.limelight.nvstream.ApolloRouteSelector.RouteStep;
+import com.limelight.nvstream.ApolloRouteStore;
+import com.limelight.nvstream.AuDeskBridgeManager;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostHttpResponseException;
+import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.jni.MoonBridge;
@@ -179,7 +182,9 @@ public class ServerHelper {
             boolean withVDisplay
     ) {
         boolean originalRouteAvailable = computer.state != ComputerDetails.State.OFFLINE &&
-                computer.activeAddress != null;
+                computer.activeAddress != null &&
+                !computer.viaAuDeskBridge &&
+                !AuDeskBridgeManager.isLoopbackAddress(computer.activeAddress);
         if (!ApolloRouteSelector.appliesTo(computer.serverCert)) {
             if (originalRouteAvailable) {
                 parent.startActivity(createStartIntent(parent, app, computer, managerBinder, withVDisplay));
@@ -423,26 +428,85 @@ public class ServerHelper {
                               final ComputerManagerService.ComputerManagerBinder managerBinder,
                               final Runnable onComplete
     ) {
-        try {
-            NvHTTP httpConn = new NvHTTP(
-                    ServerHelper.getCurrentAddressFromComputer(computer),
-                    computer.httpsPort,
-                    managerBinder.getUniqueId(),
-                    computer.serverCert,
-                    PlatformBinding.getCryptoProvider(parent)
-            );
-            doQuit(
-                    parent,
-                    httpConn,
-                    app.getAppName(),
-                    onComplete,
-                    null
-            );
-        } catch (Exception e) {
-            e.printStackTrace();
+        final String appName = app.getAppName();
+        final String uniqueId = managerBinder.getUniqueId();
+        final Context appCtx = parent.getApplicationContext();
+        parent.runOnUiThread(() -> Toast.makeText(parent,
+                parent.getResources().getString(R.string.applist_quit_app) + " " + appName + "...",
+                Toast.LENGTH_SHORT).show());
 
-            final String toastMessage = e.getMessage();
+        new Thread(() -> {
+            String message;
+            boolean failed = false;
+            try {
+                LimelightCryptoProvider crypto = PlatformBinding.getCryptoProvider(appCtx);
+                ApolloRouteStore.Profile auDeskProfile = ApolloRouteStore.findForComputer(computer);
+                boolean quitOk = false;
+                boolean executed = false;
+
+                if (computer.activeAddress != null && !computer.viaAuDeskBridge &&
+                        !AuDeskBridgeManager.isLoopbackAddress(computer.activeAddress)) {
+                    try {
+                        NvHTTP directHttp = new NvHTTP(computer.activeAddress, computer.httpsPort,
+                                uniqueId, computer.serverCert, crypto);
+                        quitOk = directHttp.quitApp();
+                        executed = true;
+                    } catch (IOException directErr) {
+                        if (auDeskProfile == null) {
+                            throw directErr;
+                        }
+                        LimeLog.info("Direct quitApp failed, falling back to AuDesk lease: " + directErr.getMessage());
+                    }
+                }
+
+                if (!executed) {
+                    if (auDeskProfile == null) {
+                        throw new IOException("No active address for " + computer.name);
+                    }
+                    // Hold an INTERACTIVE AuDesk lease open across the entire quitApp HTTP exchange (#02).
+                    try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquire(
+                            auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, true, null)) {
+                        if (lease == null) {
+                            throw new IOException("Unable to establish AuDesk tunnel to quit app");
+                        }
+                        NvHTTP tunnelHttp = new NvHTTP(lease.address, lease.httpsPort,
+                                uniqueId, computer.serverCert, crypto);
+                        quitOk = tunnelHttp.quitApp();
+                    }
+                }
+
+                if (quitOk) {
+                    message = parent.getResources().getString(R.string.applist_quit_success) + " " + appName;
+                } else {
+                    message = parent.getResources().getString(R.string.applist_quit_fail) + " " + appName;
+                }
+            } catch (HostHttpResponseException e) {
+                failed = true;
+                if (e.getErrorCode() == 599) {
+                    message = "This session wasn't started by this device," +
+                            " so it cannot be quit. End streaming on the original " +
+                            "device or the PC itself. (Error code: " + e.getErrorCode() + ")";
+                } else {
+                    message = e.getMessage();
+                }
+            } catch (UnknownHostException e) {
+                failed = true;
+                message = parent.getResources().getString(R.string.error_unknown_host);
+            } catch (FileNotFoundException e) {
+                failed = true;
+                message = parent.getResources().getString(R.string.error_404);
+            } catch (IOException | XmlPullParserException e) {
+                failed = true;
+                message = e.getMessage();
+                e.printStackTrace();
+            } finally {
+                if (onComplete != null) {
+                    onComplete.run();
+                }
+            }
+
+            final String toastMessage = message;
             parent.runOnUiThread(() -> Toast.makeText(parent, toastMessage, Toast.LENGTH_LONG).show());
-        }
+        }, "AuDeskQuitApp").start();
     }
 }

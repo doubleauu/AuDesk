@@ -153,12 +153,27 @@ func ParseAndCheckTimestamp(ts string, now time.Time) error {
 	return nil
 }
 
+type ReplayStatus int
+
+const (
+	ReplayAccepted ReplayStatus = iota
+	ReplayDuplicate
+	ReplayCapacityFull
+)
+
 type ReplayCache struct {
-	mu      sync.Mutex
-	entries map[string]int64
-	order   []string
-	maxSize int
-	ttlSecs int64
+	mu           sync.Mutex
+	entries      map[string]replayEntry
+	perOwnerCnt  map[string]int
+	order        []string
+	maxSize      int
+	maxPerOwner  int
+	ttlSecs      int64
+}
+
+type replayEntry struct {
+	owner string
+	ts    int64
 }
 
 func NewReplayCache(maxSize int, ttlSecs int64) *ReplayCache {
@@ -168,26 +183,47 @@ func NewReplayCache(maxSize int, ttlSecs int64) *ReplayCache {
 	if ttlSecs <= 0 {
 		ttlSecs = 2*TimeWindowSeconds + 1
 	}
+	perOwner := maxSize / 8
+	if perOwner < 64 {
+		perOwner = maxSize
+	}
 	return &ReplayCache{
-		entries: make(map[string]int64, 256),
-		maxSize: maxSize,
-		ttlSecs: ttlSecs,
+		entries:     make(map[string]replayEntry, 256),
+		perOwnerCnt: make(map[string]int, 32),
+		maxSize:     maxSize,
+		maxPerOwner: perOwner,
+		ttlSecs:     ttlSecs,
 	}
 }
 
-// CheckAndMark returns false if key has already been seen within ttlSecs.
+// CheckAndMark returns false if key was already seen or capacity is saturated.
+// Unexpired entries are NEVER evicted early.
 func (c *ReplayCache) CheckAndMark(key string, now time.Time) bool {
+	return c.CheckAndMarkForOwner("", key, now) == ReplayAccepted
+}
+
+// CheckAndMarkForOwner enforces replay protection without ever evicting unexpired nonces.
+func (c *ReplayCache) CheckAndMarkForOwner(owner, key string, now time.Time) ReplayStatus {
 	nowUnix := now.Unix()
 	cutoff := nowUnix - c.ttlSecs
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Evict expired from front
+	// Evict ONLY expired entries from the front of the time-ordered queue.
 	evictIdx := 0
 	for evictIdx < len(c.order) {
 		k := c.order[evictIdx]
-		if ts, ok := c.entries[k]; !ok || ts < cutoff {
-			delete(c.entries, k)
+		if entry, ok := c.entries[k]; !ok || entry.ts < cutoff {
+			if ok {
+				delete(c.entries, k)
+				if entry.owner != "" {
+					if c.perOwnerCnt[entry.owner] <= 1 {
+						delete(c.perOwnerCnt, entry.owner)
+					} else {
+						c.perOwnerCnt[entry.owner]--
+					}
+				}
+			}
 			evictIdx++
 		} else {
 			break
@@ -197,18 +233,22 @@ func (c *ReplayCache) CheckAndMark(key string, now time.Time) bool {
 		c.order = append(c.order[:0], c.order[evictIdx:]...)
 	}
 
-	if ts, exists := c.entries[key]; exists && ts >= cutoff {
-		return false
+	if entry, exists := c.entries[key]; exists && entry.ts >= cutoff {
+		return ReplayDuplicate
 	}
 
-	// Enforce hard cap
-	for len(c.entries) >= c.maxSize && len(c.order) > 0 {
-		oldest := c.order[0]
-		c.order = c.order[1:]
-		delete(c.entries, oldest)
+	// Refuse new entries if unexpired cache capacity is full (never forget live nonces).
+	if len(c.entries) >= c.maxSize {
+		return ReplayCapacityFull
+	}
+	if owner != "" && c.perOwnerCnt[owner] >= c.maxPerOwner {
+		return ReplayCapacityFull
 	}
 
-	c.entries[key] = nowUnix
+	c.entries[key] = replayEntry{owner: owner, ts: nowUnix}
+	if owner != "" {
+		c.perOwnerCnt[owner]++
+	}
 	c.order = append(c.order, key)
-	return true
+	return ReplayAccepted
 }

@@ -32,9 +32,13 @@ type HealthResponse struct {
 }
 
 type EnrollHostRequest struct {
-	HostID          string `json:"host_id,omitempty"`
-	Name            string `json:"name"`
+	Name             string `json:"name"`
 	ApolloCertSHA256 string `json:"apollo_cert_sha256"`
+}
+
+type RotateHostRequest struct {
+	Name             string `json:"name,omitempty"`
+	ApolloCertSHA256 string `json:"apollo_cert_sha256,omitempty"`
 }
 
 type EnrollHostResponse struct {
@@ -158,7 +162,12 @@ type PendingSession struct {
 }
 
 type PendingSessionResponse struct {
-	Pending *PendingSession `json:"pending"`
+	Pending        *PendingSession `json:"pending"`
+	RevokedClients []string        `json:"revoked_clients,omitempty"`
+}
+
+type SessionRejectRequest struct {
+	Reason string `json:"reason"` // "busy", "cancelled"
 }
 
 type SessionAnswerRequest struct {
@@ -167,7 +176,7 @@ type SessionAnswerRequest struct {
 }
 
 type SessionStatusResponse struct {
-	Status      string          `json:"status"` // "pending", "answered", "expired"
+	Status      string          `json:"status"` // "pending", "answered", "busy", "cancelled", "expired"
 	Mode        string          `json:"mode,omitempty"`
 	ICEAnswer   *ICEDescription `json:"ice_answer,omitempty"`
 	RelayAnswer *RelayAnswer    `json:"relay_answer,omitempty"`
@@ -250,6 +259,9 @@ func ValidateHTTPSURL(raw string) (string, error) {
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return "", errors.New("server URL must be a clean https:// origin")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", errors.New("server URL must be a root https:// origin without a path prefix")
 	}
 	return strings.TrimRight(trimmed, "/"), nil
 }

@@ -14,18 +14,22 @@ services:
       AUDESK_HTTP_ADDR: ":8080"
       AUDESK_STUN_PORT: "3478"
       AUDESK_RELAY_PORT: "3479"
+      AUDESK_PUBLIC_STUN_PORT: "${AUDESK_STUN_PORT:-3478}"
+      AUDESK_PUBLIC_RELAY_PORT: "${AUDESK_RELAY_PORT:-3479}"
       AUDESK_DATA_DIR: "/data"
       AUDESK_PUBLIC_URL: "${AUDESK_PUBLIC_URL:-}"
       AUDESK_RELAY_IPV4: "${AUDESK_RELAY_IPV4:-}"
       AUDESK_RELAY_IPV6: "${AUDESK_RELAY_IPV6:-}"
       AUDESK_ENROLL_TOKEN: "${AUDESK_ENROLL_TOKEN:-}"
+      AUDESK_TRUSTED_PROXIES: "${AUDESK_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}"
     ports:
       # Default binds loopback only for an existing Nginx/OpenResty HTTPS reverse proxy.
       - "${AUDESK_HTTP_BIND:-127.0.0.1:8080}:8080/tcp"
       - "${AUDESK_STUN_PORT:-3478}:3478/udp"
       - "${AUDESK_RELAY_PORT:-3479}:3479/udp"
     volumes:
-      - ./data:/data
+      # Docker named volume inherits image ownership (10001:10001) on fresh Linux VPS first boot.
+      - audesk-data:/data
 
   # Optional standalone automatic-HTTPS mode for a fresh VPS:
   #   cp Caddyfile.example Caddyfile   # edit domain
@@ -43,5 +47,10 @@ services:
       - "443:443/udp"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./caddy-data:/data
-      - ./caddy-config:/config
+      - audesk-caddy-data:/data
+      - audesk-caddy-config:/config
+
+volumes:
+  audesk-data:
+  audesk-caddy-data:
+  audesk-caddy-config:

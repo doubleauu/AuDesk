@@ -2,7 +2,6 @@ package relay
 
 import (
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -16,10 +15,12 @@ import (
 )
 
 const (
-	DefaultMaxSessions     = 256
-	DefaultUnclaimedTTL    = 35 * time.Second
-	DefaultIdleTimeout     = 60 * time.Second
-	gcInterval             = 15 * time.Second
+	DefaultMaxSessions          = 256
+	DefaultMaxSessionsPerHost   = 8
+	DefaultMaxSessionsPerClient = 4
+	DefaultUnclaimedTTL         = 35 * time.Second
+	DefaultIdleTimeout          = 60 * time.Second
+	gcInterval                  = 15 * time.Second
 )
 
 type peerEndpoint struct {
@@ -33,6 +34,8 @@ func (p *peerEndpoint) matches(conn *net.UDPConn, addr *net.UDPAddr) bool {
 
 type session struct {
 	id           protocol.RelaySessionID
+	hostID       string
+	clientFP     string
 	hostToken    protocol.RelayToken
 	clientToken  protocol.RelayToken
 	createdAt    time.Time
@@ -40,9 +43,11 @@ type session struct {
 	lastActive   atomic.Int64 // unix nanos
 	bytesRelayed atomic.Uint64
 
-	mu         sync.RWMutex
-	hostPeer   *peerEndpoint
-	clientPeer *peerEndpoint
+	mu            sync.RWMutex
+	hostPeer      *peerEndpoint
+	clientPeer    *peerEndpoint
+	hostLastSeq   uint64
+	clientLastSeq uint64
 }
 
 type Stats struct {
@@ -51,12 +56,14 @@ type Stats struct {
 }
 
 // Server is a single-port dual-stack (IPv4+IPv6) authenticated UDP packet relay.
-// It transparently forwards encrypted QUIC packets between a bound host and client,
-// bridging IPv4 <-> IPv6 automatically when both sockets are available.
+// It enforces per-host/per-client quotas, replay-resistant HMAC bind sequences,
+// unified frame size limits, and instant revocation teardown.
 type Server struct {
 	conn4       *net.UDPConn
 	conn6       *net.UDPConn
 	maxSessions int
+	maxPerHost  int
+	maxPerCli   int
 
 	mu           sync.RWMutex
 	sessions     map[protocol.RelaySessionID]*session
@@ -92,6 +99,8 @@ func Start(port int, maxSessions int) (*Server, error) {
 		conn4:       conn4,
 		conn6:       conn6,
 		maxSessions: maxSessions,
+		maxPerHost:  DefaultMaxSessionsPerHost,
+		maxPerCli:   DefaultMaxSessionsPerClient,
 		sessions:    make(map[protocol.RelaySessionID]*session),
 		closed:      make(chan struct{}),
 	}
@@ -120,6 +129,10 @@ func (s *Server) Addr6() *net.UDPAddr {
 }
 
 func (s *Server) Allocate(idleTimeout time.Duration) (sessionIDHex, hostTokenHex, clientTokenHex string, err error) {
+	return s.AllocateFor("", "", idleTimeout)
+}
+
+func (s *Server) AllocateFor(hostID, clientFP string, idleTimeout time.Duration) (sessionIDHex, hostTokenHex, clientTokenHex string, err error) {
 	if idleTimeout <= 0 {
 		idleTimeout = DefaultIdleTimeout
 	}
@@ -138,6 +151,8 @@ func (s *Server) Allocate(idleTimeout time.Duration) (sessionIDHex, hostTokenHex
 	now := time.Now()
 	sess := &session{
 		id:          id,
+		hostID:      hostID,
+		clientFP:    clientFP,
 		hostToken:   hostTok,
 		clientToken: clientTok,
 		createdAt:   now,
@@ -146,14 +161,55 @@ func (s *Server) Allocate(idleTimeout time.Duration) (sessionIDHex, hostTokenHex
 	sess.lastActive.Store(now.UnixNano())
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if len(s.sessions) >= s.maxSessions {
-		s.mu.Unlock()
 		return "", "", "", errors.New("relay session capacity reached")
 	}
+	if hostID != "" || clientFP != "" {
+		hostCount, cliCount := 0, 0
+		for _, existing := range s.sessions {
+			if hostID != "" && existing.hostID == hostID {
+				hostCount++
+			}
+			if clientFP != "" && existing.clientFP == clientFP {
+				cliCount++
+			}
+		}
+		if hostID != "" && hostCount >= s.maxPerHost {
+			return "", "", "", errors.New("per-host relay session quota reached")
+		}
+		if clientFP != "" && cliCount >= s.maxPerCli {
+			return "", "", "", errors.New("per-client relay session quota reached")
+		}
+	}
 	s.sessions[id] = sess
-	s.mu.Unlock()
 
 	return hex.EncodeToString(id[:]), hex.EncodeToString(hostTok[:]), hex.EncodeToString(clientTok[:]), nil
+}
+
+// Release immediately frees a relay session (e.g., on signaling eviction, cancel, or expiry).
+func (s *Server) Release(sessionIDHex string) {
+	id, err := protocol.ParseRelaySessionID(sessionIDHex)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.sessions, id)
+	s.mu.Unlock()
+}
+
+// RevokeClient immediately drops all active relay allocations belonging to (hostID, clientFP).
+func (s *Server) RevokeClient(hostID, clientFP string) int {
+	removed := 0
+	s.mu.Lock()
+	for id, sess := range s.sessions {
+		if sess.hostID == hostID && sess.clientFP == clientFP {
+			delete(s.sessions, id)
+			removed++
+		}
+	}
+	s.mu.Unlock()
+	return removed
 }
 
 func (s *Server) Stats() Stats {
@@ -185,7 +241,8 @@ func (s *Server) Close() error {
 
 func (s *Server) serve(conn *net.UDPConn) {
 	defer s.wg.Done()
-	buf := make([]byte, 2048)
+	// Allocate +2 bytes over unified max so oversized datagrams are detected and discarded whole.
+	buf := make([]byte, protocol.RelayMaxFrameLen+2)
 	for {
 		n, peer, err := conn.ReadFromUDP(buf)
 		if err != nil {
@@ -199,19 +256,17 @@ func (s *Server) serve(conn *net.UDPConn) {
 				continue
 			}
 		}
-		if n < protocol.RelayDataHeaderLen {
+		if n < protocol.RelayDataHeaderLen || n > protocol.RelayMaxFrameLen {
 			continue
 		}
 		data := buf[:n]
 
-		// Hot path: encrypted QUIC data forwarding.
 		if id, _, ok := protocol.DecodeDataFrame(data); ok {
 			s.handleData(conn, peer, id, data)
 			continue
 		}
-		// Control path: authenticated bind / NAT-rebind.
-		if role, id, token, ok := protocol.DecodeBindFrame(data); ok {
-			s.handleBind(conn, peer, role, id, token)
+		if role, id, seq, ok := protocol.DecodeBindHeader(data); ok {
+			s.handleBind(conn, peer, role, id, seq, data)
 		}
 	}
 }
@@ -242,7 +297,7 @@ func (s *Server) handleData(srcConn *net.UDPConn, srcAddr *net.UDPAddr, id proto
 	}
 }
 
-func (s *Server) handleBind(srcConn *net.UDPConn, srcAddr *net.UDPAddr, role byte, id protocol.RelaySessionID, token protocol.RelayToken) {
+func (s *Server) handleBind(srcConn *net.UDPConn, srcAddr *net.UDPAddr, role byte, id protocol.RelaySessionID, seq uint64, frame []byte) {
 	s.mu.RLock()
 	sess := s.sessions[id]
 	s.mu.RUnlock()
@@ -253,7 +308,7 @@ func (s *Server) handleBind(srcConn *net.UDPConn, srcAddr *net.UDPAddr, role byt
 	if role == protocol.RelayRoleClient {
 		expected = sess.clientToken
 	}
-	if subtle.ConstantTimeCompare(token[:], expected[:]) != 1 {
+	if !protocol.VerifyBindMAC(frame, expected) {
 		return
 	}
 
@@ -265,16 +320,27 @@ func (s *Server) handleBind(srcConn *net.UDPConn, srcAddr *net.UDPAddr, role byt
 			Zone: srcAddr.Zone,
 		},
 	}
+
 	sess.mu.Lock()
 	if role == protocol.RelayRoleHost {
+		if seq <= sess.hostLastSeq {
+			sess.mu.Unlock()
+			return // Reject replayed or stale bind sequence.
+		}
+		sess.hostLastSeq = seq
 		sess.hostPeer = ep
 	} else {
+		if seq <= sess.clientLastSeq {
+			sess.mu.Unlock()
+			return // Reject replayed or stale bind sequence.
+		}
+		sess.clientLastSeq = seq
 		sess.clientPeer = ep
 	}
 	sess.mu.Unlock()
 	sess.lastActive.Store(time.Now().UnixNano())
 
-	ack := protocol.EncodeAckFrame(id)
+	ack := protocol.EncodeAckFrame(id, seq)
 	_, _ = srcConn.WriteToUDP(ack[:], srcAddr)
 }
 

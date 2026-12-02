@@ -8,6 +8,8 @@
 *.apk
 *.log
 /server/docker/data/
+/server/docker/caddy-data/
+/server/docker/caddy-config/
 /server/docker/.env
 /server/docker/Caddyfile
 /server/docker/nginx-proxy.conf

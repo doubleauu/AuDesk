@@ -2,7 +2,8 @@
 
 // audesk-hook is a fast, zero-dependency native Win32 CLI invoked by Apollo's
 // global_prep_cmd / global_state_cmd for small-cursor switching and auto-lock.
-// It replaces PowerShell and Python hook scripts and never blocks stream start.
+// It uses a Windows named mutex to serialize auto-lock generations (#38) and
+// reads only non-secret settings.json in degraded mode (#35).
 package main
 
 import (
@@ -18,7 +19,11 @@ import (
 	"audesk/host/core"
 	"audesk/host/ipc"
 	"audesk/host/syswin"
+
+	"golang.org/x/sys/windows"
 )
+
+const autoLockMutexName = `Local\AuDeskAutoLock-v1`
 
 type lockState struct {
 	Token     string `json:"token"`
@@ -43,12 +48,11 @@ func main() {
 	case "lock":
 		handleLock(pipeName, action, cfg)
 	case "_lock_worker":
-		// Detached delayed lock worker: audesk-hook _lock_worker <token> <mode> <delaySec>
 		if len(os.Args) >= 5 {
 			runLockWorker(pipeName, os.Args[2], os.Args[3], os.Args[4])
 		}
 	}
-	os.Exit(0) // Cosmetic/hook failures must never abort an Apollo stream.
+	os.Exit(0)
 }
 
 func loadEffectiveSettings(pipeName string) core.PublicConfig {
@@ -57,8 +61,9 @@ func loadEffectiveSettings(pipeName string) core.PublicConfig {
 	if st, err := ipc.NewClient(pipeName).GetStatus(ctx); err == nil {
 		return st.Agent.Config
 	}
-	cfg, _ := core.LoadConfig(core.DefaultConfigPath())
-	return cfg.Public()
+	// Never reads credentials.json — reads only non-secret settings.json (#35).
+	pub, _ := core.LoadPublicSettings(core.DefaultConfigPath())
+	return pub
 }
 
 func reportEvent(pipeName, event, msg string) {
@@ -71,7 +76,7 @@ func handleCursor(pipeName, action string, cfg core.PublicConfig) {
 	switch action {
 	case "small":
 		if !cfg.EnableSmallCursor {
-			reportEvent(pipeName, "cursor_small", "skipped (disabled in settings)")
+			reportEvent(pipeName, "cursor_small", "skipped (disabled)")
 			return
 		}
 		if err := syswin.ApplySmallCursor(); err != nil {
@@ -96,14 +101,38 @@ func lockStatePath() string {
 	return filepath.Join(base, "AuDeskHost", "autolock-state.json")
 }
 
-func writeLockState(st lockState) {
+func withLockMutex(fn func()) {
+	namePtr, err := windows.UTF16PtrFromString(autoLockMutexName)
+	if err != nil {
+		fn()
+		return
+	}
+	handle, err := windows.CreateMutex(nil, false, namePtr)
+	if err != nil && handle == 0 {
+		fn()
+		return
+	}
+	defer windows.CloseHandle(handle)
+
+	waitRes, err := windows.WaitForSingleObject(handle, 3000)
+	if err != nil || (waitRes != windows.WAIT_OBJECT_0 && waitRes != uint32(windows.WAIT_ABANDONED)) {
+		return
+	}
+	defer windows.ReleaseMutex(handle)
+	fn()
+}
+
+func writeLockStateLocked(st lockState) {
 	p := lockStatePath()
 	_ = os.MkdirAll(filepath.Dir(p), 0700)
 	raw, _ := json.Marshal(st)
-	_ = os.WriteFile(p, raw, 0600)
+	tmp := p + ".tmp"
+	if os.WriteFile(tmp, raw, 0600) == nil {
+		_ = os.Rename(tmp, p)
+	}
 }
 
-func readLockState() lockState {
+func readLockStateLocked() lockState {
 	raw, err := os.ReadFile(lockStatePath())
 	if err != nil {
 		return lockState{}
@@ -116,15 +145,19 @@ func readLockState() lockState {
 func handleLock(pipeName, action string, cfg core.PublicConfig) {
 	switch action {
 	case "cancel":
-		writeLockState(lockState{})
+		withLockMutex(func() {
+			writeLockStateLocked(lockState{})
+		})
 		reportEvent(pipeName, "lock_cancel", "cancelled pending auto-lock")
 	case "pause", "end":
 		if !cfg.EnableAutoLock {
-			reportEvent(pipeName, "lock_"+action, "skipped (disabled in settings)")
+			reportEvent(pipeName, "lock_"+action, "skipped (disabled)")
 			return
 		}
-		token := fmt.Sprintf("%d", time.Now().UnixNano())
-		writeLockState(lockState{Token: token, Mode: action, CreatedAt: time.Now().Unix()})
+		token := fmt.Sprintf("%d-%d", time.Now().UnixNano(), os.Getpid())
+		withLockMutex(func() {
+			writeLockStateLocked(lockState{Token: token, Mode: action, CreatedAt: time.Now().Unix()})
+		})
 		delay := cfg.AutoLockDelaySec
 		if delay < 0 {
 			delay = core.DefaultAutoLockDelay
@@ -153,23 +186,31 @@ func runLockWorker(pipeName, token, mode, delayStr string) {
 	if delaySec > 0 {
 		time.Sleep(time.Duration(delaySec) * time.Second)
 	}
-	// Abort if cancelled or superseded by a newer event.
-	cur := readLockState()
-	if cur.Token != token {
-		return
+
+	var outcome string
+	withLockMutex(func() {
+		cur := readLockStateLocked()
+		if cur.Token != token {
+			return // Cancelled or superseded by a newer generation (#38).
+		}
+		if state, _, _ := syswin.ProbeStreamActivity(); state != syswin.StreamIdle {
+			outcome = "skipped: Apollo stream state=" + string(state)
+			return
+		}
+		if info, err := syswin.QueryCurrentSessionLock(); err == nil && info.Locked {
+			outcome = "skipped: desktop already locked"
+			writeLockStateLocked(lockState{})
+			return
+		}
+		if err := syswin.LockWorkStation(); err != nil {
+			outcome = "LockWorkStation error: " + err.Error()
+			return
+		}
+		// Still holding mutex + matching token -> clear atomically without clobbering newer generations!
+		writeLockStateLocked(lockState{})
+		outcome = "desktop locked"
+	})
+	if outcome != "" {
+		reportEvent(pipeName, "lock_"+mode, outcome)
 	}
-	if ports, err := syswin.ActiveStreamUDPPorts(); err == nil && len(ports) > 0 {
-		reportEvent(pipeName, "lock_"+mode, "skipped: active Apollo stream detected")
-		return
-	}
-	if info, err := syswin.QueryCurrentSessionLock(); err == nil && info.Locked {
-		reportEvent(pipeName, "lock_"+mode, "skipped: desktop already locked")
-		return
-	}
-	if err := syswin.LockWorkStation(); err != nil {
-		reportEvent(pipeName, "lock_"+mode, "LockWorkStation error: "+err.Error())
-		return
-	}
-	writeLockState(lockState{})
-	reportEvent(pipeName, "lock_"+mode, "desktop locked")
 }

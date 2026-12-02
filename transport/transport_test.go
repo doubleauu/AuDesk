@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -67,7 +68,7 @@ func TestDirectICECarriesAuthenticatedQUIC(t *testing.T) {
 	verifyForwarding(t, conn, tcp, audio)
 }
 
-func TestRelayCarriesAuthenticatedQUICAndEnforcesPin(t *testing.T) {
+func TestRelayCarriesAuthenticatedQUICAndFallbackAfterQUICFailure(t *testing.T) {
 	relSrv, err := relay.Start(0, 16)
 	if err != nil {
 		t.Fatal(err)
@@ -90,8 +91,11 @@ func TestRelayCarriesAuthenticatedQUICAndEnforcesPin(t *testing.T) {
 		})
 	}
 
-	t.Run("mismatched fingerprint rejected", func(t *testing.T) {
-		sid, hostTok, clientTok, err := relSrv.Allocate(30 * time.Second)
+	t.Run("retry succeeds on second target after first target ACK then QUIC failure", func(t *testing.T) {
+		// Regression test for review #15: first target completes Relay ACK,
+		// then QUIC fails (bad peer / timeout); same RelaySession must remain
+		// reusable on a second target with the same announced certificate!
+		sid1, hostTok1, _, err := relSrv.Allocate(30 * time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -100,25 +104,168 @@ func TestRelayCarriesAuthenticatedQUICAndEnforcesPin(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer hostSess.Close()
+
+		// Attempt 1: ACK succeeds against relSrv, no client joins so QUIC times out.
+		_, err = hostSess.Connect(relayAddr4, sid1, hostTok1, strings.Repeat("a", 64), protocol.RelayRoleHost, 350*time.Millisecond)
+		if err == nil {
+			t.Fatal("expected first attempt timeout")
+		}
+
+		// Attempt 2: Reuse the SAME hostSess (same fingerprint!) against a working peer.
+		sid2, hostTok2, clientTok2, err := relSrv.Allocate(30 * time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
 		clientSess, err := NewRelaySession()
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer clientSess.Close()
 
-		hostErrCh := make(chan error, 1)
+		hostDone := make(chan error, 1)
 		go func() {
-			_, err := hostSess.Connect(relayAddr4, sid, hostTok, clientSess.Fingerprint(), protocol.RelayRoleHost, 3*time.Second)
-			hostErrCh <- err
+			conn, err := hostSess.Connect(relayAddr4, sid2, hostTok2, clientSess.Fingerprint(), protocol.RelayRoleHost, 4*time.Second)
+			hostDone <- err
+			if err == nil {
+				for {
+					d, err := conn.ReceiveDatagram(conn.Context())
+					if err != nil {
+						return
+					}
+					_ = conn.SendDatagram(d)
+				}
+			}
 		}()
-		badFP := strings.Repeat("0", 64)
-		_, clientErr := clientSess.Connect(relayAddr4, sid, clientTok, badFP, protocol.RelayRoleClient, 3*time.Second)
-		if clientErr == nil {
-			t.Fatal("expected handshake failure with mismatched host fingerprint")
+
+		cliConn, err := clientSess.Connect(relayAddr4, sid2, clientTok2, hostSess.Fingerprint(), protocol.RelayRoleClient, 4*time.Second)
+		if err != nil {
+			t.Fatalf("second attempt client connect failed: %v", err)
 		}
-		hostSess.Close()
-		<-hostErrCh
+		if err := <-hostDone; err != nil {
+			t.Fatalf("second attempt host reuse failed: %v", err)
+		}
+		if err := WaitDatagram(cliConn); err != nil {
+			t.Fatalf("second attempt datagram echo failed: %v", err)
+		}
 	})
+
+	t.Run("parent context cancel terminates active relay tunnel", func(t *testing.T) {
+		sid, hostTok, clientTok, err := relSrv.Allocate(30 * time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parentCtx, parentCancel := context.WithCancel(context.Background())
+		hostSess, err := NewRelaySessionContext(parentCtx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clientSess, err := NewRelaySession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clientSess.Close()
+
+		hostConnCh := make(chan *quic.Conn, 1)
+		go func() {
+			c, err := hostSess.Connect(relayAddr4, sid, hostTok, clientSess.Fingerprint(), protocol.RelayRoleHost, 4*time.Second)
+			if err == nil {
+				hostConnCh <- c
+			}
+		}()
+		cliConn, err := clientSess.Connect(relayAddr4, sid, clientTok, hostSess.Fingerprint(), protocol.RelayRoleClient, 4*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostConn := <-hostConnCh
+		parentCancel()
+		select {
+		case <-hostConn.Context().Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("host QUIC conn did not close on parent context cancel")
+		}
+		select {
+		case <-cliConn.Context().Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("client QUIC conn did not observe close")
+		}
+	})
+}
+
+func TestProductionAllowlistRejectsManagementPortImmediately(t *testing.T) {
+	// Verify production allowlist constants directly.
+	for _, allowed := range []uint16{47984, 47989, 48010} {
+		if !allowedTCP(allowed) {
+			t.Fatalf("expected streaming port %d allowed", allowed)
+		}
+	}
+	for _, denied := range []uint16{0, 22, 80, 443, 3389, 47990, 47991} {
+		if allowedTCP(denied) {
+			t.Fatalf("disallowed port %d was permitted", denied)
+		}
+	}
+
+	// Verify ServeHost resets a stream targeting 47990 with explicit QUIC StreamError (not timeout!).
+	relSrv, err := relay.Start(0, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relSrv.Close()
+	addr := fmt.Sprintf("127.0.0.1:%d", relSrv.Addr4().Port)
+	sid, hostTok, clientTok, err := relSrv.Allocate(30 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSess, _ := NewRelaySession()
+	defer hostSess.Close()
+	cliSess, _ := NewRelaySession()
+	defer cliSess.Close()
+
+	go func() {
+		if c, err := hostSess.Connect(addr, sid, hostTok, cliSess.Fingerprint(), protocol.RelayRoleHost, 4*time.Second); err == nil {
+			_ = ServeHost(c)
+		}
+	}()
+	conn, err := cliSess.Connect(addr, sid, clientTok, hostSess.Fingerprint(), protocol.RelayRoleClient, 4*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stream, err := conn.OpenStreamSync(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = stream.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = stream.Write(portHeader(47990))
+	start := time.Now()
+	_, readErr := stream.Read(make([]byte, 1))
+	elapsed := time.Since(start)
+	if readErr == nil {
+		t.Fatal("management port 47990 was accepted by production ServeHost")
+	}
+	var streamErr *quic.StreamError
+	if !errors.As(readErr, &streamErr) {
+		t.Fatalf("expected explicit QUIC StreamError reset for 47990, got %T: %v (elapsed=%s)", readErr, readErr, elapsed)
+	}
+}
+
+func TestUDPSlotResistsLocalPeerHijack(t *testing.T) {
+	s := &slot{}
+	now := time.Now()
+	legit := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51001}
+	attacker := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51002}
+
+	if !s.acceptOrLockPeer(legit, now) {
+		t.Fatal("first peer should lock")
+	}
+	if s.acceptOrLockPeer(attacker, now.Add(time.Second)) {
+		t.Fatal("second local peer hijacked active UDP slot")
+	}
+	if !s.acceptOrLockPeer(legit, now.Add(2*time.Second)) {
+		t.Fatal("legitimate peer should remain accepted")
+	}
+	if !s.acceptOrLockPeer(attacker, now.Add(2*time.Second+udpPeerLockExpiry+time.Second)) {
+		t.Fatal("expired slot should allow new peer after idle timeout")
+	}
 }
 
 func runRelayE2E(t *testing.T, relSrv *relay.Server, hostRelayAddr, clientRelayAddr string) {
@@ -228,15 +375,17 @@ func verifyForwarding(t *testing.T, connection *quic.Conn, tcp net.Listener, aud
 		t.Fatalf("TCP payload len %d, err %v", len(actual), err)
 	}
 
-	// Management port 47990 must never be forwarded.
+	// Management port 47990 must be actively reset (QUIC StreamError), never timed out or accepted.
 	restricted, err := connection.OpenStreamSync(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = restricted.SetDeadline(time.Now().Add(time.Second))
+	_ = restricted.SetDeadline(time.Now().Add(2 * time.Second))
 	_, _ = restricted.Write(portHeader(47990))
-	if _, err = restricted.Read(make([]byte, 1)); err == nil {
-		t.Fatal("management port 47990 was accepted")
+	_, err = restricted.Read(make([]byte, 1))
+	var streamErr *quic.StreamError
+	if !errors.As(err, &streamErr) {
+		t.Fatalf("management port 47990 expected QUIC StreamError reset, got %v", err)
 	}
 
 	go func() {

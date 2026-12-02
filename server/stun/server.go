@@ -10,7 +10,23 @@ import (
 	pionstun "github.com/pion/stun/v4"
 )
 
-// Server implements a lightweight RFC 5389 UDP STUN Binding server over dual-stack IPv4/IPv6.
+// Known RFC 5389 / ICE comprehension-required request attributes (< 0x8000).
+var knownComprehensionRequiredAttrs = map[pionstun.AttrType]bool{
+	pionstun.AttrMappedAddress:      true,
+	pionstun.AttrUsername:           true,
+	pionstun.AttrMessageIntegrity:   true,
+	pionstun.AttrErrorCode:          true,
+	pionstun.AttrUnknownAttributes:  true,
+	pionstun.AttrRealm:              true,
+	pionstun.AttrNonce:              true,
+	pionstun.AttrXORMappedAddress:   true,
+	pionstun.AttrPriority:           true,
+	pionstun.AttrUseCandidate:       true,
+	pionstun.AttrChangeRequest:      true,
+	pionstun.AttrResponsePort:       true,
+}
+
+// Server implements an RFC 5389 UDP STUN Binding server over dual-stack IPv4/IPv6.
 type Server struct {
 	conn4  *net.UDPConn
 	conn6  *net.UDPConn
@@ -106,11 +122,38 @@ func (s *Server) serve(conn *net.UDPConn) {
 		if req.Type != pionstun.BindingRequest {
 			continue
 		}
+		// RFC 5389 §15.5: if FINGERPRINT is present, discard request if checksum mismatches.
+		if req.Contains(pionstun.AttrFingerprint) {
+			if err := pionstun.Fingerprint.Check(&req); err != nil {
+				continue
+			}
+		}
+		// RFC 5389 §7.3.1: reject unknown comprehension-required attributes (< 0x8000) with 420.
+		var unknownAttrs pionstun.UnknownAttributes
+		for _, attr := range req.Attributes {
+			if attr.Type.Required() && !knownComprehensionRequiredAttrs[attr.Type] {
+				unknownAttrs = append(unknownAttrs, attr.Type)
+			}
+		}
+		resp.Reset()
+		if len(unknownAttrs) > 0 {
+			if err := resp.Build(
+				&req,
+				pionstun.BindingError,
+				pionstun.CodeUnknownAttribute,
+				unknownAttrs,
+				pionstun.NewSoftware("audesk-stun"),
+				pionstun.Fingerprint,
+			); err == nil {
+				_, _ = conn.WriteToUDP(resp.Raw, peer)
+			}
+			continue
+		}
+
 		mappedIP := peer.IP
 		if v4 := mappedIP.To4(); v4 != nil {
 			mappedIP = v4
 		}
-		resp.Reset()
 		if err := resp.Build(
 			&req,
 			pionstun.BindingSuccess,

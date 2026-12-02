@@ -5,6 +5,7 @@ import (
 	"flag"
 	"log"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -35,14 +36,35 @@ func envIntOr(key string, fallback int) int {
 	return fallback
 }
 
+func parseCIDRs(raw string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(part); err == nil {
+			out = append(out, p)
+		} else if a, err := netip.ParseAddr(part); err == nil {
+			out = append(out, netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen()))
+		} else {
+			log.Printf("Ignoring invalid AUDESK_TRUSTED_PROXIES entry: %q", part)
+		}
+	}
+	return out
+}
+
 func main() {
 	httpAddr := flag.String("http", envOr("AUDESK_HTTP_ADDR", ":8080"), "HTTP control-plane listen address (put behind HTTPS proxy)")
 	stunPort := flag.Int("stun-port", envIntOr("AUDESK_STUN_PORT", protocol.DefaultSTUNPort), "UDP STUN listen port")
 	relayPort := flag.Int("relay-port", envIntOr("AUDESK_RELAY_PORT", protocol.DefaultRelayPort), "UDP relay listen port")
+	publicSTUNPort := flag.Int("public-stun-port", envIntOr("AUDESK_PUBLIC_STUN_PORT", 0), "external advertised STUN port (defaults to stun-port)")
+	publicRelayPort := flag.Int("public-relay-port", envIntOr("AUDESK_PUBLIC_RELAY_PORT", 0), "external advertised relay port (defaults to relay-port)")
 	dataDir := flag.String("data", envOr("AUDESK_DATA_DIR", "/data"), "persistent state directory")
 	publicURL := flag.String("public-url", envOr("AUDESK_PUBLIC_URL", ""), "external HTTPS base URL for pair URIs")
-	relayIPv4 := flag.String("relay-ipv4", envOr("AUDESK_RELAY_IPV4", ""), "public IPv4 advertised for UDP relay")
-	relayIPv6 := flag.String("relay-ipv6", envOr("AUDESK_RELAY_IPV6", ""), "public IPv6 advertised for UDP relay")
+	relayIPv4 := flag.String("relay-ipv4", envOr("AUDESK_RELAY_IPV4", ""), "optional public IPv4 advertised for UDP relay")
+	relayIPv6 := flag.String("relay-ipv6", envOr("AUDESK_RELAY_IPV6", ""), "optional public IPv6 advertised for UDP relay")
+	trustedProxies := flag.String("trusted-proxies", envOr("AUDESK_TRUSTED_PROXIES", "127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"), "comma-separated trusted reverse-proxy CIDRs for X-Real-IP")
 	healthCheck := flag.Bool("healthcheck", false, "probe local HTTP /healthz and exit 0 if healthy")
 	flag.Parse()
 
@@ -66,11 +88,28 @@ func main() {
 		}
 		*publicURL = clean
 	}
+	cleanV4 := ""
+	if v := strings.TrimSpace(*relayIPv4); v != "" {
+		addr, err := netip.ParseAddr(v)
+		if err != nil || !addr.Is4() {
+			log.Fatalf("invalid AUDESK_RELAY_IPV4 %q: must be an IPv4 address", v)
+		}
+		cleanV4 = addr.String()
+	}
+	cleanV6 := ""
+	if v := strings.TrimSpace(*relayIPv6); v != "" {
+		addr, err := netip.ParseAddr(v)
+		if err != nil || !addr.Is6() || addr.Is4In6() {
+			log.Fatalf("invalid AUDESK_RELAY_IPV6 %q: must be an IPv6 address", v)
+		}
+		cleanV6 = addr.String()
+	}
 
 	st, err := store.Open(*dataDir, os.Getenv("AUDESK_ENROLL_TOKEN"))
 	if err != nil {
 		log.Fatalf("open state store: %v", err)
 	}
+	defer st.Close()
 	if st.GeneratedEnrollToken() {
 		log.Printf("Generated initial enroll token in %s (kept out of logs for safety)", st.EnrollTokenFilePath())
 	}
@@ -89,13 +128,29 @@ func main() {
 	defer relaySrv.Close()
 	log.Printf("UDP relay server listening on UDP :%d (ipv6=%v)", relaySrv.Addr4().Port, relaySrv.Addr6() != nil)
 
+	if cleanV6 != "" && relaySrv.Addr6() == nil {
+		log.Printf("Warning: AUDESK_RELAY_IPV6 configured, but udp6 listener is unavailable; suppressing IPv6 relay advertisement")
+		cleanV6 = ""
+	}
+
+	advSTUN := stunSrv.Addr4().Port
+	if *publicSTUNPort > 0 {
+		advSTUN = *publicSTUNPort
+	}
+	advRelay := relaySrv.Addr4().Port
+	if *publicRelayPort > 0 {
+		advRelay = *publicRelayPort
+	}
+
 	handler := api.NewServer(api.Config{
-		PublicURL: *publicURL,
-		STUNPort:  stunSrv.Addr4().Port,
-		RelayPort: relaySrv.Addr4().Port,
-		RelayIPv4: *relayIPv4,
-		RelayIPv6: *relayIPv6,
+		PublicURL:         *publicURL,
+		STUNPort:          advSTUN,
+		RelayPort:         advRelay,
+		RelayIPv4:         cleanV4,
+		RelayIPv6:         cleanV6,
+		TrustedProxyCIDRs: parseCIDRs(*trustedProxies),
 	}, st, relaySrv)
+	defer handler.Close()
 
 	httpSrv := &http.Server{
 		Addr:              *httpAddr,
@@ -108,7 +163,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("AuDesk server v%s HTTP API listening on %s", protocol.Version, *httpAddr)
+		log.Printf("AuDesk server v%s HTTP API listening on %s (adv stun=%d relay=%d)", protocol.Version, *httpAddr, advSTUN, advRelay)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}

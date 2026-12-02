@@ -76,10 +76,14 @@ public class ApolloRouteStoreTest {
                 "https://audesk.example.com",
                 "audesk://pair?v=1&server=https://audesk.example.com&host=0123456789abcdef&cert=" + cert + "&code=" + code,
                 "audesk://pair?v=2&server=http://insecure.example.com&host=0123456789abcdef&cert=" + cert + "&code=" + code,
+                "audesk://pair?v=2&server=https://audesk.example.com/prefix&host=0123456789abcdef&cert=" + cert + "&code=" + code,
                 "audesk://pair?v=2&server=https://audesk.example.com&host=short&cert=" + cert + "&code=" + code,
                 "audesk://pair?v=2&server=https://audesk.example.com&host=0123456789abcdef&cert=deadbeef&code=" + code,
                 "audesk://pair?v=2&server=https://audesk.example.com&host=0123456789abcdef&cert=" + cert + "&code=short"
         };
+        assertFalse(ApolloRouteStore.isValidServerOrigin("https://audesk.example.com/subpath"));
+        assertTrue(ApolloRouteStore.isValidServerOrigin("https://audesk.example.com/"));
+        assertTrue(ApolloRouteStore.isValidServerOrigin("https://audesk.example.com"));
         for (String bad : badInputs) {
             try {
                 ApolloRouteStore.parsePairUri(bad);
@@ -234,7 +238,207 @@ public class ApolloRouteStoreTest {
             assertEquals("203.0.113.55:3479", bound.getRelayTarget(false));
             assertEquals("[2001:db8::55]:3479", bound.getRelayTarget(true));
             assertNotNull(ApolloRouteStore.findByCertSha256(hostCert));
+            assertTrue("Newly claimed host must be marked pendingPcAdd until registered in Moonlight DB (#13)", bound.pendingPcAdd);
+            assertFalse("Newly claimed host must not claim apolloPaired before PIN pairing (#01)", bound.apolloPaired);
         }
+    }
+
+    /**
+     * Cross-language integration test (#37):
+     * Launches the REAL Go audesk-server binary/source in this monorepo, enrolls a host, mints a pair code,
+     * has Java ApolloRouteStore.claimPairUri + buildSignedRequest sign real HTTP requests with AndroidCryptoProvider,
+     * and verifies Go's protocol.VerifyRequest accepts valid Java signatures on /pair/claim, /lan, and /sessions
+     * while rejecting a tampered signature with HTTP 401.
+     */
+    @Test
+    public void crossLanguageJavaSignedRequestsVerifiedByRealGoServer() throws Exception {
+        java.io.File repoRoot = locateMonorepoRoot();
+        java.io.File goExe = locateGoExecutable(repoRoot);
+        if (repoRoot == null || goExe == null) {
+            // Skip cleanly only if run outside monorepo / without Go toolchain.
+            return;
+        }
+
+        int httpPort = findFreeTcpPort();
+        int stunPort = findFreeUdpPort();
+        int relayPort = findFreeUdpPort();
+        java.io.File tmpData = java.nio.file.Files.createTempDirectory("audesk-xlang-").toFile();
+        java.io.File serverBin = new java.io.File(tmpData, isWindows() ? "audesk-server-test.exe" : "audesk-server-test");
+
+        Process buildProc = new ProcessBuilder(
+                goExe.getAbsolutePath(), "build", "-o", serverBin.getAbsolutePath(), "./server/cmd/audesk-server"
+        ).directory(repoRoot).redirectErrorStream(true).start();
+        String buildOut = readAllText(buildProc.getInputStream());
+        assertEquals("go build audesk-server failed: " + buildOut, 0, buildProc.waitFor());
+
+        String enrollToken = "xlang-enroll-token-9876543210";
+        ProcessBuilder pb = new ProcessBuilder(
+                serverBin.getAbsolutePath(),
+                "-http", "127.0.0.1:" + httpPort,
+                "-stun-port", Integer.toString(stunPort),
+                "-relay-port", Integer.toString(relayPort),
+                "-data", tmpData.getAbsolutePath(),
+                "-public-url", "https://audesk.example.com",
+                "-relay-ipv4", "127.0.0.1"
+        );
+        pb.environment().put("AUDESK_ENROLL_TOKEN", enrollToken);
+        pb.redirectErrorStream(true);
+        Process serverProc = pb.start();
+        try {
+            String baseUrl = "http://127.0.0.1:" + httpPort;
+            okhttp3.OkHttpClient http = new okhttp3.OkHttpClient.Builder()
+                    .proxy(java.net.Proxy.NO_PROXY)
+                    .connectTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+                    .build();
+
+            // Wait for Go server /healthz to come up.
+            boolean healthy = false;
+            for (int i = 0; i < 40; i++) {
+                try (okhttp3.Response r = http.newCall(new Request.Builder().url(baseUrl + "/healthz").get().build()).execute()) {
+                    if (r.isSuccessful()) {
+                        healthy = true;
+                        break;
+                    }
+                } catch (IOException ignored) {
+                }
+                Thread.sleep(100);
+            }
+            assertTrue("Real Go audesk-server did not become healthy", healthy);
+
+            // 1. Enroll a host against real Go server.
+            String hostCert = repeatHex("7a", 32);
+            JSONObject enrollBody = new JSONObject();
+            enrollBody.put("name", "XLang-PC");
+            enrollBody.put("apollo_cert_sha256", hostCert);
+            okhttp3.MediaType jsonType = okhttp3.MediaType.parse("application/json; charset=utf-8");
+            String hostId;
+            String hostToken;
+            try (okhttp3.Response r = http.newCall(new Request.Builder()
+                    .url(baseUrl + "/api/v2/hosts/enroll")
+                    .header("Authorization", "Bearer " + enrollToken)
+                    .post(okhttp3.RequestBody.create(enrollBody.toString().getBytes(StandardCharsets.UTF_8), jsonType))
+                    .build()).execute()) {
+                assertEquals(200, r.code());
+                JSONObject obj = new JSONObject(r.body().string());
+                hostId = obj.getString("host_id");
+                hostToken = obj.getString("host_token");
+            }
+
+            // 2. Mint a real one-time pair code from Go server.
+            String pairUri;
+            try (okhttp3.Response r = http.newCall(new Request.Builder()
+                    .url(baseUrl + "/api/v2/hosts/" + hostId + "/pair-codes")
+                    .header("Authorization", "Bearer " + hostToken)
+                    .post(okhttp3.RequestBody.create("{\"ttl_seconds\":120}".getBytes(StandardCharsets.UTF_8), jsonType))
+                    .build()).execute()) {
+                assertEquals(200, r.code());
+                JSONObject obj = new JSONObject(r.body().string());
+                pairUri = obj.getString("pair_uri");
+            }
+
+            // 3. Java ApolloRouteStore.claimPairUri signs with AndroidCryptoProvider RSA key -> verified by REAL Go server!
+            LimelightCryptoProvider identity = PlatformBinding.getCryptoProvider(context);
+            Profile claimed = ApolloRouteStore.claimPairUri(context, pairUri, "Android-XLang", identity, baseUrl);
+            assertEquals(hostId, claimed.hostId);
+            assertEquals(hostCert, claimed.apolloCertSha256);
+
+            // 4. Java signed GET /lan -> verified by REAL Go server!
+            HttpUrl lanUrl = HttpUrl.parse(baseUrl + "/api/v2/hosts/" + hostId + "/lan");
+            assertNotNull(lanUrl);
+            Request lanReq = ApolloRouteStore.buildSignedRequest(lanUrl, "GET", new byte[0], identity, true);
+            try (okhttp3.Response r = http.newCall(lanReq).execute()) {
+                assertEquals("Go server rejected Java signed GET /lan", 200, r.code());
+                JSONObject lanJson = new JSONObject(r.body().string());
+                assertEquals(relayPort, lanJson.getInt("relay_port"));
+            }
+
+            // 5. Java signed POST /sessions (relay) -> verified by REAL Go server & allocates real Relay ticket!
+            JSONObject sessBody = new JSONObject();
+            sessBody.put("mode", "relay");
+            JSONObject offer = new JSONObject();
+            offer.put("fingerprint", repeatHex("9c", 32));
+            offer.put("family", "ipv4");
+            sessBody.put("relay_offer", offer);
+            byte[] sessBytes = sessBody.toString().getBytes(StandardCharsets.UTF_8);
+            HttpUrl sessUrl = HttpUrl.parse(baseUrl + "/api/v2/hosts/" + hostId + "/sessions");
+            assertNotNull(sessUrl);
+            Request sessReq = ApolloRouteStore.buildSignedRequest(sessUrl, "POST", sessBytes, identity, true);
+            try (okhttp3.Response r = http.newCall(sessReq).execute()) {
+                assertEquals("Go server rejected Java signed POST /sessions", 200, r.code());
+                JSONObject created = new JSONObject(r.body().string());
+                assertTrue(created.getString("id").matches("[0-9a-f]{32}"));
+                assertNotNull(created.optJSONObject("relay"));
+            }
+
+            // 6. Tampered Java signature MUST be rejected by REAL Go server with HTTP 401!
+            Request tampered = lanReq.newBuilder()
+                    .header(ApolloRouteStore.HEADER_SIGNATURE, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+                    .build();
+            try (okhttp3.Response r = http.newCall(tampered).execute()) {
+                assertEquals(401, r.code());
+            }
+        } finally {
+            serverProc.destroyForcibly();
+            serverProc.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
+            deleteRecursively(tmpData);
+        }
+    }
+
+    private static java.io.File locateMonorepoRoot() {
+        java.io.File cur = new java.io.File(System.getProperty("user.dir", ".")).getAbsoluteFile();
+        for (int i = 0; i < 6 && cur != null; i++) {
+            if (new java.io.File(cur, "go.mod").isFile() && new java.io.File(cur, "server/cmd/audesk-server/main.go").isFile()) {
+                return cur;
+            }
+            cur = cur.getParentFile();
+        }
+        return null;
+    }
+
+    private static java.io.File locateGoExecutable(java.io.File repoRoot) {
+        if (repoRoot != null) {
+            java.io.File workspaceGo = new java.io.File(repoRoot.getParentFile(), "build-tools/go/bin/" + (isWindows() ? "go.exe" : "go"));
+            if (workspaceGo.isFile()) return workspaceGo;
+        }
+        String pathEnv = System.getenv("PATH");
+        if (pathEnv != null) {
+            for (String dir : pathEnv.split(java.io.File.pathSeparator)) {
+                java.io.File cand = new java.io.File(dir, isWindows() ? "go.exe" : "go");
+                if (cand.isFile()) return cand;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isWindows() {
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+    }
+
+    private static int findFreeTcpPort() throws IOException {
+        try (ServerSocket ss = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            return ss.getLocalPort();
+        }
+    }
+
+    private static int findFreeUdpPort() throws IOException {
+        try (java.net.DatagramSocket ds = new java.net.DatagramSocket(0, InetAddress.getByName("127.0.0.1"))) {
+            return ds.getLocalPort();
+        }
+    }
+
+    private static String readAllText(java.io.InputStream in) throws IOException {
+        byte[] buf = in.readAllBytes();
+        return new String(buf, StandardCharsets.UTF_8);
+    }
+
+    private static void deleteRecursively(java.io.File f) {
+        if (f == null || !f.exists()) return;
+        java.io.File[] children = f.listFiles();
+        if (children != null) {
+            for (java.io.File c : children) deleteRecursively(c);
+        }
+        f.delete();
     }
 
     private static String repeatHex(String pair, int count) {

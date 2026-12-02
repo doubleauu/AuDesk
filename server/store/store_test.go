@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"math/big"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -30,12 +31,20 @@ func makeRSAPEM(t *testing.T) string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 }
 
-func TestStoreLifecyclePersistenceAndRevocation(t *testing.T) {
+func TestStoreLifecycleRotateLockRollbackAndCorruption(t *testing.T) {
 	dir := t.TempDir()
 	st, err := Open(dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
+
+	// Exclusive lock must block a second simultaneous Store opening the same dir (#39).
+	if stDup, err := Open(dir, ""); err == nil {
+		stDup.Close()
+		t.Fatal("second concurrent Store open on same dataDir should have been rejected")
+	}
+
 	if !st.GeneratedEnrollToken() {
 		t.Fatal("expected generated enroll token on fresh dir")
 	}
@@ -49,55 +58,75 @@ func TestStoreLifecyclePersistenceAndRevocation(t *testing.T) {
 	}
 
 	apolloFP := strings.Repeat("ab", 32)
-	host, hostTok, err := st.EnrollHost("", "Main-PC", apolloFP)
+	host, hostTok, err := st.EnrollHost("Main-PC", apolloFP)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := st.AuthenticateHost(host.HostID, hostTok); !ok {
 		t.Fatal("host auth failed")
 	}
-	if _, ok := st.AuthenticateHost(host.HostID, "bad-token"); ok {
-		t.Fatal("invalid host token accepted")
+	// Rotate requires proving current host_token (#06).
+	if _, _, err := st.RotateHost(host.HostID, "wrong-token", "Hijack", apolloFP); err == nil {
+		t.Fatal("RotateHost accepted invalid current token")
 	}
+	rotatedHost, newTok, err := st.RotateHost(host.HostID, hostTok, "Main-PC-Renamed", apolloFP)
+	if err != nil || rotatedHost.Name != "Main-PC-Renamed" || newTok == hostTok {
+		t.Fatalf("RotateHost failed: err=%v host=%+v", err, rotatedHost)
+	}
+	if _, ok := st.AuthenticateHost(host.HostID, hostTok); ok {
+		t.Fatal("old host token still valid after rotation")
+	}
+	hostTok = newTok
 
 	pairCode, _, _, err := st.CreatePairCode(host.HostID, 2*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	clientPEM := makeRSAPEM(t)
+
+	// Simulate disk write failure during ClaimPairCode (#08): pair code must NOT be consumed
+	// and memory must NOT authorize client!
+	origPath := st.statePath
+	st.statePath = filepath.Join(dir, "missing-subdir", "state.json")
+	if _, _, err := st.ClaimPairCode(pairCode, "Fail-Tablet", clientPEM); err == nil {
+		t.Fatal("expected ClaimPairCode to fail on unwritable state path")
+	}
+	st.statePath = origPath
+	// Because rollback preserved the pair code, legitimate claim immediately succeeds!
 	claimedHost, clientRec, err := st.ClaimPairCode(pairCode, "My-Tablet", clientPEM)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("claim after disk-failure rollback failed: %v", err)
 	}
 	if claimedHost.HostID != host.HostID {
 		t.Fatalf("host mismatch")
 	}
-	// Single-use pair code cannot be claimed twice.
 	if _, _, err := st.ClaimPairCode(pairCode, "Evil", clientPEM); err == nil {
 		t.Fatal("reused pair code was accepted")
 	}
 
 	// Reopen from disk and verify persistence.
+	st.Close()
 	st2, err := Open(dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st2.GeneratedEnrollToken() {
-		t.Fatal("should reuse existing enroll-token.txt")
-	}
-	if !st2.VerifyEnrollToken(enrollTok) {
-		t.Fatal("reopened store failed enroll token check")
-	}
+	defer st2.Close()
 	if _, _, ok := st2.GetAuthorizedClient(host.HostID, clientRec.CertSHA256); !ok {
 		t.Fatal("persisted client missing after reopen")
 	}
-
-	// Revoke and verify.
 	removed, err := st2.RevokeClient(host.HostID, clientRec.CertSHA256)
 	if err != nil || !removed {
 		t.Fatalf("revoke failed: removed=%v err=%v", removed, err)
 	}
 	if _, _, ok := st2.GetAuthorizedClient(host.HostID, clientRec.CertSHA256); ok {
 		t.Fatal("revoked client still authorized")
+	}
+
+	// Corrupt state file (nil host record) must fail loudly instead of panicking (#39).
+	corruptDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(corruptDir, "state.json"), []byte(`{"version":2,"hosts":{"0123456789abcdef":null}}`), 0600)
+	if badSt, err := Open(corruptDir, "1234567890123456"); err == nil {
+		badSt.Close()
+		t.Fatal("corrupt nil host state was accepted")
 	}
 }

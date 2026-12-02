@@ -9,14 +9,14 @@ import (
 	"audesk/protocol"
 )
 
-func TestRelayAuthForwardAndNATRebind(t *testing.T) {
+func TestRelayAuthReplayProtectionNATRebindAndRevoke(t *testing.T) {
 	srv, err := Start(0, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srv.Close()
 
-	sidHex, hostTokHex, clientTokHex, err := srv.Allocate(30 * time.Second)
+	sidHex, hostTokHex, clientTokHex, err := srv.AllocateFor("host1", "client1", 30*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func TestRelayAuthForwardAndNATRebind(t *testing.T) {
 	defer clientConn1.Close()
 
 	// Wrong token must NOT receive an ACK.
-	badBind := protocol.EncodeBindFrame(protocol.RelayRoleClient, sid, wrongTok)
+	badBind := protocol.EncodeBindFrame(protocol.RelayRoleClient, sid, 1, wrongTok)
 	_, _ = clientConn1.Write(badBind[:])
 	_ = clientConn1.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
 	var ackBuf [64]byte
@@ -41,9 +41,19 @@ func TestRelayAuthForwardAndNATRebind(t *testing.T) {
 		t.Fatal("invalid token received ACK")
 	}
 
-	// Bind host and client1 properly.
-	mustBind(t, hostConn, protocol.RelayRoleHost, sid, hostTok)
-	mustBind(t, clientConn1, protocol.RelayRoleClient, sid, clientTok)
+	// Bind host (seq=1) and client1 (seq=1).
+	mustBind(t, hostConn, protocol.RelayRoleHost, sid, 1, hostTok)
+	mustBind(t, clientConn1, protocol.RelayRoleClient, sid, 1, clientTok)
+
+	// Replaying exact same bind frame (seq=1) from another socket must be rejected (#16)!
+	attackerConn, _ := net.DialUDP("udp4", nil, serverAddr)
+	defer attackerConn.Close()
+	replayed := protocol.EncodeBindFrame(protocol.RelayRoleClient, sid, 1, clientTok)
+	_, _ = attackerConn.Write(replayed[:])
+	_ = attackerConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if _, err := attackerConn.Read(ackBuf[:]); err == nil {
+		t.Fatal("replayed bind sequence was accepted")
+	}
 
 	// Send data client1 -> host.
 	sendData(t, clientConn1, sid, []byte("ping-1"))
@@ -51,12 +61,11 @@ func TestRelayAuthForwardAndNATRebind(t *testing.T) {
 		t.Fatalf("got %q want ping-1", got)
 	}
 
-	// Simulate NAT rebind: client moves to a new UDP socket and re-binds with valid token.
+	// Legitimate NAT rebind uses strictly higher seq=2 -> succeeds!
 	clientConn2, _ := net.DialUDP("udp4", nil, serverAddr)
 	defer clientConn2.Close()
-	mustBind(t, clientConn2, protocol.RelayRoleClient, sid, clientTok)
+	mustBind(t, clientConn2, protocol.RelayRoleClient, sid, 2, clientTok)
 
-	// Host replies -> must arrive at clientConn2!
 	sendData(t, hostConn, sid, []byte("pong-2"))
 	if got := recvData(t, clientConn2, sid); !bytes.Equal(got, []byte("pong-2")) {
 		t.Fatalf("got %q want pong-2", got)
@@ -64,31 +73,47 @@ func TestRelayAuthForwardAndNATRebind(t *testing.T) {
 	if srv.Stats().TotalRelayed == 0 {
 		t.Fatal("expected non-zero relayed byte count")
 	}
+
+	// RevokeClient immediately drops active relay session (#07)!
+	if n := srv.RevokeClient("host1", "client1"); n != 1 || srv.Stats().ActiveSessions != 0 {
+		t.Fatalf("RevokeClient removed=%d active=%d", n, srv.Stats().ActiveSessions)
+	}
 }
 
-func TestRelaySweepEvictsExpired(t *testing.T) {
-	srv, err := Start(0, 8)
+func TestRelayPerClientQuotaAndSweep(t *testing.T) {
+	srv, err := Start(0, 32)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srv.Close()
 
-	_, _, _, err = srv.Allocate(10 * time.Second)
-	if err != nil {
-		t.Fatal(err)
+	var ids []string
+	for i := 0; i < DefaultMaxSessionsPerClient; i++ {
+		id, _, _, err := srv.AllocateFor("hostA", "cliA", 10*time.Second)
+		if err != nil {
+			t.Fatalf("alloc %d failed: %v", i, err)
+		}
+		ids = append(ids, id)
 	}
-	if srv.Stats().ActiveSessions != 1 {
-		t.Fatalf("want 1 session, got %d", srv.Stats().ActiveSessions)
+	// Exceeding per-client quota must fail (#22).
+	if _, _, _, err := srv.AllocateFor("hostA", "cliA", 10*time.Second); err == nil {
+		t.Fatal("expected per-client quota rejection")
 	}
+	// Release frees slot immediately.
+	srv.Release(ids[0])
+	if _, _, _, err := srv.AllocateFor("hostA", "cliA", 10*time.Second); err != nil {
+		t.Fatalf("alloc after release failed: %v", err)
+	}
+
 	srv.sweep(time.Now().Add(DefaultUnclaimedTTL + time.Second))
 	if srv.Stats().ActiveSessions != 0 {
-		t.Fatalf("expected unclaimed session evicted, got %d", srv.Stats().ActiveSessions)
+		t.Fatalf("expected unclaimed sessions evicted, got %d", srv.Stats().ActiveSessions)
 	}
 }
 
-func mustBind(t *testing.T, conn *net.UDPConn, role byte, sid protocol.RelaySessionID, tok protocol.RelayToken) {
+func mustBind(t *testing.T, conn *net.UDPConn, role byte, sid protocol.RelaySessionID, seq uint64, tok protocol.RelayToken) {
 	t.Helper()
-	frame := protocol.EncodeBindFrame(role, sid, tok)
+	frame := protocol.EncodeBindFrame(role, sid, seq, tok)
 	if _, err := conn.Write(frame[:]); err != nil {
 		t.Fatal(err)
 	}
@@ -98,9 +123,9 @@ func mustBind(t *testing.T, conn *net.UDPConn, role byte, sid protocol.RelaySess
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotID, ok := protocol.DecodeAckFrame(buf[:n])
-	if !ok || gotID != sid {
-		t.Fatalf("invalid ACK frame: ok=%v", ok)
+	gotID, gotSeq, ok := protocol.DecodeAckFrame(buf[:n])
+	if !ok || gotID != sid || gotSeq != seq {
+		t.Fatalf("invalid ACK frame: ok=%v seq=%d", ok, gotSeq)
 	}
 }
 

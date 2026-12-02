@@ -1,11 +1,61 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$InstallDir = 'C:\Program Files\AuDeskHost',
     [string]$DataDir = 'C:\ProgramData\AuDeskHost',
-    [switch]$PurgeConfig
+    [switch]$PurgeConfig,
+    [switch]$KeepApolloHooks
 )
 
 $ErrorActionPreference = 'Stop'
+
+function Test-IsReparsePoint {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $item = Get-Item -LiteralPath $Path -Force
+    return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+function ConvertTo-JsonArray {
+    param([AllowNull()]$Items)
+    if ($null -eq $Items) { return '[]' }
+    $arr = @($Items)
+    if ($arr.Count -eq 0) { return '[]' }
+    if ($arr.Count -eq 1) { return '[' + ($arr[0] | ConvertTo-Json -Compress -Depth 6) + ']' }
+    return ($arr | ConvertTo-Json -Compress -Depth 6)
+}
+
+function Remove-AuDeskHooksFromJson {
+    param([AllowEmptyString()][string]$ExistingJson)
+    $result = @{ Changed = $false; RemainingCount = 0; Json = '[]' }
+    $trimmed = if ($null -eq $ExistingJson) { '' } else { $ExistingJson.Trim() }
+    if ($trimmed -eq '') { return $result }
+    try {
+        $parsed = $trimmed | ConvertFrom-Json
+    } catch {
+        Write-Warning "Skipping non-JSON hook line in sunshine.conf: $_"
+        return $result
+    }
+    $kept = New-Object System.Collections.Generic.List[object]
+    foreach ($item in @($parsed)) {
+        if ($null -eq $item) { continue }
+        $isAuDesk = $false
+        foreach ($prop in @('do', 'undo', 'pause')) {
+            $val = $item.$prop
+            if ($val -is [string] -and $val -imatch 'audesk-hook\.exe') {
+                $isAuDesk = $true
+                break
+            }
+        }
+        if ($isAuDesk) {
+            $result.Changed = $true
+        } else {
+            $kept.Add($item)
+        }
+    }
+    $result.RemainingCount = $kept.Count
+    $result.Json = ConvertTo-JsonArray -Items $kept.ToArray()
+    return $result
+}
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -28,11 +78,131 @@ foreach ($rule in @('AuDesk-Host-ICE-UDP-Wireless', 'AuDesk-Host-ICE-UDP-Wired',
     }
 }
 
-if (Test-Path -LiteralPath $InstallDir) {
-    Remove-Item -Recurse -Force -LiteralPath $InstallDir
+# Symmetrically strip ONLY AuDesk-owned hook entries from Apollo sunshine.conf, preserving user hooks (#20).
+if (-not $KeepApolloHooks) {
+    $confPath = 'C:\Program Files\Apollo\config\sunshine.conf'
+    if (Test-Path -LiteralPath $confPath -PathType Leaf) {
+        $rawLines = @([System.IO.File]::ReadAllLines($confPath))
+        $outLines = New-Object System.Collections.Generic.List[string]
+        $anyChanged = $false
+        foreach ($line in $rawLines) {
+            if ($line -match '^\s*(global_prep_cmd|global_state_cmd)\s*=\s*(.*)$') {
+                $key = $Matches[1]
+                $val = $Matches[2]
+                $res = Remove-AuDeskHooksFromJson -ExistingJson $val
+                if ($res.Changed) {
+                    $anyChanged = $true
+                    if ($res.RemainingCount -gt 0) {
+                        $outLines.Add("$key = $($res.Json)")
+                    }
+                    # If no user hooks remain, drop the key cleanly.
+                    continue
+                }
+            }
+            $outLines.Add($line)
+        }
+        if ($anyChanged) {
+            $backup = $confPath + '.pre-audesk-uninstall-' + (Get-Date -Format 'yyyyMMddHHmmss')
+            Copy-Item -LiteralPath $confPath -Destination $backup
+            [System.IO.File]::WriteAllLines($confPath, $outLines.ToArray(), [System.Text.UTF8Encoding]::new($false))
+            Write-Host "Removed AuDesk hook entries from $confPath (backup saved to $backup)"
+        }
+    }
 }
-if ($PurgeConfig -and (Test-Path -LiteralPath $DataDir)) {
-    Remove-Item -Recurse -Force -LiteralPath $DataDir
+
+# Manifest-verified file removal — NEVER blind Remove-Item -Recurse on user-supplied $InstallDir (#20).
+if (Test-Path -LiteralPath $InstallDir -PathType Container) {
+    if (Test-IsReparsePoint -Path $InstallDir) {
+        Write-Warning "Refusing to delete reparse point / symlink InstallDir: $InstallDir"
+    } else {
+        $installFull = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
+        $manifestPath = Join-Path $installFull '.audesk-manifest.json'
+        $filesToRemove = New-Object System.Collections.Generic.List[string]
+        $manifestValid = $false
+
+        if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+            try {
+                $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+                if ($manifest.product -eq 'AuDeskHost' -and $manifest.files) {
+                    $manifestValid = $true
+                    foreach ($rel in @($manifest.files)) {
+                        if ($rel -is [string] -and $rel.Trim() -ne '' -and $rel -notmatch '^\s*[\\/]' -and $rel -notmatch '(^|[\\/])\.\.([\\/]|$)' -and $rel -notmatch ':') {
+                            $filesToRemove.Add($rel)
+                        }
+                    }
+                }
+            } catch {
+                Write-Warning "Invalid manifest at $manifestPath; falling back to known AuDesk binaries only."
+            }
+        }
+        if (-not $manifestValid) {
+            foreach ($known in @('audesk-host-service.exe', 'audesk-hook.exe', 'audesk-host-ui.exe')) {
+                $filesToRemove.Add($known)
+            }
+        }
+
+        foreach ($rel in $filesToRemove) {
+            $target = [System.IO.Path]::GetFullPath((Join-Path $installFull $rel))
+            if (-not $target.StartsWith($installFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                Write-Warning "Skipping path escaping InstallDir: $rel"
+                continue
+            }
+            if ((Test-Path -LiteralPath $target -PathType Leaf) -and -not (Test-IsReparsePoint -Path $target)) {
+                Remove-Item -Force -LiteralPath $target
+            }
+        }
+        if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+            Remove-Item -Force -LiteralPath $manifestPath
+        }
+
+        # Remove empty scripts subdir and empty InstallDir only if nothing else remains.
+        $scriptsDir = Join-Path $installFull 'scripts'
+        if ((Test-Path -LiteralPath $scriptsDir -PathType Container) -and -not (Test-IsReparsePoint -Path $scriptsDir)) {
+            if (@(Get-ChildItem -Force -LiteralPath $scriptsDir).Count -eq 0) {
+                Remove-Item -Force -LiteralPath $scriptsDir
+            }
+        }
+        if (@(Get-ChildItem -Force -LiteralPath $installFull).Count -eq 0) {
+            Remove-Item -Force -LiteralPath $installFull
+        } else {
+            Write-Warning "Preserved non-empty InstallDir (contains unmanaged files): $installFull"
+        }
+    }
+}
+
+# Safe known-file purge of $DataDir when -PurgeConfig is explicitly requested (#20).
+if ($PurgeConfig -and (Test-Path -LiteralPath $DataDir -PathType Container)) {
+    if (Test-IsReparsePoint -Path $DataDir) {
+        Write-Warning "Refusing to purge reparse point DataDir: $DataDir"
+    } else {
+        $dataFull = [System.IO.Path]::GetFullPath($DataDir).TrimEnd('\', '/')
+        $knownDataFiles = @(
+            'settings.json',
+            'config.json',
+            'credentials.json',
+            'secrets\credentials.json',
+            'host-service.log',
+            'host-service.log.prev',
+            'autolock-state.json'
+        )
+        foreach ($rel in $knownDataFiles) {
+            $p = Join-Path $dataFull $rel
+            if ((Test-Path -LiteralPath $p -PathType Leaf) -and -not (Test-IsReparsePoint -Path $p)) {
+                Remove-Item -Force -LiteralPath $p
+            }
+        }
+        $secretsDir = Join-Path $dataFull 'secrets'
+        if ((Test-Path -LiteralPath $secretsDir -PathType Container) -and -not (Test-IsReparsePoint -Path $secretsDir)) {
+            if (@(Get-ChildItem -Force -LiteralPath $secretsDir).Count -eq 0) {
+                Remove-Item -Force -LiteralPath $secretsDir
+            }
+        }
+        if (@(Get-ChildItem -Force -LiteralPath $dataFull).Count -eq 0) {
+            Remove-Item -Force -LiteralPath $dataFull
+        } else {
+            Write-Warning "Preserved non-empty DataDir (contains unmanaged files): $dataFull"
+        }
+    }
 }
 
 Write-Host 'AuDesk Host uninstalled cleanly.'

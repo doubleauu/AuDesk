@@ -39,6 +39,7 @@ type App struct {
 	pipeName   string
 	ipcClient  *ipc.Client
 	tray       *trayIcon
+	trayActive atomic.Bool
 	allowClose atomic.Bool
 }
 
@@ -59,10 +60,17 @@ func (a *App) startup(ctx context.Context) {
 		func() { _ = a.RecoverDisplay() },
 		func() { a.QuitApp() },
 	)
+	if a.tray.WaitReady(2 * time.Second) {
+		a.trayActive.Store(true)
+	} else {
+		// If tray icon failed to register, never leave window hidden unreachable (#41).
+		a.trayActive.Store(false)
+		wailsruntime.WindowShow(ctx)
+	}
 }
 
 func (a *App) beforeClose(ctx context.Context) bool {
-	if a.allowClose.Load() {
+	if a.allowClose.Load() || !a.trayActive.Load() {
 		return false
 	}
 	// Hide to system tray instead of closing; remote control service continues unaffected.
@@ -105,8 +113,8 @@ func (a *App) GetDashboard() DashboardState {
 		}
 	}
 
-	// Graceful degraded read-only view when audesk-host-service is not yet running.
-	cfg, _ := core.LoadConfig(core.DefaultConfigPath())
+	// Graceful degraded read-only view (reads ONLY non-secret settings.json, #35).
+	pubCfg, _ := core.LoadPublicSettings(core.DefaultConfigPath())
 	cands, _ := lan.ListCandidates()
 	ifNames := make([]string, 0, len(cands))
 	seen := make(map[string]bool)
@@ -122,7 +130,7 @@ func (a *App) GetDashboard() DashboardState {
 		LockInfo:         lockInfo,
 		Status: ipc.StatusPayload{
 			Agent: core.AgentStatus{
-				Config: cfg.Public(),
+				Config: pubCfg,
 			},
 			Apollo:        syswin.DetectApolloStatus(),
 			LANInterfaces: ifNames,

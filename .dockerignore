@@ -1,0 +1,20 @@
+# Strict source-only Docker build context whitelist (#09).
+# Prevents .env, data/, Caddy certs, dist/, host/, or client-android/ from entering Docker build layers.
+*
+!/go.mod
+!/go.sum
+!/third_party
+!/third_party/**
+!/protocol
+!/protocol/**
+!/transport
+!/transport/**
+!/server
+!/server/**
+/server/docker
+/server/docker/**
+**/.env
+**/*.pem
+**/*.key
+**/state.json
+**/enroll-token.txt

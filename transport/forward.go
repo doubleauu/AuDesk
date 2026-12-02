@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -18,9 +19,29 @@ import (
 var tcpPorts = [...]uint16{47984, 47989, 48010}
 var udpPorts = [...]uint16{47998, 47999, 48000}
 
-const maxGameDatagram = 1150
-const probeLength = 2 + 16
-const loopback = "127.0.0.1"
+const (
+	maxGameDatagram   = 1160 // Fits comfortably inside 1200B QUIC datagrams (2B port + 1160B = 1162B)
+	probeLength       = 2 + 16
+	loopback          = "127.0.0.1"
+	udpPeerLockExpiry = 10 * time.Second
+)
+
+type ForwardStats struct {
+	OversizedUDPDropped uint64
+	UDPSendErrors       uint64
+}
+
+var (
+	oversizedUDPDropped atomic.Uint64
+	udpSendErrors       atomic.Uint64
+)
+
+func GetForwardStats() ForwardStats {
+	return ForwardStats{
+		OversizedUDPDropped: oversizedUDPDropped.Load(),
+		UDPSendErrors:       udpSendErrors.Load(),
+	}
+}
 
 func localAddress(port uint16) string { return fmt.Sprintf("%s:%d", loopback, port) }
 
@@ -117,21 +138,29 @@ func serveHost(connection *quic.Conn, tcpTargets, udpTargets map[uint16]uint16) 
 			return err
 		}
 		if len(data) <= 2 || len(data) > 2+maxGameDatagram {
+			if len(data) > 2+maxGameDatagram {
+				oversizedUDPDropped.Add(1)
+			}
 			continue
 		}
 		port := binary.BigEndian.Uint16(data)
 		if port == 0 && len(data) == probeLength {
-			_ = connection.SendDatagram(data)
+			if err := connection.SendDatagram(data); err != nil {
+				udpSendErrors.Add(1)
+			}
 		} else if target := udp[port]; target != nil {
-			_, _ = target.Write(data[2:])
+			if _, err := target.Write(data[2:]); err != nil {
+				udpSendErrors.Add(1)
+			}
 		}
 	}
 }
 
 type slot struct {
-	socket *net.UDPConn
-	mu     sync.Mutex
-	peer   netipEndpoint
+	socket   *net.UDPConn
+	mu       sync.Mutex
+	peer     netipEndpoint
+	lastSeen time.Time
 }
 
 type netipEndpoint struct {
@@ -139,10 +168,21 @@ type netipEndpoint struct {
 	port int
 }
 
-func (s *slot) remember(address *net.UDPAddr) {
+// acceptOrLockPeer binds the return UDP target to the first local peer and
+// resists hijacking by another local process while the peer remains active.
+func (s *slot) acceptOrLockPeer(address *net.UDPAddr, now time.Time) bool {
 	s.mu.Lock()
-	s.peer = netipEndpoint{ip: address.IP, port: address.Port}
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	if s.peer.port == 0 || now.Sub(s.lastSeen) > udpPeerLockExpiry {
+		s.peer = netipEndpoint{ip: append(net.IP(nil), address.IP...), port: address.Port}
+		s.lastSeen = now
+		return true
+	}
+	if s.peer.port == address.Port && s.peer.ip.Equal(address.IP) {
+		s.lastSeen = now
+		return true
+	}
+	return false
 }
 
 func (s *slot) write(data []byte) {
@@ -150,7 +190,9 @@ func (s *slot) write(data []byte) {
 	address := s.peer
 	s.mu.Unlock()
 	if address.port != 0 {
-		_, _ = s.socket.WriteToUDP(data, &net.UDPAddr{IP: address.ip, Port: address.port})
+		if _, err := s.socket.WriteToUDP(data, &net.UDPAddr{IP: address.ip, Port: address.port}); err != nil {
+			udpSendErrors.Add(1)
+		}
 	}
 }
 
@@ -191,6 +233,10 @@ func ServeClient(connection *quic.Conn) error {
 				if err != nil {
 					return
 				}
+				if tcpRemote, ok := local.RemoteAddr().(*net.TCPAddr); !ok || !tcpRemote.IP.IsLoopback() {
+					_ = local.Close()
+					continue
+				}
 				go func() {
 					openContext, cancel := context.WithTimeout(ctx, 2*time.Second)
 					defer cancel()
@@ -224,6 +270,8 @@ func ServeClient(connection *quic.Conn) error {
 				if target := udp[binary.BigEndian.Uint16(data)]; target != nil {
 					target.write(data[2:])
 				}
+			} else if len(data) > 2+maxGameDatagram {
+				oversizedUDPDropped.Add(1)
 			}
 		}
 	}()
@@ -242,16 +290,21 @@ func forwardUDP(connection *quic.Conn, socket *net.UDPConn, port uint16, endpoin
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-		if n == 0 || n > maxGameDatagram {
+		if n == 0 {
+			continue
+		}
+		if n > maxGameDatagram {
+			oversizedUDPDropped.Add(1)
 			continue
 		}
 		if endpoint != nil {
-			if !source.IP.IsLoopback() {
+			if !source.IP.IsLoopback() || !endpoint.acceptOrLockPeer(source, time.Now()) {
 				continue
 			}
-			endpoint.remember(source)
 		}
-		_ = connection.SendDatagram(append(frame[:2], buffer[:n]...))
+		if err := connection.SendDatagram(append(frame[:2], buffer[:n]...)); err != nil {
+			udpSendErrors.Add(1)
+		}
 	}
 }
 

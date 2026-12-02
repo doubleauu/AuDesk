@@ -180,11 +180,23 @@ public class PairingManager {
                 r.nextInt(10), r.nextInt(10));
     }
 
+    private String expectedCertSha256;
+    private boolean certMismatch;
+
+    public void setExpectedCertSha256(String sha256) {
+        this.expectedCertSha256 = sha256;
+    }
+
+    public boolean isCertMismatch() {
+        return certMismatch;
+    }
+
     public X509Certificate getPairedCert() {
         return serverCert;
     }
     
     public PairState pair(String serverInfo, String pin, String passphrase) throws IOException, XmlPullParserException {
+        certMismatch = false;
         PairingHashAlgorithm hashAlgo;
 
         int serverMajorVersion = http.getServerMajorVersion(serverInfo);
@@ -240,6 +252,26 @@ public class PairingManager {
             // to give an empty cert in the response.
             http.unpair();
             return PairState.ALREADY_IN_PROGRESS;
+        }
+
+        // Enforce host certificate pinning from the bound AuDesk QR invite before trusting it (#12).
+        if (expectedCertSha256 != null && !expectedCertSha256.isEmpty()) {
+            try {
+                String actualFp = com.limelight.nvstream.ApolloRouteStore.certificateSha256(serverCert);
+                if (!expectedCertSha256.equalsIgnoreCase(actualFp)) {
+                    LimeLog.severe("Apollo host cert SHA-256 mismatch during pairing: expected=" + expectedCertSha256 + " actual=" + actualFp);
+                    certMismatch = true;
+                    serverCert = null;
+                    http.unpair();
+                    return PairState.FAILED;
+                }
+            } catch (Exception e) {
+                LimeLog.severe("Failed to verify Apollo host cert SHA-256: " + e.getMessage());
+                certMismatch = true;
+                serverCert = null;
+                http.unpair();
+                return PairState.FAILED;
+            }
         }
 
         // Require this cert for TLS to this host

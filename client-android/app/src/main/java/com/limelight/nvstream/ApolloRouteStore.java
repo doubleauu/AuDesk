@@ -6,6 +6,7 @@ import android.net.Uri;
 import android.util.Base64;
 
 import com.limelight.LimeLog;
+import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 
 import org.json.JSONArray;
@@ -68,9 +69,19 @@ public final class ApolloRouteStore {
         public final String relayIpv4;
         public final String relayIpv6;
         public final long pairedAt;
+        public final String apolloUuid;
+        public final boolean pendingPcAdd;
+        public final boolean apolloPaired;
 
         public Profile(String serverUrl, String hostId, String hostName, String apolloCertSha256,
                        int stunPort, int relayPort, String relayIpv4, String relayIpv6, long pairedAt) {
+            this(serverUrl, hostId, hostName, apolloCertSha256, stunPort, relayPort,
+                    relayIpv4, relayIpv6, pairedAt, "", false, false);
+        }
+
+        public Profile(String serverUrl, String hostId, String hostName, String apolloCertSha256,
+                       int stunPort, int relayPort, String relayIpv4, String relayIpv6, long pairedAt,
+                       String apolloUuid, boolean pendingPcAdd, boolean apolloPaired) {
             this.serverUrl = trimTrailingSlash(serverUrl);
             this.hostId = hostId == null ? "" : hostId.toLowerCase(Locale.ROOT);
             this.hostName = hostName == null ? "" : hostName.trim();
@@ -80,6 +91,20 @@ public final class ApolloRouteStore {
             this.relayIpv4 = relayIpv4 == null ? "" : relayIpv4.trim();
             this.relayIpv6 = relayIpv6 == null ? "" : relayIpv6.trim();
             this.pairedAt = pairedAt;
+            this.apolloUuid = apolloUuid == null ? "" : apolloUuid.trim();
+            this.pendingPcAdd = pendingPcAdd;
+            this.apolloPaired = apolloPaired;
+        }
+
+        public Profile withEndpoints(int nextStun, int nextRelay, String nextV4, String nextV6) {
+            return new Profile(serverUrl, hostId, hostName, apolloCertSha256,
+                    nextStun, nextRelay, nextV4, nextV6, pairedAt, apolloUuid, pendingPcAdd, apolloPaired);
+        }
+
+        public Profile withLifecycle(String nextUuid, boolean nextPendingAdd, boolean nextApolloPaired) {
+            String uuidVal = (nextUuid != null && !nextUuid.trim().isEmpty()) ? nextUuid.trim() : this.apolloUuid;
+            return new Profile(serverUrl, hostId, hostName, apolloCertSha256,
+                    stunPort, relayPort, relayIpv4, relayIpv6, pairedAt, uuidVal, nextPendingAdd, nextApolloPaired);
         }
 
         public String getStunUrl() {
@@ -120,6 +145,9 @@ public final class ApolloRouteStore {
             o.put("relay_ipv4", relayIpv4);
             o.put("relay_ipv6", relayIpv6);
             o.put("paired_at", pairedAt);
+            o.put("apollo_uuid", apolloUuid);
+            o.put("pending_pc_add", pendingPcAdd);
+            o.put("apollo_paired", apolloPaired);
             return o;
         }
 
@@ -140,7 +168,10 @@ public final class ApolloRouteStore {
                     o.optInt("relay_port", 3479),
                     o.optString("relay_ipv4", ""),
                     o.optString("relay_ipv6", ""),
-                    o.optLong("paired_at", 0L)
+                    o.optLong("paired_at", 0L),
+                    o.optString("apollo_uuid", ""),
+                    o.optBoolean("pending_pc_add", false),
+                    o.optBoolean("apollo_paired", false)
             );
         }
     }
@@ -211,6 +242,93 @@ public final class ApolloRouteStore {
         }
     }
 
+    /**
+     * Resolves an AuDesk profile for a ComputerDetails object, including newly added
+     * unpaired hosts whose serverCert has not yet been pinned via Apollo PIN pairing (#01).
+     */
+    public static Profile findForComputer(ComputerDetails details) {
+        if (details == null) return null;
+        if (details.serverCert != null) {
+            Profile byCert = findByCert(details.serverCert);
+            if (byCert != null) return byCert;
+        }
+        synchronized (LOCK) {
+            Map<String, Profile> map = loadLocked();
+            if (details.uuid != null && !details.uuid.trim().isEmpty()) {
+                for (Profile p : map.values()) {
+                    if (!p.apolloUuid.isEmpty() && p.apolloUuid.equalsIgnoreCase(details.uuid.trim())) {
+                        return p;
+                    }
+                }
+            }
+            if (details.serverCert == null && details.name != null && !details.name.trim().isEmpty()) {
+                Profile uniqueMatch = null;
+                int count = 0;
+                for (Profile p : map.values()) {
+                    if (!p.apolloPaired && p.hostName.equalsIgnoreCase(details.name.trim())) {
+                        uniqueMatch = p;
+                        count++;
+                    }
+                }
+                if (count == 1) {
+                    return uniqueMatch;
+                }
+            }
+        }
+        return null;
+    }
+
+    public static List<Profile> listPendingPcAdds() {
+        List<Profile> pending = new ArrayList<>();
+        synchronized (LOCK) {
+            for (Profile p : loadLocked().values()) {
+                if (p.pendingPcAdd) {
+                    pending.add(p);
+                }
+            }
+        }
+        return pending;
+    }
+
+    public static void markPcAdded(Context context, String certSha256, String apolloUuid) {
+        init(context);
+        String clean = normalizeFingerprint(certSha256);
+        if (clean == null) return;
+        synchronized (LOCK) {
+            Map<String, Profile> map = loadLocked();
+            Profile cur = map.get(clean);
+            if (cur == null) return;
+            map.put(clean, cur.withLifecycle(apolloUuid, false, cur.apolloPaired));
+            persistLocked(map);
+        }
+    }
+
+    public static void markApolloPaired(Context context, String certSha256, String apolloUuid) {
+        init(context);
+        String clean = normalizeFingerprint(certSha256);
+        if (clean == null) return;
+        synchronized (LOCK) {
+            Map<String, Profile> map = loadLocked();
+            Profile cur = map.get(clean);
+            if (cur == null) return;
+            map.put(clean, cur.withLifecycle(apolloUuid, false, true));
+            persistLocked(map);
+        }
+    }
+
+    public static void clearApolloPaired(Context context, String certSha256) {
+        init(context);
+        String clean = normalizeFingerprint(certSha256);
+        if (clean == null) return;
+        synchronized (LOCK) {
+            Map<String, Profile> map = loadLocked();
+            Profile cur = map.get(clean);
+            if (cur == null) return;
+            map.put(clean, cur.withLifecycle(cur.apolloUuid, cur.pendingPcAdd, false));
+            persistLocked(map);
+        }
+    }
+
     public static void saveProfile(Context context, Profile profile) {
         init(context);
         if (profile == null || profile.apolloCertSha256 == null) return;
@@ -252,8 +370,7 @@ public final class ApolloRouteStore {
                     nextV4.equals(cur.relayIpv4) && nextV6.equals(cur.relayIpv6)) {
                 return;
             }
-            map.put(clean, new Profile(cur.serverUrl, cur.hostId, cur.hostName, cur.apolloCertSha256,
-                    nextStun, nextRelay, nextV4, nextV6, cur.pairedAt));
+            map.put(clean, cur.withEndpoints(nextStun, nextRelay, nextV4, nextV6));
             persistLocked(map);
         }
     }
@@ -361,6 +478,10 @@ public final class ApolloRouteStore {
             if (!invite.hostId.equals(hostId) || !invite.apolloCertSha256.equals(serverCert)) {
                 throw new IOException("服务器返回的主机证书指纹与二维码不匹配");
             }
+            Profile existing = findByCertSha256(serverCert);
+            String preservedUuid = existing != null ? existing.apolloUuid : "";
+            boolean preservedPaired = existing != null && existing.apolloPaired;
+            boolean needsPcAdd = preservedUuid.isEmpty();
             Profile profile = new Profile(
                     invite.serverUrl,
                     hostId,
@@ -370,7 +491,10 @@ public final class ApolloRouteStore {
                     resp.optInt("relay_port", 3479),
                     resp.optString("relay_ipv4", ""),
                     resp.optString("relay_ipv6", ""),
-                    System.currentTimeMillis() / 1000L
+                    System.currentTimeMillis() / 1000L,
+                    preservedUuid,
+                    needsPcAdd,
+                    preservedPaired
             );
             saveProfile(context, profile);
             return profile;
@@ -444,8 +568,13 @@ public final class ApolloRouteStore {
     public static boolean isValidServerOrigin(String raw) {
         if (raw == null) return false;
         HttpUrl url = HttpUrl.parse(raw.trim());
-        return url != null && url.isHttps() && url.username().isEmpty() && url.password().isEmpty()
-                && url.query() == null && url.fragment() == null && !url.host().isEmpty();
+        if (url == null || !url.isHttps() || !url.username().isEmpty() || !url.password().isEmpty()
+                || url.query() != null || url.fragment() != null || url.host().isEmpty()) {
+            return false;
+        }
+        // Reject path prefixes so Go and Java canonical signing paths can never diverge (#32).
+        String encodedPath = url.encodedPath();
+        return encodedPath.isEmpty() || "/".equals(encodedPath);
     }
 
     public static String formatHostPort(String host, int port) {

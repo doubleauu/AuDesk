@@ -16,6 +16,7 @@ import (
 )
 
 const (
+	stateFormatVersion  = 2
 	maxPairCodesPerHost = 5
 	minPairTTL          = 60 * time.Second
 	maxPairTTL          = 600 * time.Second
@@ -52,21 +53,27 @@ type pairTicket struct {
 }
 
 type Store struct {
-	mu               sync.RWMutex
-	dataDir          string
-	statePath        string
-	enrollTokenHash  string
-	generatedToken   bool
-	hosts            map[string]*HostRecord
-	parsedCerts      map[string]*x509.Certificate // certSHA256 -> parsed cert
-	pairTickets      map[string]pairTicket        // codeSHA256 -> ticket
-	nowFunc          func() time.Time
+	mu              sync.RWMutex
+	dataDir         string
+	statePath       string
+	lockFile        *os.File
+	enrollTokenHash string
+	generatedToken  bool
+	hosts           map[string]*HostRecord
+	parsedCerts     map[string]*x509.Certificate // certSHA256 -> parsed cert
+	pairTickets     map[string]pairTicket        // codeSHA256 -> ticket
+	nowFunc         func() time.Time
 }
 
 func Open(dataDir, envEnrollToken string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
+	lockFile, err := acquireDirLock(dataDir)
+	if err != nil {
+		return nil, err
+	}
+
 	enrollToken := strings.TrimSpace(envEnrollToken)
 	generated := false
 	tokenFile := filepath.Join(dataDir, "enroll-token.txt")
@@ -77,24 +84,29 @@ func Open(dataDir, envEnrollToken string) (*Store, error) {
 		} else if errors.Is(err, os.ErrNotExist) {
 			tok, err := protocol.RandomToken(32)
 			if err != nil {
+				releaseDirLock(lockFile)
 				return nil, fmt.Errorf("generate enroll token: %w", err)
 			}
 			if err := atomicWriteFile(tokenFile, []byte(tok+"\n"), 0600); err != nil {
+				releaseDirLock(lockFile)
 				return nil, fmt.Errorf("write enroll token: %w", err)
 			}
 			enrollToken = tok
 			generated = true
 		} else {
+			releaseDirLock(lockFile)
 			return nil, fmt.Errorf("read enroll token: %w", err)
 		}
 	}
 	if len(enrollToken) < 16 {
+		releaseDirLock(lockFile)
 		return nil, errors.New("AUDESK_ENROLL_TOKEN must be at least 16 characters")
 	}
 
 	s := &Store{
 		dataDir:         dataDir,
 		statePath:       filepath.Join(dataDir, "state.json"),
+		lockFile:        lockFile,
 		enrollTokenHash: protocol.HashSecret(enrollToken),
 		generatedToken:  generated,
 		hosts:           make(map[string]*HostRecord),
@@ -103,9 +115,18 @@ func Open(dataDir, envEnrollToken string) (*Store, error) {
 		nowFunc:         time.Now,
 	}
 	if err := s.load(); err != nil {
+		releaseDirLock(lockFile)
 		return nil, err
 	}
 	return s, nil
+}
+
+func (s *Store) Close() {
+	s.mu.Lock()
+	lf := s.lockFile
+	s.lockFile = nil
+	s.mu.Unlock()
+	releaseDirLock(lf)
 }
 
 func (s *Store) GeneratedEnrollToken() bool {
@@ -123,7 +144,9 @@ func (s *Store) VerifyEnrollToken(token string) bool {
 	return protocol.ConstantTimeSecretMatch(token, s.enrollTokenHash)
 }
 
-func (s *Store) EnrollHost(hostID, name, apolloCertSHA256 string) (*HostRecord, string, error) {
+// EnrollHost always creates a brand-new host record with a unique host_id.
+// Shared enroll tokens cannot overwrite an existing host's credentials.
+func (s *Store) EnrollHost(name, apolloCertSHA256 string) (*HostRecord, string, error) {
 	cleanName, err := protocol.SanitizeLabel(name, protocol.MaxHostNameLen)
 	if err != nil {
 		return nil, "", fmt.Errorf("host name: %w", err)
@@ -131,9 +154,6 @@ func (s *Store) EnrollHost(hostID, name, apolloCertSHA256 string) (*HostRecord, 
 	cleanCert, err := protocol.NormalizeFingerprint(apolloCertSHA256)
 	if err != nil {
 		return nil, "", fmt.Errorf("apollo_cert_sha256: %w", err)
-	}
-	if hostID != "" && !protocol.IsHexID(hostID, 16) {
-		return nil, "", errors.New("host_id must be 16 lowercase hex characters")
 	}
 	newToken, err := protocol.RandomToken(32)
 	if err != nil {
@@ -144,35 +164,85 @@ func (s *Store) EnrollHost(hostID, name, apolloCertSHA256 string) (*HostRecord, 
 	defer s.mu.Unlock()
 
 	now := s.nowFunc().Unix()
-	if hostID == "" {
-		for {
-			candidate, err := protocol.RandomHex(8)
-			if err != nil {
-				return nil, "", err
-			}
-			if _, exists := s.hosts[candidate]; !exists {
-				hostID = candidate
-				break
-			}
+	var hostID string
+	for {
+		candidate, err := protocol.RandomHex(8)
+		if err != nil {
+			return nil, "", err
+		}
+		if _, exists := s.hosts[candidate]; !exists {
+			hostID = candidate
+			break
 		}
 	}
-	rec, exists := s.hosts[hostID]
-	if !exists {
-		rec = &HostRecord{
-			HostID:    hostID,
-			CreatedAt: now,
-			Clients:   make(map[string]*ClientRecord),
-		}
-		s.hosts[hostID] = rec
-	}
-	rec.Name = cleanName
-	rec.ApolloCertSHA256 = cleanCert
-	rec.TokenSHA256 = protocol.HashSecret(newToken)
-	rec.LastSeenAt = now
 
-	if err := s.saveLocked(); err != nil {
+	candidateHosts := cloneHostMap(s.hosts)
+	rec := &HostRecord{
+		HostID:           hostID,
+		Name:             cleanName,
+		ApolloCertSHA256: cleanCert,
+		TokenSHA256:      protocol.HashSecret(newToken),
+		CreatedAt:        now,
+		LastSeenAt:       now,
+		Clients:          make(map[string]*ClientRecord),
+	}
+	candidateHosts[hostID] = rec
+
+	if err := s.saveHostsLocked(candidateHosts); err != nil {
 		return nil, "", err
 	}
+	s.hosts = candidateHosts
+	return cloneHost(rec), newToken, nil
+}
+
+// RotateHost updates name/cert and rotates host_token only after proving ownership of the current host_token.
+func (s *Store) RotateHost(hostID, currentToken, newName, newApolloCertSHA256 string) (*HostRecord, string, error) {
+	if !protocol.IsHexID(hostID, 16) || currentToken == "" {
+		return nil, "", errors.New("unauthorized host")
+	}
+	var cleanName string
+	if strings.TrimSpace(newName) != "" {
+		var err error
+		cleanName, err = protocol.SanitizeLabel(newName, protocol.MaxHostNameLen)
+		if err != nil {
+			return nil, "", fmt.Errorf("host name: %w", err)
+		}
+	}
+	var cleanCert string
+	if strings.TrimSpace(newApolloCertSHA256) != "" {
+		var err error
+		cleanCert, err = protocol.NormalizeFingerprint(newApolloCertSHA256)
+		if err != nil {
+			return nil, "", fmt.Errorf("apollo_cert_sha256: %w", err)
+		}
+	}
+	newToken, err := protocol.RandomToken(32)
+	if err != nil {
+		return nil, "", err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing, ok := s.hosts[hostID]
+	if !ok || !protocol.ConstantTimeSecretMatch(currentToken, existing.TokenSHA256) {
+		return nil, "", errors.New("unauthorized host")
+	}
+	candidateHosts := cloneHostMap(s.hosts)
+	rec := candidateHosts[hostID]
+	if cleanName != "" {
+		rec.Name = cleanName
+	}
+	if cleanCert != "" {
+		rec.ApolloCertSHA256 = cleanCert
+	}
+	rec.TokenSHA256 = protocol.HashSecret(newToken)
+	rec.LastSeenAt = s.nowFunc().Unix()
+
+	if err := s.saveHostsLocked(candidateHosts); err != nil {
+		return nil, "", err
+	}
+	s.hosts = candidateHosts
 	return cloneHost(rec), newToken, nil
 }
 
@@ -225,7 +295,6 @@ func (s *Store) CreatePairCode(hostID string, ttl time.Duration) (string, int64,
 	now := s.nowFunc().Unix()
 	s.prunePairTicketsLocked(now)
 
-	// Cap active tickets per host by dropping oldest if needed.
 	var hostTickets []pairTicket
 	for _, t := range s.pairTickets {
 		if t.HostID == hostID {
@@ -249,6 +318,8 @@ func (s *Store) CreatePairCode(hostID string, ttl time.Duration) (string, int64,
 	return code, expiresAt, cloneHost(host), nil
 }
 
+// ClaimPairCode transactionally persists client authorization BEFORE consuming
+// the pair code or publishing in-memory state, preventing memory/disk divergence.
 func (s *Store) ClaimPairCode(pairCode, deviceName, clientCertPEM string) (*HostRecord, *ClientRecord, error) {
 	if !protocol.IsBase64URL(pairCode, 32, 64) {
 		return nil, nil, errors.New("invalid pair code")
@@ -273,14 +344,13 @@ func (s *Store) ClaimPairCode(pairCode, deviceName, clientCertPEM string) (*Host
 	if !ok || ticket.ExpiresAt < now {
 		return nil, nil, errors.New("pair code invalid or expired")
 	}
-	host, ok := s.hosts[ticket.HostID]
-	if !ok {
+	if _, ok := s.hosts[ticket.HostID]; !ok {
 		delete(s.pairTickets, codeHash)
 		return nil, nil, errors.New("host no longer exists")
 	}
-	// Consume pair code atomically.
-	delete(s.pairTickets, codeHash)
 
+	candidateHosts := cloneHostMap(s.hosts)
+	host := candidateHosts[ticket.HostID]
 	if host.Clients == nil {
 		host.Clients = make(map[string]*ClientRecord)
 	}
@@ -292,11 +362,15 @@ func (s *Store) ClaimPairCode(pairCode, deviceName, clientCertPEM string) (*Host
 		LastSeenAt: now,
 	}
 	host.Clients[certFP] = clientRec
-	s.parsedCerts[certFP] = cert
 
-	if err := s.saveLocked(); err != nil {
+	// Persist first; if disk write fails, ticket and memory remain untouched!
+	if err := s.saveHostsLocked(candidateHosts); err != nil {
 		return nil, nil, err
 	}
+	delete(s.pairTickets, codeHash)
+	s.hosts = candidateHosts
+	s.parsedCerts[certFP] = cert
+
 	copiedClient := *clientRec
 	return cloneHost(host), &copiedClient, nil
 }
@@ -313,7 +387,7 @@ func (s *Store) GetAuthorizedClient(hostID, clientCertSHA256 string) (*x509.Cert
 		return nil, nil, false
 	}
 	clientRec, ok := host.Clients[cleanFP]
-	if !ok {
+	if !ok || clientRec == nil {
 		s.mu.RUnlock()
 		return nil, nil, false
 	}
@@ -325,8 +399,8 @@ func (s *Store) GetAuthorizedClient(hostID, clientCertSHA256 string) (*x509.Cert
 	if cert != nil {
 		return cert, clonedHost, true
 	}
-	parsed, _, err := protocol.ParseCertificatePEM(certPEM)
-	if err != nil {
+	parsed, parsedFP, err := protocol.ParseCertificatePEM(certPEM)
+	if err != nil || parsedFP != cleanFP {
 		return nil, nil, false
 	}
 	s.mu.Lock()
@@ -339,7 +413,7 @@ func (s *Store) TouchClient(hostID, clientCertSHA256 string) {
 	now := s.nowFunc().Unix()
 	s.mu.Lock()
 	if host, ok := s.hosts[hostID]; ok {
-		if c, ok := host.Clients[strings.ToLower(clientCertSHA256)]; ok {
+		if c, ok := host.Clients[strings.ToLower(clientCertSHA256)]; ok && c != nil {
 			c.LastSeenAt = now
 		}
 	}
@@ -356,6 +430,9 @@ func (s *Store) ListClients(hostID string) ([]protocol.ClientSummary, error) {
 	}
 	out := make([]protocol.ClientSummary, 0, len(host.Clients))
 	for _, c := range host.Clients {
+		if c == nil {
+			continue
+		}
 		out = append(out, protocol.ClientSummary{
 			ClientCertSHA256: c.CertSHA256,
 			DeviceName:       c.DeviceName,
@@ -382,10 +459,13 @@ func (s *Store) RevokeClient(hostID, clientCertSHA256 string) (bool, error) {
 	if _, exists := host.Clients[cleanFP]; !exists {
 		return false, nil
 	}
-	delete(host.Clients, cleanFP)
-	if err := s.saveLocked(); err != nil {
+
+	candidateHosts := cloneHostMap(s.hosts)
+	delete(candidateHosts[hostID].Clients, cleanFP)
+	if err := s.saveHostsLocked(candidateHosts); err != nil {
 		return false, err
 	}
+	s.hosts = candidateHosts
 	return true, nil
 }
 
@@ -409,27 +489,44 @@ func (s *Store) load() error {
 	if err := json.Unmarshal(raw, &ds); err != nil {
 		return fmt.Errorf("parse state: %w", err)
 	}
+	if ds.Version != stateFormatVersion {
+		return fmt.Errorf("unsupported state version %d (expected %d)", ds.Version, stateFormatVersion)
+	}
 	if ds.Hosts == nil {
 		ds.Hosts = make(map[string]*HostRecord)
 	}
 	for id, h := range ds.Hosts {
+		if h == nil {
+			return fmt.Errorf("corrupt state: nil host record for key %q", id)
+		}
+		if !protocol.IsHexID(id, 16) || h.HostID != id {
+			return fmt.Errorf("corrupt state: host_id mismatch for key %q", id)
+		}
+		if _, err := protocol.NormalizeFingerprint(h.ApolloCertSHA256); err != nil {
+			return fmt.Errorf("corrupt state: invalid apollo_cert_sha256 for host %s", id)
+		}
 		if h.Clients == nil {
 			h.Clients = make(map[string]*ClientRecord)
 		}
 		for fp, c := range h.Clients {
-			if cert, parsedFP, err := protocol.ParseCertificatePEM(c.CertPEM); err == nil && parsedFP == fp {
-				s.parsedCerts[fp] = cert
+			if c == nil {
+				return fmt.Errorf("corrupt state: nil client record %q under host %s", fp, id)
 			}
+			cert, parsedFP, err := protocol.ParseCertificatePEM(c.CertPEM)
+			if err != nil || parsedFP != fp || c.CertSHA256 != fp {
+				return fmt.Errorf("corrupt state: client certificate fingerprint mismatch %q under host %s", fp, id)
+			}
+			s.parsedCerts[fp] = cert
 		}
 		s.hosts[id] = h
 	}
 	return nil
 }
 
-func (s *Store) saveLocked() error {
+func (s *Store) saveHostsLocked(hosts map[string]*HostRecord) error {
 	ds := diskState{
-		Version: 2,
-		Hosts:   s.hosts,
+		Version: stateFormatVersion,
+		Hosts:   hosts,
 	}
 	encoded, err := json.MarshalIndent(ds, "", "  ")
 	if err != nil {
@@ -469,14 +566,26 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	if err := os.Rename(tmpPath, path); err != nil {
 		return err
 	}
+	_ = syncDir(dir)
 	cleanup = false
 	return nil
+}
+
+func cloneHostMap(src map[string]*HostRecord) map[string]*HostRecord {
+	dst := make(map[string]*HostRecord, len(src))
+	for k, v := range src {
+		dst[k] = cloneHost(v)
+	}
+	return dst
 }
 
 func cloneHost(h *HostRecord) *HostRecord {
 	cp := *h
 	cp.Clients = make(map[string]*ClientRecord, len(h.Clients))
 	for k, v := range h.Clients {
+		if v == nil {
+			continue
+		}
 		vc := *v
 		cp.Clients[k] = &vc
 	}

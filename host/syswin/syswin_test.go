@@ -31,12 +31,14 @@ func TestFindSudoMakerInstances(t *testing.T) {
 Instance ID:                PCI\VEN_10DE&DEV_2820\4&1234
 Device Description:         NVIDIA GeForce RTX 4070
 
+Instance ID:                ROOT\DISPLAY\0002
+Device Description:         Other Vendor Virtual Display Adapter
+
 Instance ID:                ROOT\DISPLAY\0001
 Device Description:         SudoMaker Virtual Display Adapter
-Class Name:                 Display
 `
 	ids := findSudoMakerInstances(sample)
 	if len(ids) != 1 || ids[0] != `ROOT\DISPLAY\0001` {
-		t.Fatalf("unexpected instances: %+v", ids)
+		t.Fatalf("expected strictly SudoMaker VDD only, got: %+v", ids)
 	}
 }

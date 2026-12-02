@@ -145,6 +145,8 @@ func TestEndToEndEnrollPairLanRelayAndRevoke(t *testing.T) {
 		HostPollWait:     2 * time.Second,
 		ClientAnswerWait: 2 * time.Second,
 	}, st, relSrv)
+	defer srv.Close()
+	defer st.Close()
 	httpSrv := httptest.NewServer(srv)
 	defer httpSrv.Close()
 
@@ -399,7 +401,29 @@ func TestEndToEndEnrollPairLanRelayAndRevoke(t *testing.T) {
 		t.Fatalf("cross-host client got %d, want 401", code)
 	}
 
-	// 9. Host lists clients, revokes client, and client is immediately denied.
+	// 9. Host rejects a session with busy -> client receives immediate busy status & relay slot is released (#30, #22).
+	var busyCreate protocol.CreateSessionResponse
+	code, _, _ = doClientSignedJSON(t, httpSrv.URL, "POST", "/api/v2/hosts/"+enrolled.HostID+"/sessions", clientKey, clientFP, protocol.CreateSessionRequest{
+		Mode:       protocol.SessionModeRelay,
+		RelayOffer: &protocol.RelayOffer{Fingerprint: strings.Repeat("55", 32), Family: "ipv4"},
+	}, &busyCreate)
+	if code != http.StatusOK || busyCreate.Relay == nil {
+		t.Fatalf("create busy test session failed: %d", code)
+	}
+	var busyPending protocol.PendingSessionResponse
+	if c := doHostJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/sessions/pending", enrolled.HostToken, nil, &busyPending); c != http.StatusOK || busyPending.Pending == nil {
+		t.Fatalf("poll busy pending failed: %d", c)
+	}
+	if c := doHostJSON(t, httpSrv.URL, "POST", "/api/v2/hosts/"+enrolled.HostID+"/sessions/"+busyPending.Pending.ID+"/reject", enrolled.HostToken, protocol.SessionRejectRequest{Reason: "busy"}, nil); c != http.StatusOK {
+		t.Fatalf("reject busy failed: %d", c)
+	}
+	var busyStatus protocol.SessionStatusResponse
+	code, _, _ = doClientSignedJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/sessions/"+busyCreate.ID, clientKey, clientFP, nil, &busyStatus)
+	if code != http.StatusOK || busyStatus.Status != "busy" {
+		t.Fatalf("expected busy status, got code=%d %+v", code, busyStatus)
+	}
+
+	// 10. Host lists clients, revokes client -> immediate relay drop + pending revoke notification + 401 (#07).
 	var listResp protocol.ListClientsResponse
 	code = doHostJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/clients", enrolled.HostToken, nil, &listResp)
 	if code != http.StatusOK || len(listResp.Clients) != 1 {
@@ -408,6 +432,13 @@ func TestEndToEndEnrollPairLanRelayAndRevoke(t *testing.T) {
 	code = doHostJSON(t, httpSrv.URL, "DELETE", "/api/v2/hosts/"+enrolled.HostID+"/clients/"+clientFP, enrolled.HostToken, nil, nil)
 	if code != http.StatusOK {
 		t.Fatalf("revoke client failed: %d", code)
+	}
+	var revokeNotice protocol.PendingSessionResponse
+	if c := doHostJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/sessions/pending", enrolled.HostToken, nil, &revokeNotice); c != http.StatusOK || len(revokeNotice.RevokedClients) != 1 || revokeNotice.RevokedClients[0] != clientFP {
+		t.Fatalf("expected revoke notice on pending poll, got code=%d %+v", c, revokeNotice)
+	}
+	if relSrv.Stats().ActiveSessions != 0 {
+		t.Fatalf("expected all active relay sessions dropped on revoke, got %d", relSrv.Stats().ActiveSessions)
 	}
 	code, _, _ = doClientSignedJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/lan", clientKey, clientFP, nil, nil)
 	if code != http.StatusUnauthorized {

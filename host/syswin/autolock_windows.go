@@ -28,6 +28,7 @@ var (
 )
 
 type SessionLockInfo struct {
+	Known     bool   `json:"known"`
 	SessionID uint32 `json:"session_id"`
 	LockFlag  int32  `json:"lock_flag"`
 	Locked    bool   `json:"locked"`
@@ -64,6 +65,7 @@ func QueryCurrentSessionLock() (SessionLockInfo, error) {
 		return SessionLockInfo{}, errors.New("unexpected WTSINFOEX header")
 	}
 	return SessionLockInfo{
+		Known:     true,
 		SessionID: sessionID,
 		LockFlag:  flags,
 		Locked:    flags == wtsSessionStateLock,
@@ -132,9 +134,9 @@ func (m *AutoLockManager) execute(gen uint64, mode string) {
 	m.timer = nil
 	m.mu.Unlock()
 
-	if ports, err := ActiveStreamUDPPorts(); err == nil && len(ports) > 0 {
+	if state, _, _ := ProbeStreamActivity(); state != StreamIdle {
 		if m.logFunc != nil {
-			m.logFunc(fmt.Sprintf("auto-lock skipped (%s): active Apollo stream detected", mode))
+			m.logFunc(fmt.Sprintf("auto-lock skipped (%s): Apollo stream state=%s", mode, state))
 		}
 		return
 	}

@@ -1,0 +1,305 @@
+package com.limelight.nvstream;
+
+import android.content.Context;
+
+import androidx.test.core.app.ApplicationProvider;
+
+import com.limelight.nvstream.ApolloRouteStore.Profile;
+import com.limelight.nvstream.AuDeskBridgeManager.Lease;
+import com.limelight.nvstream.AuDeskBridgeManager.Priority;
+import com.limelight.nvstream.AuDeskBridgeManager.Slot;
+import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.LimelightCryptoProvider;
+import com.limelight.nvstream.http.PairingManager;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.Assert.*;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 33, shadows = {com.limelight.shadows.ShadowMoonBridge.class,
+        com.limelight.shadows.ShadowGameManager.class})
+public class AuDeskBridgeManagerTest {
+    private Context context;
+    private Profile testProfile;
+
+    public static final class FakePeer {
+        final AtomicBoolean closed = new AtomicBoolean(false);
+        public void close() {
+            closed.set(true);
+        }
+    }
+
+    @Before
+    public void setUp() {
+        context = ApplicationProvider.getApplicationContext();
+        context.getSharedPreferences("audesk_route_profiles_v2", Context.MODE_PRIVATE).edit().clear().commit();
+        ApolloRouteStore.clearCacheForTest();
+        ApolloRouteStore.init(context);
+        AuDeskBridgeManager.setTransportForTest(null, 30_000L);
+        testProfile = new Profile(
+                "https://audesk.example.com",
+                "0123456789abcdef",
+                "Gaming-PC",
+                repeatHex("ab", 32),
+                3478,
+                3479,
+                "203.0.113.10",
+                "2001:db8::10",
+                1700000000L,
+                "uuid-gaming-pc",
+                false,
+                false
+        );
+    }
+
+    @After
+    public void tearDown() {
+        AuDeskBridgeManager.setTransportForTest(null, 30_000L);
+        context.getSharedPreferences("audesk_route_profiles_v2", Context.MODE_PRIVATE).edit().clear().commit();
+        ApolloRouteStore.clearCacheForTest();
+    }
+
+    @Test
+    public void backgroundLeaseSkipsWhenInteractiveOrStreamHoldsSlot() throws Exception {
+        FakePeer peer = new FakePeer();
+        AuDeskBridgeManager.setTransportForTest(new AuDeskBridgeManager.Transport() {
+            @Override
+            public ComputerDetails.AddressTuple discoverLan(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                return null;
+            }
+            @Override
+            public ApolloIceRoute connectIce(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                try {
+                    return ApolloIceRoute.createForTest(peer, ApolloIceRoute.LABEL);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+            @Override
+            public ApolloIceRoute connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                return null;
+            }
+        }, 30_000L);
+
+        try (Lease interactive = AuDeskBridgeManager.acquire(testProfile, null, Priority.INTERACTIVE, true, null)) {
+            assertNotNull(interactive);
+            assertTrue(interactive.isBridged());
+            assertTrue(AuDeskBridgeManager.hasActiveSlot());
+
+            // Background probe MUST skip immediately while INTERACTIVE holds the loopback bridge (#14).
+            Lease bg = AuDeskBridgeManager.acquire(testProfile, null, Priority.BACKGROUND, true, null);
+            assertNull(bg);
+            assertFalse(peer.closed.get());
+        }
+        assertTrue(peer.closed.get());
+        assertFalse(AuDeskBridgeManager.hasActiveSlot());
+    }
+
+    @Test
+    public void interactivePreemptsBackgroundLeaseAndClosesOldBridge() throws Exception {
+        FakePeer bgPeer = new FakePeer();
+        FakePeer interactivePeer = new FakePeer();
+        AtomicInteger calls = new AtomicInteger();
+
+        AuDeskBridgeManager.setTransportForTest(new AuDeskBridgeManager.Transport() {
+            @Override
+            public ComputerDetails.AddressTuple discoverLan(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                return null;
+            }
+            @Override
+            public ApolloIceRoute connectIce(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                try {
+                    int n = calls.incrementAndGet();
+                    return ApolloIceRoute.createForTest(n == 1 ? bgPeer : interactivePeer, ApolloIceRoute.LABEL);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+            @Override
+            public ApolloIceRoute connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                return null;
+            }
+        }, 30_000L);
+
+        Lease bg = AuDeskBridgeManager.acquire(testProfile, null, Priority.BACKGROUND, true, null);
+        assertNotNull(bg);
+        assertFalse(bgPeer.closed.get());
+
+        // Interactive pairing/app-list MUST preempt active background lease and close old bridge (#14).
+        try (Lease interactive = AuDeskBridgeManager.acquire(testProfile, null, Priority.INTERACTIVE, true, null)) {
+            assertNotNull(interactive);
+            assertTrue("Background bridge must be closed on preemption", bgPeer.closed.get());
+            assertFalse(interactivePeer.closed.get());
+        }
+        bg.close();
+        assertTrue(interactivePeer.closed.get());
+        assertFalse(AuDeskBridgeManager.hasActiveSlot());
+    }
+
+    @Test
+    public void streamSlotPreemptsInteractiveAndReleasesWhenBridgeCloses() throws Exception {
+        FakePeer interactivePeer = new FakePeer();
+        FakePeer streamPeer = new FakePeer();
+        AuDeskBridgeManager.setTransportForTest(new AuDeskBridgeManager.Transport() {
+            @Override
+            public ComputerDetails.AddressTuple discoverLan(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                return null;
+            }
+            @Override
+            public ApolloIceRoute connectIce(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                try {
+                    return ApolloIceRoute.createForTest(interactivePeer, ApolloIceRoute.LABEL);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+            @Override
+            public ApolloIceRoute connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                return null;
+            }
+        }, 30_000L);
+
+        Lease interactive = AuDeskBridgeManager.acquire(testProfile, null, Priority.INTERACTIVE, true, null);
+        assertNotNull(interactive);
+
+        Slot streamSlot = AuDeskBridgeManager.acquireStreamSlot(testProfile.apolloCertSha256, null);
+        assertNotNull(streamSlot);
+        assertTrue("Interactive bridge must be closed when STREAM preempts it", interactivePeer.closed.get());
+
+        ApolloIceRoute streamBridge = ApolloIceRoute.createForTest(streamPeer, ApolloIceRoute.LABEL_RELAY_IPV4);
+        AuDeskBridgeManager.attachBridge(streamSlot, streamBridge);
+        assertTrue(AuDeskBridgeManager.hasActiveSlot());
+
+        // INTERACTIVE must NOT preempt an active STREAM!
+        assertNull(AuDeskBridgeManager.acquire(testProfile, null, Priority.INTERACTIVE, true, null));
+        assertFalse(streamPeer.closed.get());
+
+        // Closing the stream bridge (e.g. Game.onDestroy) automatically frees the slot.
+        streamBridge.close();
+        assertTrue(streamPeer.closed.get());
+        assertFalse(AuDeskBridgeManager.hasActiveSlot());
+        interactive.close();
+    }
+
+    @Test
+    public void acquireOrderTriesLanThenIceThenRelayV6ThenRelayV4() throws Exception {
+        List<String> order = new ArrayList<>();
+        FakePeer v4Peer = new FakePeer();
+        AuDeskBridgeManager.setTransportForTest(new AuDeskBridgeManager.Transport() {
+            @Override
+            public ComputerDetails.AddressTuple discoverLan(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                order.add("LAN");
+                return null;
+            }
+            @Override
+            public ApolloIceRoute connectIce(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                order.add("ICE");
+                return null;
+            }
+            @Override
+            public ApolloIceRoute connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                order.add(ipv6 ? "RELAY_V6" : "RELAY_V4");
+                if (!ipv6) {
+                    try {
+                        return ApolloIceRoute.createForTest(v4Peer, ApolloIceRoute.LABEL_RELAY_IPV4);
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+                return null;
+            }
+        }, 30_000L);
+
+        try (Lease lease = AuDeskBridgeManager.acquire(testProfile, null, Priority.INTERACTIVE, true, null)) {
+            assertNotNull(lease);
+            assertEquals("127.0.0.1", lease.address.address);
+            assertEquals(ApolloIceRoute.LABEL_RELAY_IPV4, lease.routeLabel);
+        }
+        assertEquals(List.of("LAN", "ICE", "RELAY_V6", "RELAY_V4"), order);
+    }
+
+    @Test
+    public void remoteOnlineCacheNeverStoresLoopbackActiveAddressAndInvalidates() {
+        ComputerDetails details = new ComputerDetails();
+        details.uuid = "uuid-gaming-pc";
+        details.name = "Gaming-PC";
+        details.state = ComputerDetails.State.ONLINE;
+        details.pairState = PairingManager.PairState.PAIRED;
+        details.activeAddress = new ComputerDetails.AddressTuple("127.0.0.1", 47989);
+
+        AuDeskBridgeManager.recordRemoteOnline(testProfile.apolloCertSha256, details);
+        ComputerDetails cached = AuDeskBridgeManager.getCachedRemoteOnline(testProfile.apolloCertSha256, "uuid-gaming-pc");
+        assertNotNull(cached);
+        assertTrue(cached.viaAuDeskBridge);
+        assertNull("Loopback address must NEVER be exposed as reusable activeAddress (#02)", cached.activeAddress);
+
+        // Updating a computer that previously had a stale LAN IP clears stale activeAddress when viaAuDeskBridge=true.
+        ComputerDetails existing = new ComputerDetails();
+        existing.uuid = "uuid-gaming-pc";
+        existing.activeAddress = new ComputerDetails.AddressTuple("192.168.1.50", 47989);
+        existing.update(cached);
+        assertTrue(existing.viaAuDeskBridge);
+        assertNull(existing.activeAddress);
+
+        AuDeskBridgeManager.invalidateOnlineCache(testProfile.apolloCertSha256);
+        assertNull(AuDeskBridgeManager.getCachedRemoteOnline(testProfile.apolloCertSha256, "uuid-gaming-pc"));
+    }
+
+    @Test
+    public void profileLifecycleResolvesUnpairedHostWithoutServerCert() {
+        Profile p = new Profile(
+                "https://audesk.example.com",
+                "0123456789abcdef",
+                "LivingRoom-PC",
+                repeatHex("cc", 32),
+                3478,
+                3479,
+                "203.0.113.10",
+                "",
+                1700000000L,
+                "",
+                true,
+                false
+        );
+        ApolloRouteStore.saveProfile(context, p);
+        assertEquals(1, ApolloRouteStore.listPendingPcAdds().size());
+
+        // Mark PC added with its Apollo UUID (before PIN pairing, serverCert is still null).
+        ApolloRouteStore.markPcAdded(context, p.apolloCertSha256, "apollo-uuid-1234");
+        ApolloRouteStore.clearCacheForTest();
+        assertTrue(ApolloRouteStore.listPendingPcAdds().isEmpty());
+
+        ComputerDetails unpaired = new ComputerDetails();
+        unpaired.uuid = "apollo-uuid-1234";
+        unpaired.name = "LivingRoom-PC";
+        unpaired.serverCert = null;
+
+        Profile resolved = ApolloRouteStore.findForComputer(unpaired);
+        assertNotNull("Must find AuDesk profile by apolloUuid before serverCert is pinned (#01)", resolved);
+        assertEquals(p.apolloCertSha256, resolved.apolloCertSha256);
+        assertFalse(resolved.apolloPaired);
+
+        ApolloRouteStore.markApolloPaired(context, p.apolloCertSha256, "apollo-uuid-1234");
+        ApolloRouteStore.clearCacheForTest();
+        Profile afterPair = ApolloRouteStore.findByCertSha256(p.apolloCertSha256);
+        assertNotNull(afterPair);
+        assertTrue(afterPair.apolloPaired);
+    }
+
+    private static String repeatHex(String pair, int count) {
+        StringBuilder sb = new StringBuilder(pair.length() * count);
+        for (int i = 0; i < count; i++) sb.append(pair);
+        return sb.toString();
+    }
+}
