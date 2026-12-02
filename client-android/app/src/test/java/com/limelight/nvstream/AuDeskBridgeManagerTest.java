@@ -19,6 +19,9 @@ import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 
+import java.time.Duration;
+import org.robolectric.shadows.ShadowSystemClock;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -228,6 +231,67 @@ public class AuDeskBridgeManagerTest {
             assertEquals(ApolloIceRoute.LABEL_RELAY_IPV4, lease.routeLabel);
         }
         assertEquals(List.of("LAN", "ICE", "RELAY_V6", "RELAY_V4"), order);
+    }
+
+    @Test
+    public void controlAndStreamShareIpv6CooldownUntilExpiryOrNetworkChange() {
+        AtomicBoolean failIpv4 = new AtomicBoolean();
+        List<String> attempts = new ArrayList<>();
+        AuDeskBridgeManager.setTransportForTest(new AuDeskBridgeManager.Transport() {
+            public ComputerDetails.AddressTuple discoverLan(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                attempts.add("LAN");
+                return null;
+            }
+            public ApolloIceRoute connectIce(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                attempts.add("ICE");
+                return null;
+            }
+            public ApolloIceRoute connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                attempts.add(ipv6 ? "IPv6" : "IPv4");
+                if (ipv6 || failIpv4.get()) return null;
+                try {
+                    return ApolloIceRoute.createForTest(new FakePeer(), ApolloIceRoute.LABEL_RELAY_IPV4);
+                } catch (Exception e) {
+                    throw new AssertionError(e);
+                }
+            }
+        }, 30_000L);
+        try (Lease first = AuDeskBridgeManager.acquire(testProfile, null, Priority.INTERACTIVE, false, null)) {
+            assertNotNull(first);
+        }
+        assertEquals(List.of("LAN", "IPv6", "IPv4"), attempts);
+        assertEquals(List.of(ApolloRouteSelector.RouteStep.P2P, ApolloRouteSelector.RouteStep.DIRECT,
+                        ApolloRouteSelector.RouteStep.RELAY_IPV4),
+                ApolloRouteSelector.configuredSteps(testProfile, ApolloRouteSelector.RouteMode.AUTO, true));
+        assertEquals(List.of(ApolloRouteSelector.RouteStep.RELAY_IPV6),
+                ApolloRouteSelector.configuredSteps(testProfile, ApolloRouteSelector.RouteMode.RELAY_IPV6, false));
+
+        ShadowSystemClock.advanceBy(Duration.ofMillis(59_999));
+        attempts.clear();
+        // Polling already did LAN discovery; only the remote leg remains.
+        try (Lease poll = AuDeskBridgeManager.acquireRemote(testProfile, null, Priority.BACKGROUND, false, null)) {
+            assertNotNull(poll);
+        }
+        assertEquals(List.of("IPv4"), attempts);
+        ShadowSystemClock.advanceBy(Duration.ofMillis(1));
+        assertTrue(AuDeskBridgeManager.shouldTryRelayIpv6(testProfile));
+        AuDeskBridgeManager.connectRelayIpv6(testProfile, null, null);
+        assertFalse(AuDeskBridgeManager.shouldTryRelayIpv6(testProfile));
+        AuDeskBridgeManager.invalidateAllOnlineCache();
+        assertTrue(AuDeskBridgeManager.shouldTryRelayIpv6(testProfile));
+
+        attempts.clear();
+        failIpv4.set(true);
+        assertNull(AuDeskBridgeManager.acquire(testProfile, null, Priority.INTERACTIVE, false, null));
+        assertEquals(List.of("LAN", "IPv6", "IPv4"), attempts);
+        attempts.clear();
+        failIpv4.set(false);
+        Profile iceOnly = testProfile.withEndpoints(3478, 3479, "", "");
+        try (Lease lease = AuDeskBridgeManager.acquire(iceOnly, null, Priority.INTERACTIVE, false, null)) {
+            assertNotNull(lease);
+        }
+        // Existing profiles may still use the signaling hostname as the final relay target.
+        assertEquals(List.of("LAN", "ICE", "IPv4"), attempts);
     }
 
     @Test

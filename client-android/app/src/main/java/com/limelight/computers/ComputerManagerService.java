@@ -283,7 +283,12 @@ public class ComputerManagerService extends Service {
          * Never stores 127.0.0.1 as a persistent manual/active address when bridged (#01, #02).
          */
         public ComputerDetails addAuDeskComputerBlocking(ComputerDetails.AddressTuple probeAddr, boolean isBridged) {
-            return ComputerManagerService.this.addAuDeskComputerBlocking(probeAddr, isBridged);
+            return addAuDeskComputerBlocking(probeAddr, isBridged, null);
+        }
+
+        public ComputerDetails addAuDeskComputerBlocking(ComputerDetails.AddressTuple probeAddr, boolean isBridged,
+                                                         String certSha256) {
+            return ComputerManagerService.this.addAuDeskComputerBlocking(probeAddr, isBridged, certSha256);
         }
 
         /** Persists newly pinned serverCert & PAIRED state to SQLite immediately after pairing (#01). */
@@ -473,7 +478,7 @@ public class ComputerManagerService extends Service {
         };
     }
 
-    private void addTuple(ComputerDetails details) {
+    void addTuple(ComputerDetails details) {
         synchronized (pollingTuples) {
             for (PollingTuple tuple : pollingTuples) {
                 // Check if this is the same computer
@@ -539,6 +544,11 @@ public class ComputerManagerService extends Service {
     }
 
     public ComputerDetails addAuDeskComputerBlocking(ComputerDetails.AddressTuple probeAddr, boolean isBridged) {
+        return addAuDeskComputerBlocking(probeAddr, isBridged, null);
+    }
+
+    private ComputerDetails addAuDeskComputerBlocking(ComputerDetails.AddressTuple probeAddr, boolean isBridged,
+                                                      String certSha256) {
         if (probeAddr == null) return null;
         ComputerDetails seed = new ComputerDetails();
         ComputerDetails polled = tryPollIp(seed, probeAddr);
@@ -598,6 +608,12 @@ public class ComputerManagerService extends Service {
             return null;
         }
 
+        if (certSha256 != null) {
+            ApolloRouteStore.markPcAdded(this, certSha256, polled.uuid);
+            if (polled.viaAuDeskBridge) {
+                AuDeskBridgeManager.recordRemoteOnline(certSha256, polled);
+            }
+        }
         addTuple(polled);
         if (listener != null) {
             listener.notifyComputerUpdated(polled);
@@ -704,7 +720,7 @@ public class ComputerManagerService extends Service {
         }
     }
 
-    private ComputerDetails tryPollIp(ComputerDetails details, ComputerDetails.AddressTuple address) {
+    ComputerDetails tryPollIp(ComputerDetails details, ComputerDetails.AddressTuple address) {
         try {
             // If the current address's port number matches the active address's port number, we can also assume
             // the HTTPS port will also match. This assumption is currently safe because Sunshine sets all ports
@@ -787,7 +803,12 @@ public class ComputerManagerService extends Service {
         tuple.pollingThread.start();
     }
 
-    private ComputerDetails parallelPollPc(ComputerDetails details) throws InterruptedException {
+    ComputerDetails parallelPollPc(ComputerDetails details) throws InterruptedException {
+        ApolloRouteStore.Profile v2Profile = ApolloRouteStore.findForComputer(details);
+        if (v2Profile != null) {
+            ComputerDetails cached = AuDeskBridgeManager.getCachedRemoteOnline(v2Profile.apolloCertSha256, details.uuid);
+            if (cached != null) return cached;
+        }
         ParallelPollTuple localInfo = new ParallelPollTuple(details.localAddress, details);
         ParallelPollTuple manualInfo = new ParallelPollTuple(details.manualAddress, details);
         ParallelPollTuple remoteInfo = new ParallelPollTuple(details.remoteAddress, details);
@@ -858,7 +879,6 @@ public class ComputerManagerService extends Service {
             ipv6Info.interrupt();
         }
 
-        ApolloRouteStore.Profile v2Profile = ApolloRouteStore.findForComputer(details);
         if (v2Profile != null) {
             com.limelight.nvstream.http.LimelightCryptoProvider crypto =
                     PlatformBinding.getCryptoProvider(ComputerManagerService.this);
@@ -874,38 +894,26 @@ public class ComputerManagerService extends Service {
                     return result;
                 }
             }
-            // 2. Reuse recent remote online snapshot to avoid 1.5s tunnel churn (#02, #14).
-            ComputerDetails cached = AuDeskBridgeManager.getCachedRemoteOnline(v2Profile.apolloCertSha256, details.uuid);
-            if (cached != null) {
-                return cached;
-            }
-            // 3. Acquire a low-priority BACKGROUND lease (ICE -> Relay IPv6 -> Relay IPv4, #14, #24).
-            // Never preempts interactive/stream leases and never stores 127.0.0.1 as a reusable activeAddress (#02).
+            // The LAN probe above already ran, including its HTTP identity check.
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
             if (AuDeskBridgeManager.hasActiveSlot()) {
                 return POLL_DEFERRED_BUSY;
             }
-            try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquire(
-                    v2Profile, crypto, AuDeskBridgeManager.Priority.BACKGROUND, true, null)) {
+            try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquireRemote(
+                    v2Profile, crypto, AuDeskBridgeManager.Priority.BACKGROUND, false, null)) {
                 if (lease == null && AuDeskBridgeManager.hasActiveSlot()) {
                     return POLL_DEFERRED_BUSY;
                 }
                 if (lease != null) {
                     ComputerDetails result = tryPollIp(details, lease.address);
                     if (result != null) {
-                        if (lease.isBridged()) {
-                            result.viaAuDeskBridge = true;
-                            result.activeAddress = null;
-                            result.localAddress = null;
-                            result.remoteAddress = null;
-                            result.httpsPort = lease.httpsPort;
-                            result.externalPort = details.externalPort;
-                            AuDeskBridgeManager.recordRemoteOnline(v2Profile.apolloCertSha256, result);
-                        } else {
-                            result.viaAuDeskBridge = false;
-                            result.activeAddress = lease.address;
-                            result.externalPort = details.externalPort;
-                        }
+                        result.viaAuDeskBridge = true;
+                        result.activeAddress = null;
+                        result.localAddress = null;
+                        result.remoteAddress = null;
+                        result.httpsPort = lease.httpsPort;
+                        result.externalPort = details.externalPort;
+                        AuDeskBridgeManager.recordRemoteOnline(v2Profile.apolloCertSha256, result);
                         return result;
                     }
                 }
@@ -1193,7 +1201,7 @@ public class ComputerManagerService extends Service {
 
             // 2. Acquire an INTERACTIVE AuDesk route lease and hold it open until the full XML response is read (#02).
             try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquire(
-                    auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, true, null)) {
+                    auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, false, null)) {
                 if (lease == null) {
                     throw new IOException("Unable to acquire AuDesk tunnel for app list");
                 }

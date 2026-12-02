@@ -241,7 +241,7 @@ public final class ApolloIceRoute implements AutoCloseable {
             Method connectMethod = peerClass.getMethod(
                     "connect", String.class, String.class, String.class, String.class, long.class);
             String path = (String) connectMethod.invoke(
-                    bridge.peer, relayTarget, relaySessionId, relayToken, hostFingerprint, 10000L);
+                    bridge.peer, relayTarget, relaySessionId, relayToken, hostFingerprint, 6000L);
             ApolloRouteSelector.checkCancelled(cancelHandle);
             LimeLog.info("AuDesk UDP Relay v2 established: " + path);
             ready = true;

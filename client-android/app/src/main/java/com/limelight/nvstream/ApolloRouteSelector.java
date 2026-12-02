@@ -276,7 +276,7 @@ public final class ApolloRouteSelector {
                                       X509Certificate serverCertificate, String clientId, String hostUuid,
                                       RouteMode mode, boolean fallback, ProgressListener progressListener,
                                       CancelHandle cancelHandle) {
-        List<RouteStep> steps = configuredSteps(mode, fallback, profile.hasRelay(true), profile.hasRelay(false));
+        List<RouteStep> steps = configuredSteps(profile, mode, fallback);
         return selectWithExecutor(steps, step -> {
             AuDeskBridgeManager.Slot streamSlot = null;
             Selection result = null;
@@ -302,7 +302,7 @@ public final class ApolloRouteSelector {
                         streamSlot = AuDeskBridgeManager.acquireStreamSlot(profile.apolloCertSha256, cancelHandle);
                         if (streamSlot == null) return null;
                         result = verifyBridgedRoute(
-                                ApolloIceRoute.connectRelayV2(profile, true, identity, streamSlot.cancelHandle()),
+                                AuDeskBridgeManager.connectRelayIpv6(profile, identity, streamSlot.cancelHandle()),
                                 RouteStep.RELAY_IPV6, identity, serverCertificate, clientId, hostUuid, streamSlot.cancelHandle());
                         if (result != null && result.bridge != null) {
                             if (!AuDeskBridgeManager.attachBridge(streamSlot, result.bridge)) {
@@ -340,6 +340,10 @@ public final class ApolloRouteSelector {
                 }
             }
         }, progressListener, cancelHandle);
+    }
+
+    static List<RouteStep> configuredSteps(ApolloRouteStore.Profile profile, RouteMode mode, boolean fallback) {
+        return configuredSteps(mode, fallback, AuDeskBridgeManager.shouldTryRelayIpv6(profile), profile.hasRelay(false));
     }
 
     static List<RouteStep> configuredSteps(RouteMode mode, boolean fallback, boolean ipv6, boolean ipv4) {
@@ -561,7 +565,7 @@ public final class ApolloRouteSelector {
         return packet;
     }
 
-    private static void verifyUdp(String address, int udpPort, byte[] key, CancelHandle cancelHandle) throws Exception {
+    static void verifyUdp(String address, int udpPort, byte[] key, CancelHandle cancelHandle) throws Exception {
         checkCancelled(cancelHandle);
         byte[] nonce = new byte[16];
         new SecureRandom().nextBytes(nonce);
@@ -571,7 +575,7 @@ public final class ApolloRouteSelector {
             Runnable unregister = cancelHandle == null ? () -> {} : cancelHandle.registerHook(socket::close);
             try {
                 socket.connect(InetAddress.getByName(address), udpPort);
-                socket.setSoTimeout(600);
+                socket.setSoTimeout(300);
                 for (int attempt = 0; attempt < 2; attempt++) {
                     checkCancelled(cancelHandle);
                     socket.send(new DatagramPacket(request, request.length));

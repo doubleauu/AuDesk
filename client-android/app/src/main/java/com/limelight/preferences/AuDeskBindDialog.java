@@ -383,15 +383,14 @@ public final class AuDeskBindDialog {
                                            LimelightCryptoProvider crypto,
                                            ComputerManagerService.ComputerManagerBinder managerBinder) {
         try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquire(
-                profile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, true, null)) {
+                profile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, false, null)) {
             if (lease == null) {
                 return false;
             }
-            ComputerDetails added = managerBinder.addAuDeskComputerBlocking(lease.address, lease.isBridged());
+            ComputerDetails added = managerBinder.addAuDeskComputerBlocking(lease.address, lease.isBridged(), profile.apolloCertSha256);
             if (added == null || added.uuid == null) {
                 return false;
             }
-            ApolloRouteStore.markPcAdded(appCtx, profile.apolloCertSha256, added.uuid);
             // Only mark Apollo paired if we have an already-pinned serverCert matching the QR fingerprint (#12).
             if (added.pairState == PairingManager.PairState.PAIRED && added.serverCert != null) {
                 try {
@@ -401,9 +400,6 @@ public final class AuDeskBindDialog {
                     }
                 } catch (Exception ignored) {
                 }
-            }
-            if (lease.isBridged()) {
-                AuDeskBridgeManager.recordRemoteOnline(profile.apolloCertSha256, added);
             }
             return true;
         } catch (Exception e) {

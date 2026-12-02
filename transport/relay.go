@@ -19,6 +19,10 @@ import (
 // changes trigger rapid re-binding before QUIC declares idle timeout.
 const relayKeepAliveInterval = 4 * time.Second
 
+// ErrRelayBindFailed means the relay address could not be reached or did not
+// acknowledge the bind. Only these failures warrant trying another address.
+var ErrRelayBindFailed = errors.New("relay bind failed")
+
 // RelaySession establishes an end-to-end authenticated QUIC tunnel over an
 // Audesk single-port UDP relay (IPv4 or IPv6), replacing WireGuard fallback.
 type RelaySession struct {
@@ -106,7 +110,7 @@ func (r *RelaySession) Connect(
 	udpAddr, err := net.ResolveUDPAddr("udp", relayAddr)
 	if err != nil {
 		resetOnErr()
-		return nil, fmt.Errorf("resolve relay address: %w", err)
+		return nil, fmt.Errorf("%w: resolve relay address: %w", ErrRelayBindFailed, err)
 	}
 	network := "udp4"
 	if udpAddr.IP != nil && udpAddr.IP.To4() == nil {
@@ -115,7 +119,7 @@ func (r *RelaySession) Connect(
 	udpConn, err := net.DialUDP(network, nil, udpAddr)
 	if err != nil {
 		resetOnErr()
-		return nil, fmt.Errorf("dial relay UDP: %w", err)
+		return nil, fmt.Errorf("%w: dial relay UDP: %w", ErrRelayBindFailed, err)
 	}
 	_ = udpConn.SetReadBuffer(2 * 1024 * 1024)
 	_ = udpConn.SetWriteBuffer(2 * 1024 * 1024)
@@ -136,10 +140,13 @@ func (r *RelaySession) Connect(
 		packet.local, packet.remote = clientSynth, hostSynth
 	}
 
-	if err := packet.bind(ctx); err != nil {
+	bindCtx, cancelBind := context.WithTimeout(ctx, 2*time.Second)
+	err = packet.bind(bindCtx)
+	cancelBind()
+	if err != nil {
 		_ = udpConn.Close()
 		resetOnErr()
-		return nil, fmt.Errorf("relay bind handshake: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrRelayBindFailed, err)
 	}
 	_ = udpConn.SetReadDeadline(time.Time{})
 

@@ -593,7 +593,7 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
                         }
                         // Acquire and HOLD an INTERACTIVE AuDesk lease across the entire PIN pairing flow (#01)!
                         lease = AuDeskBridgeManager.acquire(
-                                auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, true, null);
+                                auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, false, null);
                         if (lease == null) {
                             throw new IOException(getResources().getString(R.string.audesk_pair_tunnel_failed));
                         }
@@ -855,7 +855,7 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
                             throw new IOException("No active address for " + computer.name);
                         }
                         lease = AuDeskBridgeManager.acquire(
-                                auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, true, null);
+                                auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, false, null);
                         if (lease == null) {
                             throw new IOException(getResources().getString(R.string.audesk_pair_tunnel_failed));
                         }

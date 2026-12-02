@@ -107,8 +107,8 @@ func TestRelayCarriesAuthenticatedQUICAndFallbackAfterQUICFailure(t *testing.T) 
 
 		// Attempt 1: ACK succeeds against relSrv, no client joins so QUIC times out.
 		_, err = hostSess.Connect(relayAddr4, sid1, hostTok1, strings.Repeat("a", 64), protocol.RelayRoleHost, 350*time.Millisecond)
-		if err == nil {
-			t.Fatal("expected first attempt timeout")
+		if err == nil || errors.Is(err, ErrRelayBindFailed) {
+			t.Fatalf("expected post-bind QUIC error, got %v", err)
 		}
 
 		// Attempt 2: Reuse the SAME hostSess (same fingerprint!) against a working peer.
@@ -189,6 +189,40 @@ func TestRelayCarriesAuthenticatedQUICAndFallbackAfterQUICFailure(t *testing.T) 
 			t.Fatal("client QUIC conn did not observe close")
 		}
 	})
+}
+
+func TestRelayBindTimeout(t *testing.T) {
+	sink, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	for _, tc := range []struct {
+		name         string
+		parent, want time.Duration
+	}{
+		{"blackholed relay", 10 * time.Second, 2 * time.Second},
+		{"short parent deadline", 150 * time.Millisecond, 150 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), tc.parent)
+			defer cancel()
+			session, err := NewRelaySessionContext(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+			start := time.Now()
+			_, err = session.Connect(sink.LocalAddr().String(), strings.Repeat("ab", protocol.RelaySessionIDLen),
+				strings.Repeat("cd", protocol.RelayTokenLen), strings.Repeat("ef", 32), protocol.RelayRoleClient, 10*time.Second)
+			if !errors.Is(err, ErrRelayBindFailed) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected bind deadline, got %v", err)
+			}
+			if elapsed := time.Since(start); elapsed < tc.want-100*time.Millisecond || elapsed > tc.want+500*time.Millisecond {
+				t.Fatalf("bind took %s, expected %s", elapsed, tc.want)
+			}
+		})
+	}
 }
 
 func TestProductionAllowlistRejectsManagementPortImmediately(t *testing.T) {

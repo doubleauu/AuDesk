@@ -62,6 +62,23 @@ public class ApolloRouteSelectorTest {
     }
 
     @Test
+    public void unansweredLanProbeRetriesOnceWithinShortBudget() throws Exception {
+        try (java.net.DatagramSocket sink = new java.net.DatagramSocket(0, java.net.InetAddress.getByName("127.0.0.1"))) {
+            long start = System.nanoTime();
+            try {
+                ApolloRouteSelector.verifyUdp("127.0.0.1", sink.getLocalPort(), new byte[32], null);
+                fail("Expected unanswered LAN verification to fail");
+            } catch (IOException expected) {
+                assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 1100);
+            }
+            sink.setSoTimeout(100);
+            java.net.DatagramPacket packet = new java.net.DatagramPacket(new byte[64], 64);
+            sink.receive(packet);
+            sink.receive(packet);
+        }
+    }
+
+    @Test
     public void autoAlwaysUsesDefaultOrder() {
         List<RouteStep> expected = Arrays.asList(P2P, DIRECT, RELAY_IPV6, RELAY_IPV4);
         assertEquals(expected, ApolloRouteSelector.planSteps(RouteMode.AUTO, true));

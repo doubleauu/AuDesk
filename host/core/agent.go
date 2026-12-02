@@ -31,10 +31,18 @@ type ActiveTunnel struct {
 	StartedAt        int64  `json:"started_at"`
 }
 
+const (
+	maxConnectingTunnels  = 8
+	maxEstablishedTunnels = 4
+)
+
 type managedTunnel struct {
-	info       ActiveTunnel
-	clientFP   string
-	cancelFunc context.CancelFunc
+	ctx         context.Context
+	done        chan struct{}
+	established bool
+	info        ActiveTunnel
+	clientFP    string
+	cancelFunc  context.CancelFunc
 }
 
 type AgentStatus struct {
@@ -435,7 +443,6 @@ func (a *Agent) publishLAN(ctx context.Context, req protocol.LanRoutePublish) er
 }
 
 func (a *Agent) pollLoop(ctx context.Context) {
-	slots := make(chan struct{}, 2)
 	a.logs.Info("signal", "Connected signaling worker for host %s", a.Config().HostID)
 	wasOffline := false
 	var (
@@ -517,57 +524,103 @@ func (a *Agent) pollLoop(ctx context.Context) {
 			a.logs.Warn("signal", "Ignoring malformed pending session id")
 			continue
 		}
-		select {
-		case slots <- struct{}{}:
-			pending := resp.Pending
-			a.wg.Add(1)
+		pending := resp.Pending
+		tunnel := a.reserveTunnel(ctx, pending)
+		if tunnel == nil {
+			if ctx.Err() != nil {
+				return
+			}
+			a.logs.Warn("signal", "Rejecting session %s: bridge at capacity", shortID(pending.ID, 8))
 			go func() {
-				defer a.wg.Done()
-				defer func() { <-slots }()
-				a.handlePending(ctx, cfg, pending)
-			}()
-		default:
-			busyID := resp.Pending.ID
-			a.logs.Warn("signal", "Rejecting session %s: both bridge slots busy", shortID(busyID, 8))
-			go func(id string) {
 				rCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 				defer cancel()
 				_ = a.doJSON(rCtx, a.httpClient, "POST",
-					cfg.ServerURL+"/api/v2/hosts/"+cfg.HostID+"/sessions/"+id+"/reject",
+					cfg.ServerURL+"/api/v2/hosts/"+cfg.HostID+"/sessions/"+pending.ID+"/reject",
 					cfg.HostToken, protocol.SessionRejectRequest{Reason: "busy"}, nil)
-			}(busyID)
+			}()
+			continue
 		}
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			defer a.finishTunnel(tunnel)
+			a.handlePending(tunnel, cfg, pending)
+		}()
 	}
 }
 
-func (a *Agent) handlePending(parentCtx context.Context, cfg HostConfig, pending *protocol.PendingSession) {
-	tunnelCtx, tunnelCancel := context.WithCancel(parentCtx)
-	defer tunnelCancel()
-
-	fullClientFP := strings.ToLower(strings.TrimSpace(pending.ClientCertSHA256))
-	shortClient := shortID(fullClientFP, 12)
-	shortSess := shortID(pending.ID, 8)
-	a.logs.Info("bridge", "Incoming %s session %s from client %s", pending.Mode, shortSess, shortClient)
-
-	// Register early so revocation during handshake also aborts this session!
+// Reserve in signaling order so a late-starting worker cannot supersede a newer probe.
+func (a *Agent) reserveTunnel(parent context.Context, pending *protocol.PendingSession) *managedTunnel {
+	fp := strings.ToLower(strings.TrimSpace(pending.ClientCertSHA256))
 	a.mu.Lock()
-	a.activeTunnels[pending.ID] = &managedTunnel{
-		info: ActiveTunnel{
-			SessionID:        pending.ID,
-			Mode:             pending.Mode,
-			Path:             "connecting...",
-			ClientCertPrefix: shortClient,
-			StartedAt:        time.Now().Unix(),
-		},
-		clientFP:   fullClientFP,
-		cancelFunc: tunnelCancel,
+	defer a.mu.Unlock()
+	for _, old := range a.activeTunnels {
+		if old.clientFP == fp && !old.established {
+			// Promotion checks the context under the same lock. Wait for cleanup
+			// without holding it so even a full handshake pool can take this fallback.
+			old.cancelFunc()
+			a.mu.Unlock()
+			select {
+			case <-old.done:
+			case <-parent.Done():
+			}
+			a.mu.Lock()
+			break // At most one connecting tunnel per client.
+		}
 	}
+	established := a.establishedCountLocked()
+	if parent.Err() != nil || established >= maxEstablishedTunnels ||
+		len(a.activeTunnels)-established >= maxConnectingTunnels {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(parent)
+	tunnel := &managedTunnel{
+		info: ActiveTunnel{
+			SessionID: pending.ID, Mode: pending.Mode, Path: "connecting...",
+			ClientCertPrefix: shortID(fp, 12), StartedAt: time.Now().Unix(),
+		},
+		clientFP: fp, ctx: ctx, cancelFunc: cancel, done: make(chan struct{}),
+	}
+	a.activeTunnels[pending.ID] = tunnel
+	return tunnel
+}
+
+func (a *Agent) establishedCountLocked() int {
+	count := 0
+	for _, tunnel := range a.activeTunnels {
+		if tunnel.established {
+			count++
+		}
+	}
+	return count
+}
+
+func (a *Agent) finishTunnel(tunnel *managedTunnel) {
+	tunnel.cancelFunc()
+	a.mu.Lock()
+	delete(a.activeTunnels, tunnel.info.SessionID)
+	close(tunnel.done)
 	a.mu.Unlock()
-	defer func() {
-		a.mu.Lock()
-		delete(a.activeTunnels, pending.ID)
-		a.mu.Unlock()
-	}()
+}
+
+func (a *Agent) establishTunnel(tunnel *managedTunnel, pathLabel string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if tunnel.ctx.Err() != nil || a.establishedCountLocked() >= maxEstablishedTunnels {
+		return false
+	}
+	tunnel.established = true
+	tunnel.info.Path = pathLabel
+	tunnel.info.StartedAt = time.Now().Unix()
+	a.lastRouteLabel = pathLabel
+	a.lastSessionAt = tunnel.info.StartedAt
+	return true
+}
+
+func (a *Agent) handlePending(tunnel *managedTunnel, cfg HostConfig, pending *protocol.PendingSession) {
+	tunnelCtx := tunnel.ctx
+	shortSess := shortID(pending.ID, 8)
+	a.logs.Info("bridge", "Incoming %s session %s from client %s", pending.Mode, shortSess, tunnel.info.ClientCertPrefix)
 
 	var (
 		conn      *quic.Conn
@@ -591,15 +644,9 @@ func (a *Agent) handlePending(parentCtx context.Context, cfg HostConfig, pending
 	}
 	defer closeFn()
 
-	now := time.Now().Unix()
-	a.mu.Lock()
-	if mt, ok := a.activeTunnels[pending.ID]; ok {
-		mt.info.Path = pathLabel
-		mt.info.StartedAt = now
+	if !a.establishTunnel(tunnel, pathLabel) {
+		return
 	}
-	a.lastRouteLabel = pathLabel
-	a.lastSessionAt = now
-	a.mu.Unlock()
 
 	a.logs.Info("bridge", "Session %s established via %s", shortSess, pending.Mode)
 	serveFn := transport.ServeHost
@@ -699,6 +746,10 @@ func (a *Agent) acceptRelay(ctx context.Context, cfg HostConfig, pending *protoc
 			return conn, label, sess.Close, nil
 		}
 		lastErr = err
+		if !errors.Is(err, transport.ErrRelayBindFailed) {
+			// After bind, both address families share the same relay session.
+			break
+		}
 	}
 	sess.Close()
 	return nil, "", nil, lastErr

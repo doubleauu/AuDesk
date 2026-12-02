@@ -65,13 +65,6 @@ try {
             "-PapolloIceAar=$resolvedAar",
             '--no-daemon', '--console=plain', '--max-workers=2',
             ':app:testNonRoot_gameTouchpadTestUnitTest',
-            '--tests', 'com.limelight.binding.input.touchpad.*',
-            '--tests', 'com.limelight.binding.input.keyboard.*',
-            '--tests', 'com.limelight.nvstream.ApolloRouteSelectorTest',
-            '--tests', 'com.limelight.nvstream.ApolloRouteConfigAndUiTest',
-            '--tests', 'com.limelight.nvstream.ApolloRouteStoreTest',
-            '--tests', 'com.limelight.nvstream.AuDeskBridgeManagerTest',
-            '--tests', 'com.limelight.nvstream.http.PairingManagerPinningTest',
             ':app:assembleNonRoot_gameTouchpadTest'
         )
         & .\gradlew.bat @gradleArgs

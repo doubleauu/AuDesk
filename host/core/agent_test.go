@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -236,6 +237,85 @@ func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
 	defer recvCancel()
 	if got, err := conn.ReceiveDatagram(recvCtx); err == nil {
 		t.Fatalf("expected datagram failure after revoke, got %q", string(got))
+	}
+}
+
+func TestSequentialFallbackAtHandshakeCapacityPreservesStream(t *testing.T) {
+	a := &Agent{activeTunnels: make(map[string]*managedTunnel)}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	reserve := func(id, fp string) *managedTunnel {
+		return a.reserveTunnel(ctx, &protocol.PendingSession{ID: id, ClientCertSHA256: fp})
+	}
+	stream := reserve("stream", "AA")
+	if !a.establishTunnel(stream, "ICE P2P") {
+		t.Fatal("could not establish stream")
+	}
+	defer a.finishTunnel(stream)
+	for i := 1; i < maxConnectingTunnels; i++ {
+		id := strconv.Itoa(i)
+		other := reserve(id, id)
+		if other == nil {
+			t.Fatal("established stream consumed handshake capacity")
+		}
+		defer a.finishTunnel(other)
+	}
+	for _, id := range []string{"ice", "ipv6"} {
+		probe := reserve(id, "aa")
+		if probe == nil {
+			t.Fatalf("%s rejected", id)
+		}
+		if reserve("extra", "unrelated") != nil {
+			t.Fatal("exceeded handshake limit")
+		}
+		go func() {
+			<-probe.ctx.Done()
+			if a.establishTunnel(probe, "late") {
+				t.Error("superseded handshake promoted")
+			}
+			a.finishTunnel(probe)
+		}()
+	}
+	v4 := reserve("ipv4", "AA")
+	if v4 == nil || !a.establishTunnel(v4, "IPv4") || stream.ctx.Err() != nil {
+		t.Fatal("fallback rejected or established stream cancelled")
+	}
+	defer a.finishTunnel(v4)
+	for i := 1; i < maxConnectingTunnels; i++ {
+		other := a.activeTunnels[strconv.Itoa(i)]
+		if other.ctx.Err() != nil {
+			t.Fatal("unrelated handshake cancelled")
+		}
+		if got := a.establishTunnel(other, "other"); got != (i <= maxEstablishedTunnels-2) {
+			t.Fatalf("unexpected promotion result %v for handshake %d", got, i)
+		}
+	}
+}
+
+func TestAcceptRelayStopsAfterBind(t *testing.T) {
+	server, err := relay.Start(0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	id, token, _, err := server.Allocate(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer signal.Close()
+	a := &Agent{httpClient: signal.Client()}
+	// IPv4 ACKs the host but no client joins. Trying the malformed second
+	// target would replace the QUIC timeout with a bind/resolve failure.
+	pending := &protocol.PendingSession{Relay: &protocol.RelayTicket{
+		SessionID: id, Token: token, PeerFingerprint: strings.Repeat("ab", 32),
+		IPv4: "127.0.0.1", IPv6: "invalid::address", Port: server.Addr4().Port,
+	}}
+	_, _, _, err = a.acceptRelay(context.Background(), HostConfig{ServerURL: signal.URL}, pending)
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, transport.ErrRelayBindFailed) {
+		t.Fatalf("expected post-bind QUIC deadline, got %v", err)
 	}
 }
 
