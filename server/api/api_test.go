@@ -1,0 +1,416 @@
+package api
+
+import (
+	"bytes"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"audesk/protocol"
+	"audesk/server/relay"
+	"audesk/server/store"
+	"audesk/server/stun"
+	"audesk/transport"
+)
+
+func makeClientIdentity(t *testing.T) (*rsa.PrivateKey, string, string) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(42),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemText := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	_, fp, err := protocol.ParseCertificatePEM(pemText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key, pemText, fp
+}
+
+func doHostJSON(t *testing.T, baseURL, method, path, token string, reqBody any, out any) int {
+	t.Helper()
+	var bodyBytes []byte
+	if reqBody != nil {
+		var err error
+		bodyBytes, err = json.Marshal(reqBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	req, err := http.NewRequest(method, baseURL+path, bytes.NewReader(bodyBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if out != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			t.Fatalf("decode %s %s: %v (body=%s)", method, path, err, string(raw))
+		}
+	}
+	return resp.StatusCode
+}
+
+func doClientSignedJSON(t *testing.T, baseURL, method, path string, key crypto.Signer, clientFP string, reqBody any, out any) (int, string, string) {
+	t.Helper()
+	var bodyBytes []byte
+	if reqBody != nil {
+		var err error
+		bodyBytes, err = json.Marshal(reqBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	nonce, _ := protocol.RandomToken(16)
+	sig, err := protocol.SignRequest(key, method, path, ts, nonce, bodyBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(method, baseURL+path, bytes.NewReader(bodyBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clientFP != "" {
+		req.Header.Set(protocol.HeaderClient, clientFP)
+	}
+	req.Header.Set(protocol.HeaderTime, ts)
+	req.Header.Set(protocol.HeaderNonce, nonce)
+	req.Header.Set(protocol.HeaderSignature, sig)
+	if len(bodyBytes) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if out != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			t.Fatalf("decode %s %s: %v (body=%s)", method, path, err, string(raw))
+		}
+	}
+	return resp.StatusCode, nonce, sig
+}
+
+func TestEndToEndEnrollPairLanRelayAndRevoke(t *testing.T) {
+	st, err := store.Open(t.TempDir(), "super-secret-enroll-token-for-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stunSrv, err := stun.Start(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stunSrv.Close()
+	relSrv, err := relay.Start(0, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relSrv.Close()
+
+	srv := NewServer(Config{
+		PublicURL:        "https://audesk.example.com",
+		STUNPort:         stunSrv.Addr4().Port,
+		RelayPort:        relSrv.Addr4().Port,
+		RelayIPv4:        "127.0.0.1",
+		HostPollWait:     2 * time.Second,
+		ClientAnswerWait: 2 * time.Second,
+	}, st, relSrv)
+	httpSrv := httptest.NewServer(srv)
+	defer httpSrv.Close()
+
+	// 1. Health check.
+	var health protocol.HealthResponse
+	if code := doHostJSON(t, httpSrv.URL, "GET", "/healthz", "", nil, &health); code != http.StatusOK || health.Status != "ok" {
+		t.Fatalf("healthz failed: code=%d %+v", code, health)
+	}
+
+	// 2. Host enrollment.
+	apolloFP := strings.Repeat("12", 32)
+	var enrolled protocol.EnrollHostResponse
+	code := doHostJSON(t, httpSrv.URL, "POST", "/api/v2/hosts/enroll", "super-secret-enroll-token-for-test", protocol.EnrollHostRequest{
+		Name:             "ROG-Desktop",
+		ApolloCertSHA256: apolloFP,
+	}, &enrolled)
+	if code != http.StatusOK || !protocol.IsHexID(enrolled.HostID, 16) || enrolled.HostToken == "" {
+		t.Fatalf("enroll failed: code=%d %+v", code, enrolled)
+	}
+
+	// 3. Host creates one-time QR pair code.
+	var pairResp protocol.CreatePairCodeResponse
+	code = doHostJSON(t, httpSrv.URL, "POST", "/api/v2/hosts/"+enrolled.HostID+"/pair-codes", enrolled.HostToken, protocol.CreatePairCodeRequest{
+		TTLSeconds: 180,
+	}, &pairResp)
+	if code != http.StatusOK || pairResp.PairCode == "" || pairResp.PairURI == "" {
+		t.Fatalf("pair-codes failed: code=%d %+v", code, pairResp)
+	}
+	parsedURI, err := protocol.ParsePairURI(pairResp.PairURI)
+	if err != nil || parsedURI.HostID != enrolled.HostID || parsedURI.PairCode != pairResp.PairCode {
+		t.Fatalf("invalid pair URI: %v %+v", err, parsedURI)
+	}
+
+	// 4. Client claims pair code with RSA Proof-of-Possession signature.
+	clientKey, clientPEM, clientFP := makeClientIdentity(t)
+	var claimResp protocol.ClaimPairResponse
+	code, _, _ = doClientSignedJSON(t, httpSrv.URL, "POST", "/api/v2/pair/claim", clientKey, "", protocol.ClaimPairRequest{
+		PairCode:      parsedURI.PairCode,
+		DeviceName:    "Android-Tablet",
+		ClientCertPEM: clientPEM,
+	}, &claimResp)
+	if code != http.StatusOK || claimResp.HostID != enrolled.HostID || claimResp.ClientCertSHA256 != clientFP {
+		t.Fatalf("pair claim failed: code=%d %+v", code, claimResp)
+	}
+	// Re-using same pair code must fail.
+	if dupCode, _, _ := doClientSignedJSON(t, httpSrv.URL, "POST", "/api/v2/pair/claim", clientKey, "", protocol.ClaimPairRequest{
+		PairCode:      parsedURI.PairCode,
+		DeviceName:    "Replay-Device",
+		ClientCertPEM: clientPEM,
+	}, nil); dupCode != http.StatusUnauthorized {
+		t.Fatalf("reused pair code returned %d, want 401", dupCode)
+	}
+
+	// 5. Host publishes LAN candidate and Client reads it.
+	probeKey, _ := protocol.RandomToken(32)
+	code = doHostJSON(t, httpSrv.URL, "PUT", "/api/v2/hosts/"+enrolled.HostID+"/lan", enrolled.HostToken, protocol.LanRoutePublish{
+		IPv4:     "10.20.30.40",
+		Prefix:   16,
+		UDPPort:  49017,
+		ProbeKey: probeKey,
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("publish LAN failed: %d", code)
+	}
+	var lanResp protocol.LanRouteResponse
+	code, _, _ = doClientSignedJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/lan", clientKey, clientFP, nil, &lanResp)
+	if code != http.StatusOK || !lanResp.Available || lanResp.IPv4 != "10.20.30.40" || lanResp.RelayPort != relSrv.Addr4().Port {
+		t.Fatalf("get LAN mismatch: code=%d %+v", code, lanResp)
+	}
+
+	// 6. Full Relay session signaling + real QUIC-over-UDP-Relay data handshake!
+	clientRelay, err := transport.NewRelaySession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientRelay.Close()
+	hostRelay, err := transport.NewRelaySession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostRelay.Close()
+
+	var createSess protocol.CreateSessionResponse
+	code, _, _ = doClientSignedJSON(t, httpSrv.URL, "POST", "/api/v2/hosts/"+enrolled.HostID+"/sessions", clientKey, clientFP, protocol.CreateSessionRequest{
+		Mode: protocol.SessionModeRelay,
+		RelayOffer: &protocol.RelayOffer{
+			Fingerprint: clientRelay.Fingerprint(),
+			Family:      "ipv4",
+		},
+	}, &createSess)
+	if code != http.StatusOK || createSess.Relay == nil {
+		t.Fatalf("create relay session failed: code=%d %+v", code, createSess)
+	}
+
+	// Host polls pending session, answers with its QUIC fingerprint, and accepts on UDP relay.
+	hostDone := make(chan error, 1)
+	go func() {
+		var pending protocol.PendingSessionResponse
+		c := doHostJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/sessions/pending", enrolled.HostToken, nil, &pending)
+		if c != http.StatusOK || pending.Pending == nil || pending.Pending.Mode != protocol.SessionModeRelay {
+			hostDone <- fmt.Errorf("unexpected pending response: code=%d %+v", c, pending)
+			return
+		}
+		ac := doHostJSON(t, httpSrv.URL, "POST", "/api/v2/hosts/"+enrolled.HostID+"/sessions/"+pending.Pending.ID+"/answer", enrolled.HostToken, protocol.SessionAnswerRequest{
+			RelayAnswer: &protocol.RelayAnswer{Fingerprint: hostRelay.Fingerprint()},
+		}, nil)
+		if ac != http.StatusOK {
+			hostDone <- fmt.Errorf("submit answer failed: %d", ac)
+			return
+		}
+		rt := pending.Pending.Relay
+		conn, err := hostRelay.Connect(fmt.Sprintf("%s:%d", rt.IPv4, rt.Port), rt.SessionID, rt.Token, rt.PeerFingerprint, protocol.RelayRoleHost, 5*time.Second)
+		if err != nil {
+			hostDone <- err
+			return
+		}
+		hostDone <- nil
+		// Answer datagram probe inside ServeHost-style echo loop.
+		for {
+			d, err := conn.ReceiveDatagram(conn.Context())
+			if err != nil {
+				return
+			}
+			_ = conn.SendDatagram(d)
+		}
+	}()
+
+	var sessStatus protocol.SessionStatusResponse
+	code, _, _ = doClientSignedJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/sessions/"+createSess.ID, clientKey, clientFP, nil, &sessStatus)
+	if code != http.StatusOK || sessStatus.Status != "answered" || sessStatus.RelayAnswer == nil {
+		t.Fatalf("poll relay answer failed: code=%d %+v", code, sessStatus)
+	}
+	clientConn, err := clientRelay.Connect(
+		fmt.Sprintf("%s:%d", createSess.Relay.IPv4, createSess.Relay.Port),
+		createSess.Relay.SessionID,
+		createSess.Relay.Token,
+		sessStatus.RelayAnswer.Fingerprint,
+		protocol.RelayRoleClient,
+		5*time.Second,
+	)
+	if err != nil {
+		t.Fatalf("client relay connect: %v", err)
+	}
+	if err := <-hostDone; err != nil {
+		t.Fatalf("host relay error: %v", err)
+	}
+	if err := transport.WaitDatagram(clientConn); err != nil {
+		t.Fatalf("relay datagram echo failed: %v", err)
+	}
+
+	// 7. Full ICE session signaling round-trip through /api/v2/hosts/{hostId}/sessions.
+	iceClient, err := transport.NewICESession("", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer iceClient.Close()
+	iceHost, err := transport.NewICESession("", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer iceHost.Close()
+	iceOffer, err := iceClient.Gather(2 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var iceCreate protocol.CreateSessionResponse
+	code, usedNonce, usedSig := doClientSignedJSON(t, httpSrv.URL, "POST", "/api/v2/hosts/"+enrolled.HostID+"/sessions", clientKey, clientFP, protocol.CreateSessionRequest{
+		Mode:     protocol.SessionModeICE,
+		ICEOffer: &iceOffer,
+	}, &iceCreate)
+	if code != http.StatusOK || iceCreate.Mode != protocol.SessionModeICE {
+		t.Fatalf("create ICE session failed: code=%d %+v", code, iceCreate)
+	}
+	// Replay of exact same nonce/signature must be rejected (401).
+	replayBody, _ := json.Marshal(protocol.CreateSessionRequest{Mode: protocol.SessionModeICE, ICEOffer: &iceOffer})
+	replayReq, _ := http.NewRequest("POST", httpSrv.URL+"/api/v2/hosts/"+enrolled.HostID+"/sessions", bytes.NewReader(replayBody))
+	replayReq.Header.Set(protocol.HeaderClient, clientFP)
+	replayReq.Header.Set(protocol.HeaderTime, strconv.FormatInt(time.Now().Unix(), 10))
+	replayReq.Header.Set(protocol.HeaderNonce, usedNonce)
+	replayReq.Header.Set(protocol.HeaderSignature, usedSig)
+	replayResp, err := http.DefaultClient.Do(replayReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("replayed request returned %d, want 401", replayResp.StatusCode)
+	}
+
+	iceHostErr := make(chan error, 1)
+	go func() {
+		var pending protocol.PendingSessionResponse
+		c := doHostJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/sessions/pending", enrolled.HostToken, nil, &pending)
+		if c != http.StatusOK || pending.Pending == nil || pending.Pending.Mode != protocol.SessionModeICE || pending.Pending.ICEOffer == nil {
+			iceHostErr <- fmt.Errorf("unexpected ICE pending: code=%d %+v", c, pending)
+			return
+		}
+		iceAns, err := iceHost.Gather(2 * time.Second)
+		if err != nil {
+			iceHostErr <- err
+			return
+		}
+		ac := doHostJSON(t, httpSrv.URL, "POST", "/api/v2/hosts/"+enrolled.HostID+"/sessions/"+pending.Pending.ID+"/answer", enrolled.HostToken, protocol.SessionAnswerRequest{
+			ICEAnswer: &iceAns,
+		}, nil)
+		if ac != http.StatusOK {
+			iceHostErr <- fmt.Errorf("submit ICE answer failed: %d", ac)
+			return
+		}
+		conn, err := iceHost.Connect(*pending.Pending.ICEOffer, false, 5*time.Second)
+		if err != nil {
+			iceHostErr <- err
+			return
+		}
+		iceHostErr <- nil
+		for {
+			d, err := conn.ReceiveDatagram(conn.Context())
+			if err != nil {
+				return
+			}
+			_ = conn.SendDatagram(d)
+		}
+	}()
+
+	var iceStatus protocol.SessionStatusResponse
+	code, _, _ = doClientSignedJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/sessions/"+iceCreate.ID, clientKey, clientFP, nil, &iceStatus)
+	if code != http.StatusOK || iceStatus.Status != "answered" || iceStatus.ICEAnswer == nil {
+		t.Fatalf("poll ICE answer failed: code=%d %+v", code, iceStatus)
+	}
+	iceConn, err := iceClient.Connect(*iceStatus.ICEAnswer, true, 5*time.Second)
+	if err != nil {
+		t.Fatalf("client ICE connect: %v", err)
+	}
+	if err := <-iceHostErr; err != nil {
+		t.Fatalf("host ICE error: %v", err)
+	}
+	if err := transport.WaitDatagram(iceConn); err != nil {
+		t.Fatalf("ICE datagram echo failed: %v", err)
+	}
+
+	// 8. Multi-host isolation: enroll Host B and verify Host A's client is denied on Host B.
+	var enrolledB protocol.EnrollHostResponse
+	code = doHostJSON(t, httpSrv.URL, "POST", "/api/v2/hosts/enroll", "super-secret-enroll-token-for-test", protocol.EnrollHostRequest{
+		Name:             "Office-PC",
+		ApolloCertSHA256: strings.Repeat("34", 32),
+	}, &enrolledB)
+	if code != http.StatusOK || enrolledB.HostID == enrolled.HostID {
+		t.Fatalf("enroll Host B failed: code=%d %+v", code, enrolledB)
+	}
+	code, _, _ = doClientSignedJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolledB.HostID+"/lan", clientKey, clientFP, nil, nil)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("cross-host client got %d, want 401", code)
+	}
+
+	// 9. Host lists clients, revokes client, and client is immediately denied.
+	var listResp protocol.ListClientsResponse
+	code = doHostJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/clients", enrolled.HostToken, nil, &listResp)
+	if code != http.StatusOK || len(listResp.Clients) != 1 {
+		t.Fatalf("list clients mismatch: code=%d %+v", code, listResp)
+	}
+	code = doHostJSON(t, httpSrv.URL, "DELETE", "/api/v2/hosts/"+enrolled.HostID+"/clients/"+clientFP, enrolled.HostToken, nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("revoke client failed: %d", code)
+	}
+	code, _, _ = doClientSignedJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/lan", clientKey, clientFP, nil, nil)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("revoked client got %d, want 401", code)
+	}
+}

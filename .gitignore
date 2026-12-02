@@ -1,0 +1,26 @@
+# Build outputs and local data
+/dist/
+*.exe
+*.aar
+*.apk
+*.log
+/server/docker/data/
+/server/docker/.env
+/server/docker/Caddyfile
+/server/docker/nginx-proxy.conf
+
+# Local secrets & runtime configs (never commit!)
+*.pem
+*.key
+*.p12
+*.jks
+state.json
+enroll-token.txt
+config.json
+
+# Frontend & IDE
+node_modules/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

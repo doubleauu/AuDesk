@@ -1,0 +1,312 @@
+package relay
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"audesk/protocol"
+)
+
+const (
+	DefaultMaxSessions     = 256
+	DefaultUnclaimedTTL    = 35 * time.Second
+	DefaultIdleTimeout     = 60 * time.Second
+	gcInterval             = 15 * time.Second
+)
+
+type peerEndpoint struct {
+	conn *net.UDPConn
+	addr *net.UDPAddr
+}
+
+func (p *peerEndpoint) matches(conn *net.UDPConn, addr *net.UDPAddr) bool {
+	return p != nil && p.conn == conn && p.addr.Port == addr.Port && p.addr.IP.Equal(addr.IP)
+}
+
+type session struct {
+	id           protocol.RelaySessionID
+	hostToken    protocol.RelayToken
+	clientToken  protocol.RelayToken
+	createdAt    time.Time
+	idleTimeout  time.Duration
+	lastActive   atomic.Int64 // unix nanos
+	bytesRelayed atomic.Uint64
+
+	mu         sync.RWMutex
+	hostPeer   *peerEndpoint
+	clientPeer *peerEndpoint
+}
+
+type Stats struct {
+	ActiveSessions int    `json:"active_sessions"`
+	TotalRelayed   uint64 `json:"total_bytes_relayed"`
+}
+
+// Server is a single-port dual-stack (IPv4+IPv6) authenticated UDP packet relay.
+// It transparently forwards encrypted QUIC packets between a bound host and client,
+// bridging IPv4 <-> IPv6 automatically when both sockets are available.
+type Server struct {
+	conn4       *net.UDPConn
+	conn6       *net.UDPConn
+	maxSessions int
+
+	mu           sync.RWMutex
+	sessions     map[protocol.RelaySessionID]*session
+	totalRelayed atomic.Uint64
+
+	closed chan struct{}
+	once   sync.Once
+	wg     sync.WaitGroup
+}
+
+func Start(port int, maxSessions int) (*Server, error) {
+	if maxSessions <= 0 {
+		maxSessions = DefaultMaxSessions
+	}
+	conn4, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: port})
+	if err != nil {
+		return nil, fmt.Errorf("listen relay udp4 :%d: %w", port, err)
+	}
+	_ = conn4.SetReadBuffer(4 * 1024 * 1024)
+	_ = conn4.SetWriteBuffer(4 * 1024 * 1024)
+
+	actualPort := conn4.LocalAddr().(*net.UDPAddr).Port
+	var conn6 *net.UDPConn
+	if c6, err6 := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: actualPort}); err6 == nil {
+		_ = c6.SetReadBuffer(4 * 1024 * 1024)
+		_ = c6.SetWriteBuffer(4 * 1024 * 1024)
+		conn6 = c6
+	} else {
+		log.Printf("Relay udp6 :%d unavailable (continuing IPv4-only): %v", actualPort, err6)
+	}
+
+	s := &Server{
+		conn4:       conn4,
+		conn6:       conn6,
+		maxSessions: maxSessions,
+		sessions:    make(map[protocol.RelaySessionID]*session),
+		closed:      make(chan struct{}),
+	}
+	s.wg.Add(2)
+	go s.serve(conn4)
+	go s.gcLoop()
+	if conn6 != nil {
+		s.wg.Add(1)
+		go s.serve(conn6)
+	}
+	return s, nil
+}
+
+func (s *Server) Addr4() *net.UDPAddr {
+	if s.conn4 == nil {
+		return nil
+	}
+	return s.conn4.LocalAddr().(*net.UDPAddr)
+}
+
+func (s *Server) Addr6() *net.UDPAddr {
+	if s.conn6 == nil {
+		return nil
+	}
+	return s.conn6.LocalAddr().(*net.UDPAddr)
+}
+
+func (s *Server) Allocate(idleTimeout time.Duration) (sessionIDHex, hostTokenHex, clientTokenHex string, err error) {
+	if idleTimeout <= 0 {
+		idleTimeout = DefaultIdleTimeout
+	}
+	var id protocol.RelaySessionID
+	var hostTok, clientTok protocol.RelayToken
+	if _, err = rand.Read(id[:]); err != nil {
+		return "", "", "", err
+	}
+	if _, err = rand.Read(hostTok[:]); err != nil {
+		return "", "", "", err
+	}
+	if _, err = rand.Read(clientTok[:]); err != nil {
+		return "", "", "", err
+	}
+
+	now := time.Now()
+	sess := &session{
+		id:          id,
+		hostToken:   hostTok,
+		clientToken: clientTok,
+		createdAt:   now,
+		idleTimeout: idleTimeout,
+	}
+	sess.lastActive.Store(now.UnixNano())
+
+	s.mu.Lock()
+	if len(s.sessions) >= s.maxSessions {
+		s.mu.Unlock()
+		return "", "", "", errors.New("relay session capacity reached")
+	}
+	s.sessions[id] = sess
+	s.mu.Unlock()
+
+	return hex.EncodeToString(id[:]), hex.EncodeToString(hostTok[:]), hex.EncodeToString(clientTok[:]), nil
+}
+
+func (s *Server) Stats() Stats {
+	s.mu.RLock()
+	active := len(s.sessions)
+	s.mu.RUnlock()
+	return Stats{
+		ActiveSessions: active,
+		TotalRelayed:   s.totalRelayed.Load(),
+	}
+}
+
+func (s *Server) Close() error {
+	var err error
+	s.once.Do(func() {
+		close(s.closed)
+		if s.conn4 != nil {
+			err = s.conn4.Close()
+		}
+		if s.conn6 != nil {
+			if e := s.conn6.Close(); e != nil && err == nil {
+				err = e
+			}
+		}
+		s.wg.Wait()
+	})
+	return err
+}
+
+func (s *Server) serve(conn *net.UDPConn) {
+	defer s.wg.Done()
+	buf := make([]byte, 2048)
+	for {
+		n, peer, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			select {
+			case <-s.closed:
+				return
+			default:
+				continue
+			}
+		}
+		if n < protocol.RelayDataHeaderLen {
+			continue
+		}
+		data := buf[:n]
+
+		// Hot path: encrypted QUIC data forwarding.
+		if id, _, ok := protocol.DecodeDataFrame(data); ok {
+			s.handleData(conn, peer, id, data)
+			continue
+		}
+		// Control path: authenticated bind / NAT-rebind.
+		if role, id, token, ok := protocol.DecodeBindFrame(data); ok {
+			s.handleBind(conn, peer, role, id, token)
+		}
+	}
+}
+
+func (s *Server) handleData(srcConn *net.UDPConn, srcAddr *net.UDPAddr, id protocol.RelaySessionID, frame []byte) {
+	s.mu.RLock()
+	sess := s.sessions[id]
+	s.mu.RUnlock()
+	if sess == nil {
+		return
+	}
+	var dst *peerEndpoint
+	sess.mu.RLock()
+	if sess.hostPeer.matches(srcConn, srcAddr) {
+		dst = sess.clientPeer
+	} else if sess.clientPeer.matches(srcConn, srcAddr) {
+		dst = sess.hostPeer
+	}
+	sess.mu.RUnlock()
+
+	if dst == nil {
+		return
+	}
+	sess.lastActive.Store(time.Now().UnixNano())
+	if written, err := dst.conn.WriteToUDP(frame, dst.addr); err == nil && written > 0 {
+		sess.bytesRelayed.Add(uint64(written))
+		s.totalRelayed.Add(uint64(written))
+	}
+}
+
+func (s *Server) handleBind(srcConn *net.UDPConn, srcAddr *net.UDPAddr, role byte, id protocol.RelaySessionID, token protocol.RelayToken) {
+	s.mu.RLock()
+	sess := s.sessions[id]
+	s.mu.RUnlock()
+	if sess == nil {
+		return
+	}
+	expected := sess.hostToken
+	if role == protocol.RelayRoleClient {
+		expected = sess.clientToken
+	}
+	if subtle.ConstantTimeCompare(token[:], expected[:]) != 1 {
+		return
+	}
+
+	ep := &peerEndpoint{
+		conn: srcConn,
+		addr: &net.UDPAddr{
+			IP:   append(net.IP(nil), srcAddr.IP...),
+			Port: srcAddr.Port,
+			Zone: srcAddr.Zone,
+		},
+	}
+	sess.mu.Lock()
+	if role == protocol.RelayRoleHost {
+		sess.hostPeer = ep
+	} else {
+		sess.clientPeer = ep
+	}
+	sess.mu.Unlock()
+	sess.lastActive.Store(time.Now().UnixNano())
+
+	ack := protocol.EncodeAckFrame(id)
+	_, _ = srcConn.WriteToUDP(ack[:], srcAddr)
+}
+
+func (s *Server) gcLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(gcInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.closed:
+			return
+		case now := <-ticker.C:
+			s.sweep(now)
+		}
+	}
+}
+
+func (s *Server) sweep(now time.Time) {
+	nowUnix := now.UnixNano()
+	s.mu.Lock()
+	for id, sess := range s.sessions {
+		sess.mu.RLock()
+		bothBound := sess.hostPeer != nil && sess.clientPeer != nil
+		sess.mu.RUnlock()
+		last := time.Unix(0, sess.lastActive.Load())
+		if !bothBound && now.Sub(sess.createdAt) > DefaultUnclaimedTTL {
+			delete(s.sessions, id)
+			continue
+		}
+		if nowUnix-sess.lastActive.Load() > sess.idleTimeout.Nanoseconds() && now.Sub(last) > sess.idleTimeout {
+			delete(s.sessions, id)
+		}
+	}
+	s.mu.Unlock()
+}
