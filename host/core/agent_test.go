@@ -1,0 +1,196 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"audesk/protocol"
+	"audesk/server/api"
+	"audesk/server/relay"
+	"audesk/server/store"
+	"audesk/server/stun"
+	"audesk/transport"
+
+	"github.com/quic-go/quic-go"
+)
+
+func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
+	st, err := store.Open(t.TempDir(), "host-agent-test-enroll-token-1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stunSrv, err := stun.Start(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stunSrv.Close()
+	relSrv, err := relay.Start(0, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relSrv.Close()
+
+	apiSrv := api.NewServer(api.Config{
+		PublicURL:        "https://audesk.example.com",
+		STUNPort:         stunSrv.Addr4().Port,
+		RelayPort:        relSrv.Addr4().Port,
+		RelayIPv4:        "127.0.0.1",
+		HostPollWait:     1 * time.Second,
+		ClientAnswerWait: 2 * time.Second,
+	}, st, relSrv)
+	httpSrv := httptest.NewServer(apiSrv)
+	defer httpSrv.Close()
+
+	tmpDir := t.TempDir()
+	agent, err := NewAgent(AgentOptions{
+		ConfigPath:       filepath.Join(tmpDir, "config.json"),
+		LogPath:          filepath.Join(tmpDir, "host.log"),
+		LANProbePort:     0,
+		AllowHTTPForTest: true,
+		AllowLoopbackICE: true,
+		ServeConnOverride: func(conn *quic.Conn) error {
+			for {
+				d, err := conn.ReceiveDatagram(conn.Context())
+				if err != nil {
+					return err
+				}
+				_ = conn.SendDatagram(d)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent.Start()
+	defer agent.Stop()
+
+	ctx := context.Background()
+	apolloFP := strings.Repeat("cd", 32)
+	pubCfg, err := agent.Enroll(ctx, httpSrv.URL, "host-agent-test-enroll-token-1234", "Desk-PC", apolloFP)
+	if err != nil {
+		t.Fatalf("Enroll failed: %v", err)
+	}
+	if !pubCfg.Enrolled || pubCfg.HostID == "" {
+		t.Fatalf("unexpected enrolled config: %+v", pubCfg)
+	}
+
+	// Generate QR pair code via agent.
+	pairResp, err := agent.CreatePairCode(ctx, 180)
+	if err != nil {
+		t.Fatalf("CreatePairCode failed: %v", err)
+	}
+
+	// Simulated Android client claims pair code.
+	clientKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &clientKey.PublicKey, clientKey)
+	clientPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	_, clientFP, _ := protocol.ParseCertificatePEM(clientPEM)
+
+	signedPost := func(path string, fpHeader string, body any, out any) {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		ts := strconv.FormatInt(time.Now().Unix(), 10)
+		nonce, _ := protocol.RandomToken(16)
+		sig, _ := protocol.SignRequest(clientKey, "POST", path, ts, nonce, raw)
+		req, _ := http.NewRequest("POST", httpSrv.URL+path, bytes.NewReader(raw))
+		if fpHeader != "" {
+			req.Header.Set(protocol.HeaderClient, fpHeader)
+		}
+		req.Header.Set(protocol.HeaderTime, ts)
+		req.Header.Set(protocol.HeaderNonce, nonce)
+		req.Header.Set(protocol.HeaderSignature, sig)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s failed: err=%v status=%v", path, err, resp)
+		}
+		defer resp.Body.Close()
+		if out != nil {
+			_ = json.NewDecoder(resp.Body).Decode(out)
+		}
+	}
+
+	signedPost("/api/v2/pair/claim", "", protocol.ClaimPairRequest{
+		PairCode:      pairResp.PairCode,
+		DeviceName:    "Test-Tablet",
+		ClientCertPEM: clientPEM,
+	}, nil)
+
+	// Verify agent sees the paired device.
+	clients, err := agent.ListClients(ctx)
+	if err != nil || len(clients) != 1 || clients[0].DeviceName != "Test-Tablet" {
+		t.Fatalf("ListClients mismatch: err=%v clients=%+v", err, clients)
+	}
+
+	// Client initiates a Relay session and streams datagrams through Host Agent automatically!
+	clientRelay, err := transport.NewRelaySession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientRelay.Close()
+
+	var created protocol.CreateSessionResponse
+	signedPost("/api/v2/hosts/"+pubCfg.HostID+"/sessions", clientFP, protocol.CreateSessionRequest{
+		Mode:       protocol.SessionModeRelay,
+		RelayOffer: &protocol.RelayOffer{Fingerprint: clientRelay.Fingerprint(), Family: "ipv4"},
+	}, &created)
+
+	// Poll answer.
+	var status protocol.SessionStatusResponse
+	path := "/api/v2/hosts/" + pubCfg.HostID + "/sessions/" + created.ID
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	nonce, _ := protocol.RandomToken(16)
+	sig, _ := protocol.SignRequest(clientKey, "GET", path, ts, nonce, nil)
+	req, _ := http.NewRequest("GET", httpSrv.URL+path, nil)
+	req.Header.Set(protocol.HeaderClient, clientFP)
+	req.Header.Set(protocol.HeaderTime, ts)
+	req.Header.Set(protocol.HeaderNonce, nonce)
+	req.Header.Set(protocol.HeaderSignature, sig)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET session failed: err=%v status=%v", err, resp)
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&status)
+	resp.Body.Close()
+	if status.Status != "answered" || status.RelayAnswer == nil {
+		t.Fatalf("expected answered relay session, got %+v", status)
+	}
+
+	conn, err := clientRelay.Connect(
+		fmt.Sprintf("%s:%d", created.Relay.IPv4, created.Relay.Port),
+		created.Relay.SessionID,
+		created.Relay.Token,
+		status.RelayAnswer.Fingerprint,
+		protocol.RelayRoleClient,
+		5*time.Second,
+	)
+	if err != nil {
+		t.Fatalf("client relay connect failed: %v", err)
+	}
+	if err := transport.WaitDatagram(conn); err != nil {
+		t.Fatalf("WaitDatagram over agent relay failed: %v", err)
+	}
+
+	// Verify live telemetry sees the active tunnel!
+	snap := agent.Snapshot()
+	if !snap.ServerOnline || len(snap.ActiveTunnels) == 0 {
+		t.Fatalf("expected online agent with active tunnel, got %+v", snap)
+	}
+}

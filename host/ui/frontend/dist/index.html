@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AuDesk Host 控制中心</title>
+  <link rel="stylesheet" href="./app.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">Au</div>
+        <div>
+          <div class="brand-title">AuDesk Host</div>
+          <div class="brand-sub">无 WireGuard 远控被控端</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="navMenu">
+        <button class="nav-item active" data-tab="overview">状态总览</button>
+        <button class="nav-item" data-tab="devices">扫码绑定与设备</button>
+        <button class="nav-item" data-tab="hooks">体验增强与网络</button>
+        <button class="nav-item" data-tab="recovery">一键急救箱</button>
+        <button class="nav-item" data-tab="logs">实时脱敏日志</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="pill" id="svcBadge">
+          <span class="dot"></span>
+          <span id="svcBadgeText">检测后台服务...</span>
+        </div>
+        <div class="hint">关闭窗口将最小化至托盘<br/>远控后台服务保持运行</div>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="banner hidden" id="degradedBanner">
+        <strong>后台引擎服务未连接</strong> — 当前为只读预览模式（已检测本机 Apollo 状态）。请安装并启动 <code>AuDeskHostService</code> 或以沙箱模式运行后台服务。
+      </div>
+
+      <div class="toast hidden" id="toast"></div>
+
+      <!-- TAB 1: Overview -->
+      <section class="panel active" id="tab-overview">
+        <div class="panel-header">
+          <div>
+            <h1>运行状态总览</h1>
+            <p class="muted">实时监控 Apollo 串流核心、VPS 信令/中继、局域网直连与当前加密隧道</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn secondary" id="btnProbeServer">测试 VPS 延迟</button>
+            <button class="btn primary" id="btnRefresh">刷新状态</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h3>Apollo 核心服务</h3>
+              <span class="badge" id="badgeApollo">--</span>
+            </div>
+            <div class="kv-list">
+              <div class="kv"><span>安装状态</span><strong id="valApolloInstalled">--</strong></div>
+              <div class="kv"><span>当前串流</span><strong id="valApolloStream">--</strong></div>
+              <div class="kv"><span>主机证书指纹</span><code id="valApolloCert">--</code></div>
+              <div class="kv"><span>桌面会话</span><strong id="valDesktopLock">--</strong></div>
+            </div>
+            <div class="card-actions">
+              <button class="btn secondary small" id="btnOpenApolloWeb">打开 Apollo Web (47990)</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>VPS Docker 服务端</h3>
+              <span class="badge" id="badgeServer">--</span>
+            </div>
+            <div class="kv-list">
+              <div class="kv"><span>服务地址</span><code id="valServerURL">未接入</code></div>
+              <div class="kv"><span>主机 ID</span><code id="valHostID">--</code></div>
+              <div class="kv"><span>STUN / 中继端口</span><strong id="valServerPorts">--</strong></div>
+              <div class="kv"><span>信令 RTT</span><strong id="valServerRTT">--</strong></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>局域网 / 校园网直连发现</h3>
+              <span class="badge" id="badgeLAN">--</span>
+            </div>
+            <div class="kv-list">
+              <div class="kv"><span>活跃网卡</span><strong id="valLANIface">--</strong></div>
+              <div class="kv"><span>发布地址</span><code id="valLANIP">--</code></div>
+              <div class="kv"><span>探测监听</span><strong id="valLANPort">--</strong></div>
+              <div class="kv"><span>最近上报</span><strong id="valLANPublished">--</strong></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>活跃加密隧道（ICE / UDP 中继）</h3>
+              <span class="badge" id="badgeTunnels">0 活跃</span>
+            </div>
+            <div id="tunnelsList" class="empty-state">当前无活跃 ICE / 中继会话</div>
+            <div class="kv-list compact">
+              <div class="kv"><span>最近连接路径</span><code id="valLastRoute">--</code></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Devices & QR Binding -->
+      <section class="panel" id="tab-devices">
+        <div class="panel-header">
+          <div>
+            <h1>VPS 接入与手机扫码绑定</h1>
+            <p class="muted">将本机注册到自建 VPS Docker，并生成一次性二维码供通用版 Artemis AU 扫码绑定</p>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h3>1. 接入 / 重绑 VPS 服务端</h3>
+              <span class="badge" id="badgeEnrolled">--</span>
+            </div>
+            <form id="enrollForm" class="form">
+              <label>
+                <span>VPS HTTPS 地址</span>
+                <input type="url" id="inServerURL" placeholder="https://audesk.example.com" required />
+              </label>
+              <label>
+                <span>服务器注册密钥（enroll-token.txt）</span>
+                <input type="password" id="inEnrollToken" placeholder="粘贴 VPS 生成的 ENROLL_TOKEN" required />
+              </label>
+              <label>
+                <span>本机显示名称</span>
+                <input type="text" id="inHostName" placeholder="例如：宿舍主力机" required />
+              </label>
+              <label>
+                <span>Apollo 主机证书 SHA-256（已自动读取）</span>
+                <input type="text" id="inApolloCert" placeholder="64 位十六进制指纹" required />
+              </label>
+              <button type="submit" class="btn primary">保存并注册到 VPS</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>2. 手机扫码绑定（一次性 5 分钟有效）</h3>
+            </div>
+            <div class="qr-stage" id="qrStage">
+              <div class="empty-state" id="qrPlaceholder">点击下方按钮生成一次性绑定二维码</div>
+              <img id="qrImage" class="qr-img hidden" alt="AuDesk 绑定二维码" />
+              <div class="qr-meta hidden" id="qrMeta">
+                <div class="countdown" id="qrCountdown"></div>
+                <div class="uri-row">
+                  <input type="text" id="qrUriText" readonly />
+                  <button class="btn secondary small" id="btnCopyPairURI">复制链接</button>
+                </div>
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn primary" id="btnGenQR">生成绑定二维码</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-head">
+            <h3>已授权控制端设备</h3>
+            <button class="btn secondary small" id="btnRefreshClients">刷新列表</button>
+          </div>
+          <div id="clientsList" class="table-wrap">
+            <div class="empty-state">尚未接入 VPS 或暂无已绑定设备</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: Hooks & Network -->
+      <section class="panel" id="tab-hooks">
+        <div class="panel-header">
+          <div>
+            <h1>体验增强与网络偏好</h1>
+            <p class="muted">原生 Win32 实现串流小光标与自动锁屏（零 PowerShell / Python 依赖）</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <form id="settingsForm" class="form">
+            <div class="toggle-row">
+              <div>
+                <strong>串流自动切换 16px 小光标</strong>
+                <div class="muted small">开始串流时切换 DPI 感知 16px 小光标，断开后自动恢复原光标方案</div>
+              </div>
+              <input type="checkbox" id="chkSmallCursor" class="switch" />
+            </div>
+            <div class="inline-actions">
+              <button type="button" class="btn secondary small" id="btnTestSmallCursor">立即测试小光标</button>
+              <button type="button" class="btn secondary small" id="btnRestoreCursor">立即恢复原光标</button>
+            </div>
+
+            <hr class="divider" />
+
+            <div class="toggle-row">
+              <div>
+                <strong>串流暂停 / 断开后自动锁屏</strong>
+                <div class="muted small">自动检测是否有残留活跃串流，若重连则自动取消锁屏</div>
+              </div>
+              <input type="checkbox" id="chkAutoLock" class="switch" />
+            </div>
+            <label class="narrow">
+              <span>锁屏延迟（秒，0–60）</span>
+              <input type="number" id="inAutoLockDelay" min="0" max="60" value="3" />
+            </label>
+
+            <hr class="divider" />
+
+            <label class="narrow">
+              <span>局域网发现优先网卡</span>
+              <select id="selWlanAlias">
+                <option value="">自动选择（优先 Wi-Fi / 物理网卡）</option>
+              </select>
+            </label>
+
+            <div class="card-actions">
+              <button type="submit" class="btn primary">保存配置</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- TAB 4: Emergency Toolbox -->
+      <section class="panel" id="tab-recovery">
+        <div class="panel-header">
+          <div>
+            <h1>一键急救箱</h1>
+            <p class="muted">内置活跃串流检测（UDP 47998–48000），防止远控操作时意外把自己踢下线</p>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>切回内置物理屏幕</h3>
+            <p class="muted">等效于 <code>DisplaySwitch /internal</code>，黑屏或虚拟屏卡死时立即恢复本机画面。</p>
+            <div class="card-actions">
+              <button class="btn primary" id="btnRecoverDisplay">立即切回物理屏</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>安全重启 ApolloService</h3>
+            <p class="muted">默认检查无活跃串流才重启；若当前正在远控，支持“等待空闲后自动重启”。</p>
+            <div class="card-actions">
+              <button class="btn secondary" id="btnRestartApollo">安全重启 Apollo</button>
+              <button class="btn secondary" id="btnRestartApolloIdle">空闲后自动重启</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>重置 SudoMaker 虚拟屏（VDD）</h3>
+            <p class="muted">通过系统驱动管理重启虚拟显示适配器，修复分辨率异常或无法创建虚拟屏。</p>
+            <div class="card-actions">
+              <button class="btn danger" id="btnResetVDD">重置虚拟屏驱动</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Apollo 官方 Web 管理台</h3>
+            <p class="muted">管理已配对设备 PIN、编码器参数、应用列表（仅限本机 47990 访问，永不经中继暴露）。</p>
+            <div class="card-actions">
+              <button class="btn secondary" id="btnOpenApolloWeb2">浏览器打开管理台</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: Logs -->
+      <section class="panel" id="tab-logs">
+        <div class="panel-header">
+          <div>
+            <h1>实时脱敏日志</h1>
+            <p class="muted">聚合信令、ICE/中继桥接、局域网发现、钩子与排障事件（严格不含任何私钥或 Token）</p>
+          </div>
+          <div class="header-actions">
+            <select id="logFilter">
+              <option value="all">全部组件</option>
+              <option value="signal">signal</option>
+              <option value="bridge">bridge</option>
+              <option value="lan">lan</option>
+              <option value="hook">hook</option>
+              <option value="apollo">apollo</option>
+              <option value="display">display</option>
+            </select>
+            <button class="btn secondary" id="btnCopyLogs">复制脱敏日志</button>
+            <button class="btn primary" id="btnRefreshLogs">刷新</button>
+          </div>
+        </div>
+        <div class="log-box" id="logBox">暂无日志</div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Confirmation Modal for active stream guard -->
+  <div class="modal-backdrop hidden" id="guardModal">
+    <div class="modal">
+      <h3 id="guardTitle">检测到活跃串流</h3>
+      <p id="guardDesc" class="muted"></p>
+      <div class="modal-actions">
+        <button class="btn secondary" id="btnGuardCancel">取消</button>
+        <button class="btn primary hidden" id="btnGuardWaitIdle">等待空闲后重启（推荐）</button>
+        <button class="btn danger" id="btnGuardForce">仍然强制执行</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

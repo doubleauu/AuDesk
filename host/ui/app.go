@@ -1,0 +1,254 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"audesk/host/core"
+	"audesk/host/ipc"
+	"audesk/host/lan"
+	"audesk/host/syswin"
+	"audesk/protocol"
+
+	qrcode "github.com/skip2/go-qrcode"
+	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
+)
+
+type DashboardState struct {
+	ServiceConnected bool                `json:"service_connected"`
+	ServiceError     string              `json:"service_error,omitempty"`
+	Status           ipc.StatusPayload   `json:"status"`
+	LockInfo         syswin.SessionLockInfo `json:"lock_info"`
+}
+
+type PairQRResult struct {
+	PairCode  string `json:"pair_code"`
+	PairURI   string `json:"pair_uri"`
+	ExpiresAt int64  `json:"expires_at"`
+	QRDataURL string `json:"qr_data_url"`
+}
+
+type App struct {
+	ctx        context.Context
+	pipeName   string
+	ipcClient  *ipc.Client
+	tray       *trayIcon
+	allowClose atomic.Bool
+}
+
+func NewApp(pipeName string) *App {
+	if pipeName == "" {
+		pipeName = ipc.DefaultPipeName
+	}
+	return &App{
+		pipeName:  pipeName,
+		ipcClient: ipc.NewClient(pipeName),
+	}
+}
+
+func (a *App) startup(ctx context.Context) {
+	a.ctx = ctx
+	a.tray = startTray(
+		func() { a.ShowWindow() },
+		func() { _ = a.RecoverDisplay() },
+		func() { a.QuitApp() },
+	)
+}
+
+func (a *App) beforeClose(ctx context.Context) bool {
+	if a.allowClose.Load() {
+		return false
+	}
+	// Hide to system tray instead of closing; remote control service continues unaffected.
+	wailsruntime.WindowHide(ctx)
+	return true
+}
+
+func (a *App) shutdown(_ context.Context) {
+	if a.tray != nil {
+		a.tray.Stop()
+	}
+}
+
+func (a *App) ShowWindow() {
+	if a.ctx == nil {
+		return
+	}
+	wailsruntime.WindowUnminimise(a.ctx)
+	wailsruntime.WindowShow(a.ctx)
+}
+
+func (a *App) QuitApp() {
+	a.allowClose.Store(true)
+	if a.ctx != nil {
+		wailsruntime.Quit(a.ctx)
+	}
+}
+
+func (a *App) GetDashboard() DashboardState {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	lockInfo, _ := syswin.QueryCurrentSessionLock()
+	st, err := a.ipcClient.GetStatus(ctx)
+	if err == nil {
+		return DashboardState{
+			ServiceConnected: true,
+			Status:           st,
+			LockInfo:         lockInfo,
+		}
+	}
+
+	// Graceful degraded read-only view when audesk-host-service is not yet running.
+	cfg, _ := core.LoadConfig(core.DefaultConfigPath())
+	cands, _ := lan.ListCandidates()
+	ifNames := make([]string, 0, len(cands))
+	seen := make(map[string]bool)
+	for _, c := range cands {
+		if !seen[c.Name] {
+			seen[c.Name] = true
+			ifNames = append(ifNames, c.Name)
+		}
+	}
+	return DashboardState{
+		ServiceConnected: false,
+		ServiceError:     err.Error(),
+		LockInfo:         lockInfo,
+		Status: ipc.StatusPayload{
+			Agent: core.AgentStatus{
+				Config: cfg.Public(),
+			},
+			Apollo:        syswin.DetectApolloStatus(),
+			LANInterfaces: ifNames,
+			PipeName:      a.pipeName,
+		},
+	}
+}
+
+func (a *App) GetLogs() ([]core.LogEntry, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return a.ipcClient.GetLogs(ctx)
+}
+
+func (a *App) EnrollHost(serverURL, enrollToken, hostName, apolloCertSHA256 string) (core.PublicConfig, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	return a.ipcClient.Enroll(ctx, ipc.EnrollPayload{
+		ServerURL:        strings.TrimSpace(serverURL),
+		EnrollToken:      strings.TrimSpace(enrollToken),
+		HostName:         strings.TrimSpace(hostName),
+		ApolloCertSHA256: strings.TrimSpace(apolloCertSHA256),
+	})
+}
+
+func (a *App) SaveSettings(wlanAlias string, enableSmallCursor, enableAutoLock bool, autoLockDelaySec int) (core.PublicConfig, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return a.ipcClient.UpdateSettings(ctx, ipc.SettingsPayload{
+		WlanAlias:         strings.TrimSpace(wlanAlias),
+		EnableSmallCursor: enableSmallCursor,
+		EnableAutoLock:    enableAutoLock,
+		AutoLockDelaySec:  autoLockDelaySec,
+	})
+}
+
+func (a *App) GeneratePairQR(ttlSeconds int) (PairQRResult, error) {
+	if ttlSeconds <= 0 {
+		ttlSeconds = 300
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	resp, err := a.ipcClient.CreatePairCode(ctx, ttlSeconds)
+	if err != nil {
+		return PairQRResult{}, err
+	}
+	qrTarget := resp.PairURI
+	if qrTarget == "" {
+		qrTarget = resp.PairCode
+	}
+	pngBytes, err := qrcode.Encode(qrTarget, qrcode.Medium, 256)
+	if err != nil {
+		return PairQRResult{}, err
+	}
+	return PairQRResult{
+		PairCode:  resp.PairCode,
+		PairURI:   resp.PairURI,
+		ExpiresAt: resp.ExpiresAt,
+		QRDataURL: "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes),
+	}, nil
+}
+
+func (a *App) ListClients() ([]protocol.ClientSummary, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	return a.ipcClient.ListClients(ctx)
+}
+
+func (a *App) RevokeClient(certSHA256 string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	return a.ipcClient.RevokeClient(ctx, certSHA256)
+}
+
+func (a *App) ProbeServer() (int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	return a.ipcClient.ProbeServer(ctx)
+}
+
+func (a *App) RestartApollo(force, waitIdle bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return a.ipcClient.RestartApollo(ctx, force, waitIdle)
+}
+
+func (a *App) ResetVirtualDisplay(force bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return a.ipcClient.ResetVDD(ctx, force)
+}
+
+func (a *App) RecoverDisplay() error {
+	if err := syswin.SwitchToInternalDisplay(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_ = a.ipcClient.ReportHookEvent(ctx, "display_recover", "switched to internal display")
+	return nil
+}
+
+func (a *App) ApplySmallCursorNow() error {
+	if err := syswin.ApplySmallCursor(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_ = a.ipcClient.ReportHookEvent(ctx, "cursor_small", "manual test applied")
+	return nil
+}
+
+func (a *App) RestoreCursorNow() error {
+	if err := syswin.RestoreCursor(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_ = a.ipcClient.ReportHookEvent(ctx, "cursor_restore", "manual restore applied")
+	return nil
+}
+
+func (a *App) OpenApolloWebUI() error {
+	if a.ctx == nil {
+		return errors.New("UI runtime not initialized")
+	}
+	wailsruntime.BrowserOpenURL(a.ctx, syswin.ApolloWebUIURL)
+	return nil
+}

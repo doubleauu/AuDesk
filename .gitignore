@@ -1,5 +1,8 @@
 # Build outputs and local data
 /dist/
+/host/ui/build/bin/
+/host/ui/dist/
+/host/ui/frontend/dist/wailsjs/
 *.exe
 *.aar
 *.apk

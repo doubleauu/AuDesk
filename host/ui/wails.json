@@ -1,0 +1,18 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "AuDesk Host",
+  "outputfilename": "audesk-host-ui",
+  "frontend:install": "",
+  "frontend:build": "",
+  "wailsjsdir": "./frontend/dist",
+  "author": {
+    "name": "doubleauu"
+  },
+  "info": {
+    "companyName": "AuDesk",
+    "productName": "AuDesk Host",
+    "productVersion": "0.1.0",
+    "copyright": "AuDesk",
+    "comments": "AuDesk Host Visual Control Center"
+  }
+}

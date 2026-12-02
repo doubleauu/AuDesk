@@ -1,0 +1,378 @@
+//go:build windows
+
+package syswin
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const (
+	ApolloServiceName = "ApolloService"
+	DefaultApolloDir  = `C:\Program Files\Apollo`
+	ApolloWebUIURL    = "https://localhost:47990"
+)
+
+var (
+	ErrStreamActive = errors.New("an Apollo streaming session is currently active")
+
+	modIphlpapi             = windows.NewLazySystemDLL("iphlpapi.dll")
+	procGetExtendedUdpTable = modIphlpapi.NewProc("GetExtendedUdpTable")
+)
+
+type ApolloStatus struct {
+	Installed      bool     `json:"installed"`
+	InstallDir     string   `json:"install_dir"`
+	ServiceState   string   `json:"service_state"` // "running", "stopped", "starting", "stopping", "missing", "unknown"
+	StreamActive   bool     `json:"stream_active"`
+	ActiveUDPPorts []uint16 `json:"active_udp_ports,omitempty"`
+	CertSHA256     string   `json:"cert_sha256,omitempty"`
+	WebUIURL       string   `json:"web_ui_url"`
+	Elevated       bool     `json:"elevated"`
+}
+
+func ApolloInstallDir() string {
+	if env := strings.TrimSpace(os.Getenv("APOLLO_INSTALL_DIR")); env != "" {
+		return env
+	}
+	return DefaultApolloDir
+}
+
+func IsElevated() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}
+
+func DetectApolloStatus() ApolloStatus {
+	dir := ApolloInstallDir()
+	_, exeErr := os.Stat(filepath.Join(dir, "sunshine.exe"))
+	ports, _ := ActiveStreamUDPPorts()
+	certFP, _ := ReadApolloCertFingerprint(dir)
+
+	return ApolloStatus{
+		Installed:      exeErr == nil,
+		InstallDir:     dir,
+		ServiceState:   QueryServiceState(ApolloServiceName),
+		StreamActive:   len(ports) > 0,
+		ActiveUDPPorts: ports,
+		CertSHA256:     certFP,
+		WebUIURL:       ApolloWebUIURL,
+		Elevated:       IsElevated(),
+	}
+}
+
+// QueryServiceState inspects a Windows service using minimal read-only rights
+// (works from both standard user and elevated/SYSTEM processes).
+func QueryServiceState(serviceName string) string {
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return "unknown"
+	}
+	defer windows.CloseServiceHandle(scm)
+
+	namePtr, err := windows.UTF16PtrFromString(serviceName)
+	if err != nil {
+		return "unknown"
+	}
+	svc, err := windows.OpenService(scm, namePtr, windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return "missing"
+		}
+		return "unknown"
+	}
+	defer windows.CloseServiceHandle(svc)
+
+	var status windows.SERVICE_STATUS_PROCESS
+	var needed uint32
+	if err := windows.QueryServiceStatusEx(
+		svc,
+		windows.SC_STATUS_PROCESS_INFO,
+		(*byte)(unsafe.Pointer(&status)),
+		uint32(unsafe.Sizeof(status)),
+		&needed,
+	); err != nil {
+		return "unknown"
+	}
+
+	switch status.CurrentState {
+	case windows.SERVICE_RUNNING:
+		return "running"
+	case windows.SERVICE_STOPPED:
+		return "stopped"
+	case windows.SERVICE_START_PENDING:
+		return "starting"
+	case windows.SERVICE_STOP_PENDING:
+		return "stopping"
+	case windows.SERVICE_PAUSED:
+		return "paused"
+	default:
+		return "unknown"
+	}
+}
+
+// ActiveStreamUDPPorts checks Windows UDP listener tables (IPv4 + IPv6) for
+// Apollo's active streaming media ports 47998, 47999, 48000 natively via iphlpapi.
+func ActiveStreamUDPPorts() ([]uint16, error) {
+	found := make(map[uint16]bool)
+	type familySpec struct {
+		family     uint32
+		rowSize    int
+		portOffset int
+	}
+	specs := []familySpec{
+		{family: windows.AF_INET, rowSize: 12, portOffset: 4},
+		{family: windows.AF_INET6, rowSize: 28, portOffset: 20},
+	}
+	for _, spec := range specs {
+		var size uint32
+		r1, _, _ := procGetExtendedUdpTable.Call(0, uintptr(unsafe.Pointer(&size)), 0, uintptr(spec.family), 1, 0)
+		if r1 != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) {
+			if r1 == 0 {
+				continue
+			}
+			return nil, fmt.Errorf("GetExtendedUdpTable size query failed: %d", r1)
+		}
+		var buf []byte
+		var res uintptr
+		for range 3 {
+			buf = make([]byte, size)
+			res, _, _ = procGetExtendedUdpTable.Call(
+				uintptr(unsafe.Pointer(&buf[0])),
+				uintptr(unsafe.Pointer(&size)),
+				0,
+				uintptr(spec.family),
+				1, // UDP_TABLE_OWNER_PID
+				0,
+			)
+			if res != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) {
+				break
+			}
+		}
+		if res != 0 || len(buf) < 4 {
+			continue
+		}
+		count := int(binary.LittleEndian.Uint32(buf[:4]))
+		if 4+count*spec.rowSize > len(buf) {
+			continue
+		}
+		for i := 0; i < count; i++ {
+			off := 4 + i*spec.rowSize + spec.portOffset
+			port := binary.BigEndian.Uint16(buf[off : off+2])
+			if port == 47998 || port == 47999 || port == 48000 {
+				found[port] = true
+			}
+		}
+	}
+	var out []uint16
+	for _, p := range []uint16{47998, 47999, 48000} {
+		if found[p] {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// ReadApolloCertFingerprint reads only Apollo's public host certificate PEM and
+// returns its lowercase 64-hex SHA-256 fingerprint (never touches private keys).
+func ReadApolloCertFingerprint(installDir string) (string, error) {
+	if installDir == "" {
+		installDir = ApolloInstallDir()
+	}
+	candidates := []string{
+		filepath.Join(installDir, "config", "credentials", "cacert.pem"),
+		filepath.Join(installDir, "config", "sunshine_cert.pem"),
+	}
+	// Check sunshine.conf for an explicit `cert = ...` setting (read-only).
+	if rawConf, err := os.ReadFile(filepath.Join(installDir, "config", "sunshine.conf")); err == nil {
+		for _, line := range strings.Split(string(rawConf), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
+				continue
+			}
+			parts := strings.SplitN(line, "=", 2)
+			if strings.TrimSpace(parts[0]) == "cert" {
+				p := strings.Trim(strings.TrimSpace(parts[1]), `"'`)
+				if p != "" {
+					if !filepath.IsAbs(p) {
+						p = filepath.Join(installDir, "config", p)
+					}
+					candidates = append([]string{p}, candidates...)
+				}
+				break
+			}
+		}
+	}
+
+	for _, path := range candidates {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		block, _ := pem.Decode(raw)
+		if block == nil || block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			continue
+		}
+		sum := sha256.Sum256(cert.Raw)
+		return hex.EncodeToString(sum[:]), nil
+	}
+	return "", errors.New("Apollo public certificate not found")
+}
+
+// RestartApolloService safely restarts ApolloService (requires elevation/SYSTEM).
+// Refuses when an active stream is detected unless force is true.
+func RestartApolloService(ctx context.Context, force bool) error {
+	if !force {
+		if ports, err := ActiveStreamUDPPorts(); err == nil && len(ports) > 0 {
+			return ErrStreamActive
+		}
+	}
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return fmt.Errorf("open SCM: %w", err)
+	}
+	defer windows.CloseServiceHandle(scm)
+
+	namePtr, _ := windows.UTF16PtrFromString(ApolloServiceName)
+	svc, err := windows.OpenService(scm, namePtr, windows.SERVICE_STOP|windows.SERVICE_START|windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return fmt.Errorf("open %s (requires administrator/service rights): %w", ApolloServiceName, err)
+	}
+	defer windows.CloseServiceHandle(svc)
+
+	var st windows.SERVICE_STATUS
+	_ = windows.ControlService(svc, windows.SERVICE_CONTROL_STOP, &st)
+
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if QueryServiceState(ApolloServiceName) == "stopped" {
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+
+	if err := windows.StartService(svc, 0, nil); err != nil {
+		return fmt.Errorf("start %s: %w", ApolloServiceName, err)
+	}
+	deadline = time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if QueryServiceState(ApolloServiceName) == "running" {
+			return nil
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return errors.New("ApolloService did not reach running state in time")
+}
+
+// WaitIdleAndRestartApollo waits until Apollo has no active stream for 3 seconds, then restarts it.
+func WaitIdleAndRestartApollo(ctx context.Context) error {
+	idleCount := 0
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		ports, _ := ActiveStreamUDPPorts()
+		if len(ports) == 0 {
+			idleCount++
+			if idleCount >= 3 {
+				return RestartApolloService(ctx, false)
+			}
+		} else {
+			idleCount = 0
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// SwitchToInternalDisplay switches Windows display topology back to the built-in display.
+func SwitchToInternalDisplay() error {
+	cmd := exec.Command("DisplaySwitch.exe", "/internal")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd.Start()
+}
+
+// ResetVirtualDisplay restarts SudoMaker Virtual Display Adapter devices via pnputil.
+func ResetVirtualDisplay(ctx context.Context, force bool) error {
+	if !force {
+		if ports, err := ActiveStreamUDPPorts(); err == nil && len(ports) > 0 {
+			return ErrStreamActive
+		}
+	}
+	listCmd := exec.CommandContext(ctx, "pnputil.exe", "/enum-devices", "/class", "Display")
+	listCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := listCmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("enumerate display devices: %w", err)
+	}
+	instances := findSudoMakerInstances(string(out))
+	if len(instances) == 0 {
+		return errors.New("SudoMaker virtual display adapter not found")
+	}
+	for _, id := range instances {
+		restartCmd := exec.CommandContext(ctx, "pnputil.exe", "/restart-device", id)
+		restartCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		if rOut, err := restartCmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("restart VDD %s: %v (%s)", id, err, strings.TrimSpace(string(rOut)))
+		}
+	}
+	return nil
+}
+
+func findSudoMakerInstances(pnputilOutput string) []string {
+	var ids []string
+	var currentID string
+	var isSudoMaker bool
+	flush := func() {
+		if currentID != "" && isSudoMaker {
+			ids = append(ids, currentID)
+		}
+		currentID = ""
+		isSudoMaker = false
+	}
+	for _, rawLine := range strings.Split(pnputilOutput, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			flush()
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "instance id:") || strings.HasPrefix(line, "实例 ID:") {
+			parts := strings.SplitN(line, ":", 2)
+			if len(parts) == 2 {
+				currentID = strings.TrimSpace(parts[1])
+			}
+		}
+		if strings.Contains(lower, "sudomaker") || strings.Contains(lower, "virtual display") {
+			isSudoMaker = true
+		}
+	}
+	flush()
+	return ids
+}

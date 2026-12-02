@@ -1,0 +1,416 @@
+//go:build windows
+
+package ipc
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"audesk/host/core"
+	"audesk/host/lan"
+	"audesk/host/syswin"
+	"audesk/protocol"
+
+	"github.com/Microsoft/go-winio"
+)
+
+const (
+	DefaultPipeName = `\\.\pipe\audesk-host-ipc`
+	// SYSTEM + Administrators + Interactive Users only (no remote SMB access).
+	elevatedPipeSDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)"
+)
+
+type StatusPayload struct {
+	Agent         core.AgentStatus     `json:"agent"`
+	Apollo        syswin.ApolloStatus  `json:"apollo"`
+	LANInterfaces []string             `json:"lan_interfaces"`
+	ServicePID    int                  `json:"service_pid"`
+	PipeName      string               `json:"pipe_name"`
+}
+
+type EnrollPayload struct {
+	ServerURL        string `json:"server_url"`
+	EnrollToken      string `json:"enroll_token"`
+	HostName         string `json:"host_name"`
+	ApolloCertSHA256 string `json:"apollo_cert_sha256"`
+}
+
+type SettingsPayload struct {
+	WlanAlias         string `json:"wlan_alias"`
+	EnableSmallCursor bool   `json:"enable_small_cursor"`
+	EnableAutoLock    bool   `json:"enable_auto_lock"`
+	AutoLockDelaySec  int    `json:"auto_lock_delay_sec"`
+}
+
+type ActionOptions struct {
+	Force    bool `json:"force"`
+	WaitIdle bool `json:"wait_idle"`
+}
+
+type HookEventPayload struct {
+	Event   string `json:"event"`
+	Message string `json:"message,omitempty"`
+}
+
+type Server struct {
+	pipeName string
+	agent    *core.Agent
+	listener net.Listener
+	httpSrv  *http.Server
+}
+
+func StartServer(pipeName string, agent *core.Agent) (*Server, error) {
+	if pipeName == "" {
+		pipeName = DefaultPipeName
+	}
+	pipeCfg := &winio.PipeConfig{
+		InputBufferSize:  65536,
+		OutputBufferSize: 65536,
+		MessageMode:      false,
+	}
+	if syswin.IsElevated() {
+		pipeCfg.SecurityDescriptor = elevatedPipeSDDL
+	}
+	ln, err := winio.ListenPipe(pipeName, pipeCfg)
+	if err != nil {
+		return nil, fmt.Errorf("listen IPC pipe %s: %w", pipeName, err)
+	}
+
+	s := &Server{
+		pipeName: pipeName,
+		agent:    agent,
+		listener: ln,
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /status", s.handleStatus)
+	mux.HandleFunc("GET /logs", s.handleLogs)
+	mux.HandleFunc("POST /enroll", s.handleEnroll)
+	mux.HandleFunc("POST /settings", s.handleSettings)
+	mux.HandleFunc("POST /pair-code", s.handlePairCode)
+	mux.HandleFunc("GET /clients", s.handleClients)
+	mux.HandleFunc("DELETE /clients/{id}", s.handleRevokeClient)
+	mux.HandleFunc("POST /actions/probe-server", s.handleProbeServer)
+	mux.HandleFunc("POST /actions/restart-apollo", s.handleRestartApollo)
+	mux.HandleFunc("POST /actions/reset-vdd", s.handleResetVDD)
+	mux.HandleFunc("POST /actions/recover-display", s.handleRecoverDisplay)
+	mux.HandleFunc("POST /events/hook", s.handleHookEvent)
+
+	s.httpSrv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		_ = s.httpSrv.Serve(ln)
+	}()
+	return s, nil
+}
+
+func (s *Server) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = s.httpSrv.Shutdown(ctx)
+	return s.listener.Close()
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	cands, _ := lan.ListCandidates()
+	names := make([]string, 0, len(cands))
+	seen := make(map[string]bool)
+	for _, c := range cands {
+		if !seen[c.Name] {
+			seen[c.Name] = true
+			names = append(names, c.Name)
+		}
+	}
+	writeJSON(w, http.StatusOK, StatusPayload{
+		Agent:         s.agent.Snapshot(),
+		Apollo:        syswin.DetectApolloStatus(),
+		LANInterfaces: names,
+		PipeName:      s.pipeName,
+	})
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"entries": s.agent.Logs()})
+}
+
+func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
+	var req EnrollPayload
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32768)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid enroll JSON")
+		return
+	}
+	if strings.TrimSpace(req.ApolloCertSHA256) == "" {
+		if fp, err := syswin.ReadApolloCertFingerprint(""); err == nil {
+			req.ApolloCertSHA256 = fp
+		}
+	}
+	pub, err := s.agent.Enroll(r.Context(), req.ServerURL, req.EnrollToken, req.HostName, req.ApolloCertSHA256)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, pub)
+}
+
+func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	var req SettingsPayload
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid settings JSON")
+		return
+	}
+	pub, err := s.agent.UpdateSettings(req.WlanAlias, req.EnableSmallCursor, req.EnableAutoLock, req.AutoLockDelaySec)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, pub)
+}
+
+func (s *Server) handlePairCode(w http.ResponseWriter, r *http.Request) {
+	var req protocol.CreatePairCodeRequest
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+	resp, err := s.agent.CreatePairCode(r.Context(), req.TTLSeconds)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleClients(w http.ResponseWriter, r *http.Request) {
+	clients, err := s.agent.ListClients(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"clients": clients})
+}
+
+func (s *Server) handleRevokeClient(w http.ResponseWriter, r *http.Request) {
+	if err := s.agent.RevokeClient(r.Context(), r.PathValue("id")); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
+}
+
+func (s *Server) handleProbeServer(w http.ResponseWriter, r *http.Request) {
+	rtt, err := s.agent.ProbeServerHealth(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"rtt_ms": rtt})
+}
+
+func (s *Server) handleRestartApollo(w http.ResponseWriter, r *http.Request) {
+	var opt ActionOptions
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&opt)
+	if opt.WaitIdle {
+		go func() {
+			s.agent.LogBuffer().Info("apollo", "Scheduled safe Apollo restart when stream becomes idle")
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+			defer cancel()
+			if err := syswin.WaitIdleAndRestartApollo(ctx); err != nil {
+				s.agent.LogBuffer().Error("apollo", "Idle restart failed: %v", err)
+			} else {
+				s.agent.LogBuffer().Info("apollo", "ApolloService restarted after becoming idle")
+			}
+		}()
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "scheduled_when_idle"})
+		return
+	}
+	if err := syswin.RestartApolloService(r.Context(), opt.Force); err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, syswin.ErrStreamActive) {
+			code = http.StatusConflict
+		}
+		writeErr(w, code, err.Error())
+		return
+	}
+	s.agent.LogBuffer().Info("apollo", "ApolloService restarted safely")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleResetVDD(w http.ResponseWriter, r *http.Request) {
+	var opt ActionOptions
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&opt)
+	if err := syswin.ResetVirtualDisplay(r.Context(), opt.Force); err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, syswin.ErrStreamActive) {
+			code = http.StatusConflict
+		}
+		writeErr(w, code, err.Error())
+		return
+	}
+	s.agent.LogBuffer().Info("display", "SudoMaker virtual display adapter restarted")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleRecoverDisplay(w http.ResponseWriter, _ *http.Request) {
+	if err := syswin.SwitchToInternalDisplay(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.agent.LogBuffer().Info("display", "Triggered SwitchToInternalDisplay (/internal)")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleHookEvent(w http.ResponseWriter, r *http.Request) {
+	var ev HookEventPayload
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&ev); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid hook event")
+		return
+	}
+	s.agent.LogBuffer().Info("hook", "%s %s", ev.Event, ev.Message)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// Client communicates with audesk-host-service over the local Named Pipe.
+type Client struct {
+	pipeName string
+	http     *http.Client
+}
+
+func NewClient(pipeName string) *Client {
+	if pipeName == "" {
+		pipeName = DefaultPipeName
+	}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			timeout := 2 * time.Second
+			return winio.DialPipe(pipeName, &timeout)
+		},
+	}
+	return &Client{
+		pipeName: pipeName,
+		http:     &http.Client{Transport: transport, Timeout: 15 * time.Second},
+	}
+}
+
+func (c *Client) Do(ctx context.Context, method, path string, reqBody any, out any) error {
+	var body io.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://audesk.local"+path, body)
+	if err != nil {
+		return err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var eb struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &eb) == nil && eb.Error != "" {
+			return errors.New(eb.Error)
+		}
+		return fmt.Errorf("IPC HTTP %d", resp.StatusCode)
+	}
+	if out != nil && len(raw) > 0 {
+		return json.Unmarshal(raw, out)
+	}
+	return nil
+}
+
+func (c *Client) GetStatus(ctx context.Context) (StatusPayload, error) {
+	var out StatusPayload
+	err := c.Do(ctx, "GET", "/status", nil, &out)
+	return out, err
+}
+
+func (c *Client) GetLogs(ctx context.Context) ([]core.LogEntry, error) {
+	var out struct {
+		Entries []core.LogEntry `json:"entries"`
+	}
+	err := c.Do(ctx, "GET", "/logs", nil, &out)
+	return out.Entries, err
+}
+
+func (c *Client) Enroll(ctx context.Context, req EnrollPayload) (core.PublicConfig, error) {
+	var out core.PublicConfig
+	err := c.Do(ctx, "POST", "/enroll", req, &out)
+	return out, err
+}
+
+func (c *Client) UpdateSettings(ctx context.Context, req SettingsPayload) (core.PublicConfig, error) {
+	var out core.PublicConfig
+	err := c.Do(ctx, "POST", "/settings", req, &out)
+	return out, err
+}
+
+func (c *Client) CreatePairCode(ctx context.Context, ttlSeconds int) (protocol.CreatePairCodeResponse, error) {
+	var out protocol.CreatePairCodeResponse
+	err := c.Do(ctx, "POST", "/pair-code", protocol.CreatePairCodeRequest{TTLSeconds: ttlSeconds}, &out)
+	return out, err
+}
+
+func (c *Client) ListClients(ctx context.Context) ([]protocol.ClientSummary, error) {
+	var out struct {
+		Clients []protocol.ClientSummary `json:"clients"`
+	}
+	err := c.Do(ctx, "GET", "/clients", nil, &out)
+	return out.Clients, err
+}
+
+func (c *Client) RevokeClient(ctx context.Context, certSHA256 string) error {
+	return c.Do(ctx, "DELETE", "/clients/"+certSHA256, nil, nil)
+}
+
+func (c *Client) ProbeServer(ctx context.Context) (int64, error) {
+	var out struct {
+		RTTMs int64 `json:"rtt_ms"`
+	}
+	err := c.Do(ctx, "POST", "/actions/probe-server", nil, &out)
+	return out.RTTMs, err
+}
+
+func (c *Client) RestartApollo(ctx context.Context, force, waitIdle bool) error {
+	return c.Do(ctx, "POST", "/actions/restart-apollo", ActionOptions{Force: force, WaitIdle: waitIdle}, nil)
+}
+
+func (c *Client) ResetVDD(ctx context.Context, force bool) error {
+	return c.Do(ctx, "POST", "/actions/reset-vdd", ActionOptions{Force: force}, nil)
+}
+
+func (c *Client) RecoverDisplay(ctx context.Context) error {
+	return c.Do(ctx, "POST", "/actions/recover-display", nil, nil)
+}
+
+func (c *Client) ReportHookEvent(ctx context.Context, event, message string) error {
+	return c.Do(ctx, "POST", "/events/hook", HookEventPayload{Event: event, Message: message}, nil)
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

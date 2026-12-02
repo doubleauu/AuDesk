@@ -79,11 +79,20 @@ func (r *RelaySession) Connect(
 	r.run = true
 	r.mu.Unlock()
 
+	resetOnErr := func() {
+		r.mu.Lock()
+		if r.quic == nil {
+			r.run = false
+		}
+		r.mu.Unlock()
+	}
+
 	ctx, cancel := context.WithTimeout(r.ctx, timeout)
 	defer cancel()
 
 	udpAddr, err := net.ResolveUDPAddr("udp", relayAddr)
 	if err != nil {
+		resetOnErr()
 		return nil, fmt.Errorf("resolve relay address: %w", err)
 	}
 	network := "udp4"
@@ -92,6 +101,7 @@ func (r *RelaySession) Connect(
 	}
 	udpConn, err := net.DialUDP(network, nil, udpAddr)
 	if err != nil {
+		resetOnErr()
 		return nil, fmt.Errorf("dial relay UDP: %w", err)
 	}
 	// Best-effort larger socket buffers for bursty high-bitrate video streams.
@@ -115,6 +125,7 @@ func (r *RelaySession) Connect(
 
 	if err := packet.bind(ctx); err != nil {
 		udpConn.Close()
+		resetOnErr()
 		return nil, fmt.Errorf("relay bind handshake: %w", err)
 	}
 	_ = udpConn.SetReadDeadline(time.Time{})
