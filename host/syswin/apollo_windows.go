@@ -5,12 +5,14 @@ package syswin
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -232,9 +234,13 @@ func ReadApolloCertFingerprint(installDir string) (string, error) {
 		}
 	}
 
+	sawPermissionErr := false
 	for _, path := range candidates {
 		raw, err := os.ReadFile(path)
 		if err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				sawPermissionErr = true
+			}
 			continue
 		}
 		block, _ := pem.Decode(raw)
@@ -248,7 +254,33 @@ func ReadApolloCertFingerprint(installDir string) (string, error) {
 		sum := sha256.Sum256(cert.Raw)
 		return hex.EncodeToString(sum[:]), nil
 	}
+	// In non-elevated sandbox mode, Apollo's credentials\cacert.pem may be ACL-locked
+	// to SYSTEM/Administrators. Only when we observed a real permission error AND
+	// ApolloService is confirmed running, read the same public leaf cert via loopback TLS.
+	if sawPermissionErr && QueryServiceState(ApolloServiceName) == "running" {
+		if fp, err := probeLoopbackApolloCert("127.0.0.1:47984"); err == nil {
+			return fp, nil
+		}
+	}
 	return "", errors.New("Apollo public certificate not found")
+}
+
+func probeLoopbackApolloCert(addr string) (string, error) {
+	dialer := &net.Dialer{Timeout: 1500 * time.Millisecond}
+	conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{
+		InsecureSkipVerify: true, // Reading Apollo's self-signed public leaf cert over local loopback
+		ServerName:         "localhost",
+	})
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	certs := conn.ConnectionState().PeerCertificates
+	if len(certs) == 0 {
+		return "", errors.New("no peer certificate presented by loopback Apollo")
+	}
+	sum := sha256.Sum256(certs[0].Raw)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // RestartApolloService safely restarts ApolloService; refuses on BOTH StreamActive and StreamUnknown unless force=true (#19).
