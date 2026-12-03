@@ -31,13 +31,23 @@ AuDesk connects a controlling client (Android `Artemis AU`) to one or more contr
      <LOWERCASE_HEX_SHA256_OF_BODY>
      ```
 4. **End-to-End Media Security**:
-   - Both ICE P2P and Single-Port UDP Relay run TLS 1.3 / QUIC (`alpn: apollo-ice-bridge-v1`) with ephemeral ECDSA P-256 keys mutually pinned by SHA-256 fingerprints exchanged through authenticated signaling.
+   - Both ICE P2P and Single-Port UDP Relay use TLS 1.3 QUIC with ephemeral ECDSA P-256 certificates mutually pinned by SHA-256 fingerprints exchanged through authenticated signaling. QUIC handles the session lifecycle and forwards TCP.
+   - Peers prefer ALPN `audesk-bridge-v2` for direct UDP media. Peers that negotiate `apollo-ice-bridge-v1` carry UDP in QUIC DATAGRAM frames.
    - `transport.ServeHost` strictly allows only Apollo's 6 local streaming ports (`TCP 47984, 47989, 48010`; `UDP 47998, 47999, 48000`) and blocks management port `47990`.
+
+## Direct UDP Media (Bridge v2)
+
+- The same packet connection carries QUIC and direct media. The relay wraps either payload in `ADRD`. ICE carries either payload on the nominated candidate pair.
+- Each media frame contains type byte `0x0D`, an unsigned 64-bit big-endian counter, and ChaCha20-Poly1305 ciphertext with a 16-byte tag. The 9-byte header is authenticated as associated data. The plaintext contains a 2-byte big-endian destination port followed by 1–1160 bytes. Port 0 carries a 16-byte echo probe.
+- The 64-byte TLS exporter value for label `audesk-media-aead-v1` supplies the client-to-host key first and host-to-client key second. Each direction prefixes the counter with the 4-byte nonce salt `ADMC` or `ADMH`, respectively.
+- Counters start at 1 and advance below `2^62`. The sender skips counters that would put Pion's STUN magic cookie at frame bytes 4–7. The receiver commits counters to a 2048-packet replay window after authentication succeeds.
+- A maximum-size frame is 1187 bytes, or 1207 bytes inside `ADRD`. The outer IPv6 and UDP headers bring it to 1255 bytes.
 
 ## Single-Port UDP Relay Wire Format
 
-- **Bind / NAT-Rebind Frame (37 bytes)**: `[4B "ADR1"][1B role (0=host,1=client)][16B session_id][16B role_token]`
-- **Bind Ack Frame (20 bytes)**: `[4B "ADRK"][16B session_id]`
-- **Data Frame (20 + N bytes)**: `[4B "ADRD"][16B session_id][N bytes encrypted QUIC packet]`
+- Bind, rebind, and close use a 61-byte frame `[4B "ADR2" or "ADCL"][1B role (0=host,1=client)][16B session_id][8B sequence][32B HMAC-SHA256]`. The role token keys the HMAC.
+- Bind acknowledgment is `[4B "ADK2"][16B session_id][8B sequence]`.
+- Rebind hint is `[4B "ADRN"][16B session_id]`.
+- Data uses `[4B "ADRD"][16B session_id][N bytes of QUIC packet or direct AEAD frame]`.
 
 Total header overhead is 20 bytes, allowing QUIC's 1200-byte initial packets to fit within IPv6's 1280-byte minimum MTU without fragmentation. The server listens on both `udp4` and `udp6` and bridges cross-family (IPv6 ↔ IPv4) peers transparently.

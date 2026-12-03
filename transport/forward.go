@@ -21,7 +21,7 @@ var udpPorts = [...]uint16{47998, 47999, 48000}
 
 const (
 	maxGameDatagram   = 1160 // Fits comfortably inside 1200B QUIC datagrams (2B port + 1160B = 1162B)
-	probeLength       = 2 + 16
+	probeLength       = 2 + mediaProbeLen
 	loopback          = "127.0.0.1"
 	udpPeerLockExpiry = 10 * time.Second
 	videoPort         = 47998
@@ -38,6 +38,10 @@ type ForwardStats struct {
 	VideoQueueDropped        uint64
 	VideoStaleDropped        uint64
 	VideoBackpressureDropped uint64
+	DirectMediaSent          uint64
+	DirectMediaReceived      uint64
+	DirectMediaAuthErrors    uint64
+	DirectMediaReplayDropped uint64
 }
 
 var (
@@ -55,6 +59,10 @@ func GetForwardStats() ForwardStats {
 		VideoQueueDropped:        videoQueueDropped.Load(),
 		VideoStaleDropped:        videoStaleDropped.Load(),
 		VideoBackpressureDropped: videoBackpressureDropped.Load(),
+		DirectMediaSent:          directMediaSent.Load(),
+		DirectMediaReceived:      directMediaReceived.Load(),
+		DirectMediaAuthErrors:    directMediaAuthErrors.Load(),
+		DirectMediaReplayDropped: directMediaReplayDropped.Load(),
 	}
 }
 
@@ -195,8 +203,11 @@ func portHeader(port uint16) []byte {
 	return binary.BigEndian.AppendUint16(nil, port)
 }
 
-// WaitDatagram verifies bidirectional QUIC datagrams before exposing the route.
+// WaitDatagram verifies the negotiated UDP forwarding path before exposing the route.
 func WaitDatagram(connection *quic.Conn) error {
+	if media := lookupDirectMedia(connection); media != nil {
+		return waitDirectDatagram(media)
+	}
 	nonce := make([]byte, probeLength)
 	if _, err := rand.Read(nonce[2:]); err != nil {
 		return err
@@ -213,6 +224,67 @@ func WaitDatagram(connection *quic.Conn) error {
 		}
 	}
 	return errors.New("UDP datagram echo probe did not return")
+}
+
+func waitDirectDatagram(media *directMediaChannel) error {
+	var nonce [mediaProbeLen]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	for range 3 {
+		if err := media.Send(0, nonce[:]); err != nil {
+			return err
+		}
+		timer := time.NewTimer(500 * time.Millisecond)
+	wait:
+		for {
+			select {
+			case response := <-media.probeCh:
+				if response == nonce {
+					timer.Stop()
+					return nil
+				}
+			case <-timer.C:
+				break wait
+			case <-media.ctx.Done():
+				timer.Stop()
+				return context.Cause(media.ctx)
+			}
+		}
+	}
+	return errors.New("UDP datagram echo probe did not return")
+}
+
+func udpSender(ctx context.Context, connection *quic.Conn, media *directMediaChannel) mediaHandler {
+	if media != nil {
+		return func(port uint16, payload []byte) {
+			if err := media.Send(port, payload); err != nil {
+				udpSendErrors.Add(1)
+			}
+		}
+	}
+	sender := quicDatagramSender(connection)
+	go sender.run(ctx)
+	return func(port uint16, payload []byte) {
+		frame := make([]byte, 2+len(payload))
+		binary.BigEndian.PutUint16(frame, port)
+		copy(frame[2:], payload)
+		sender.enqueue(port, frame)
+	}
+}
+
+func receiveQUICDatagrams(ctx context.Context, connection *quic.Conn, receive mediaHandler) error {
+	for {
+		data, err := connection.ReceiveDatagram(ctx)
+		if err != nil {
+			return err
+		}
+		if len(data) > 2+maxGameDatagram {
+			oversizedUDPDropped.Add(1)
+		} else if len(data) > 2 {
+			receive(binary.BigEndian.Uint16(data), data[2:])
+		}
+	}
 }
 
 // ServeHost exposes only the six known Apollo streaming ports on loopback.
@@ -240,10 +312,22 @@ func serveHost(connection *quic.Conn, tcpTargets, udpTargets map[uint16]uint16) 
 		tuneLoopbackUDP(socket, port)
 		udp[port] = socket
 	}
-	sender := quicDatagramSender(connection)
-	go sender.run(ctx)
+	media := lookupDirectMedia(connection)
+	send := udpSender(ctx, connection, media)
+	receive := func(port uint16, payload []byte) {
+		if port == 0 && len(payload) == mediaProbeLen {
+			send(port, payload)
+		} else if target := udp[port]; target != nil {
+			if _, err := target.Write(payload); err != nil {
+				udpSendErrors.Add(1)
+			}
+		}
+	}
+	if media != nil {
+		defer media.attach(receive)()
+	}
 	for port, socket := range udp {
-		go forwardUDP(ctx, sender, socket, port, nil)
+		go forwardUDP(ctx, send, socket, port, nil)
 	}
 	go func() {
 		for {
@@ -274,26 +358,11 @@ func serveHost(connection *quic.Conn, tcpTargets, udpTargets map[uint16]uint16) 
 			}()
 		}
 	}()
-	for {
-		data, err := connection.ReceiveDatagram(ctx)
-		if err != nil {
-			return err
-		}
-		if len(data) <= 2 || len(data) > 2+maxGameDatagram {
-			if len(data) > 2+maxGameDatagram {
-				oversizedUDPDropped.Add(1)
-			}
-			continue
-		}
-		port := binary.BigEndian.Uint16(data)
-		if port == 0 && len(data) == probeLength {
-			sender.enqueue(port, data)
-		} else if target := udp[port]; target != nil {
-			if _, err := target.Write(data[2:]); err != nil {
-				udpSendErrors.Add(1)
-			}
-		}
+	if media != nil {
+		<-ctx.Done()
+		return context.Cause(ctx)
 	}
+	return receiveQUICDatagrams(ctx, connection, receive)
 }
 
 type slot struct {
@@ -359,22 +428,32 @@ func ServeClient(connection *quic.Conn) error {
 // idempotent synchronous closer so callers (e.g. Android bridge preemption) can
 // guarantee all 127.0.0.1 sockets are closed BEFORE returning (#14).
 func ServeClientWithCloser(connection *quic.Conn) (func(), error) {
+	return serveClientWithCloser(connection, func(port uint16) (net.Listener, error) {
+		return net.Listen("tcp4", localAddress(port))
+	})
+}
+
+func serveClientWithCloser(connection *quic.Conn, listenTCP func(uint16) (net.Listener, error)) (func(), error) {
 	ctx := connection.Context()
 	udpCtx, cancelUDP := context.WithCancel(ctx)
 	tcp := make(map[uint16]net.Listener, len(tcpPorts))
 	udp := make(map[uint16]*slot, len(udpPorts))
 	var localResources []io.Closer
+	var detachMedia func()
 	var closeOnce sync.Once
 	closeListeners := func() {
 		closeOnce.Do(func() {
 			cancelUDP()
+			if detachMedia != nil {
+				detachMedia()
+			}
 			for _, resource := range localResources {
 				_ = resource.Close()
 			}
 		})
 	}
 	for _, port := range tcpPorts {
-		listener, err := net.Listen("tcp4", localAddress(port))
+		listener, err := listenTCP(port)
 		if err != nil {
 			closeListeners()
 			return nil, err
@@ -391,6 +470,20 @@ func ServeClientWithCloser(connection *quic.Conn) (func(), error) {
 		localResources = append(localResources, socket)
 		tuneLoopbackUDP(socket, port)
 		udp[port] = &slot{socket: socket}
+	}
+	media := lookupDirectMedia(connection)
+	send := udpSender(udpCtx, connection, media)
+	receive := func(port uint16, payload []byte) {
+		if target := udp[port]; target != nil {
+			target.write(payload)
+		} else if port == 0 && media != nil {
+			media.deliverProbe(payload)
+		}
+	}
+	if media != nil {
+		detachMedia = media.attach(receive)
+	} else {
+		go receiveQUICDatagrams(udpCtx, connection, receive)
 	}
 	context.AfterFunc(udpCtx, closeListeners)
 	for port, listener := range tcp {
@@ -424,30 +517,13 @@ func ServeClientWithCloser(connection *quic.Conn) (func(), error) {
 			}
 		}(port, listener)
 	}
-	sender := quicDatagramSender(connection)
-	go sender.run(udpCtx)
 	for port, endpoint := range udp {
-		go forwardUDP(udpCtx, sender, endpoint.socket, port, endpoint)
+		go forwardUDP(udpCtx, send, endpoint.socket, port, endpoint)
 	}
-	go func() {
-		for {
-			data, err := connection.ReceiveDatagram(udpCtx)
-			if err != nil {
-				return
-			}
-			if len(data) > 2 && len(data) <= 2+maxGameDatagram {
-				if target := udp[binary.BigEndian.Uint16(data)]; target != nil {
-					target.write(data[2:])
-				}
-			} else if len(data) > 2+maxGameDatagram {
-				oversizedUDPDropped.Add(1)
-			}
-		}
-	}()
 	return closeListeners, nil
 }
 
-func forwardUDP(ctx context.Context, sender *datagramSender, socket *net.UDPConn, port uint16, endpoint *slot) {
+func forwardUDP(ctx context.Context, send mediaHandler, socket *net.UDPConn, port uint16, endpoint *slot) {
 	var buffer [65536]byte
 	for ctx.Err() == nil {
 		n, source, err := socket.ReadFromUDP(buffer[:])
@@ -470,10 +546,7 @@ func forwardUDP(ctx context.Context, sender *datagramSender, socket *net.UDPConn
 				continue
 			}
 		}
-		frame := make([]byte, 2+n)
-		binary.BigEndian.PutUint16(frame, port)
-		copy(frame[2:], buffer[:n])
-		sender.enqueue(port, frame)
+		send(port, buffer[:n])
 	}
 }
 

@@ -159,7 +159,7 @@ func TestRelayFastNATRebind(t *testing.T) {
 		max  time.Duration
 	}{
 		{"server hint", true, 175 * time.Millisecond},
-		{"legacy server silence fallback", false, 300 * time.Millisecond},
+		{"legacy server silence fallback", false, 200 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, err := relay.Start(0, 8)
@@ -187,7 +187,7 @@ func TestRelayFastNATRebind(t *testing.T) {
 			go func() {
 				conn, err := host.Connect(addr.String(), sid, hostToken, client.Fingerprint(), protocol.RelayRoleHost, 3*time.Second)
 				hostReady <- err
-				if err == nil {
+				if err == nil && IsDirectMedia(conn) {
 					_ = serveHost(conn, nil, nil)
 				}
 			}()
@@ -197,6 +197,10 @@ func TestRelayFastNATRebind(t *testing.T) {
 			}
 			if err := <-hostReady; err != nil {
 				t.Fatal(err)
+			}
+			media := lookupDirectMedia(conn)
+			if media == nil {
+				t.Fatal("relay rebind test requires direct media")
 			}
 			if err := WaitDatagram(conn); err != nil {
 				t.Fatal(err)
@@ -215,24 +219,27 @@ func TestRelayFastNATRebind(t *testing.T) {
 			}
 			start := time.Now()
 			swap()
-			var probe [probeLength]byte
-			probe[2] = 1
+			var probe [mediaProbeLen]byte
+			probe[0] = 1
 			for {
-				if err := conn.SendDatagram(probe[:]); err != nil {
+				if err := media.Send(0, probe[:]); err != nil {
 					t.Fatal(err)
 				}
-				ctx, cancel := context.WithTimeout(conn.Context(), 10*time.Millisecond)
-				got, err := conn.ReceiveDatagram(ctx)
-				cancel()
-				if err == nil && bytes.Equal(got, probe[:]) {
-					break
+				select {
+				case got := <-media.probeCh:
+					if got != probe {
+						t.Fatal("unexpected direct media echo")
+					}
+				case <-time.After(5 * time.Millisecond):
+					if time.Since(start) >= tc.max {
+						t.Fatalf("same direct media session did not recover in %s (hints received at proxy: %d)", tc.max, hints.Load())
+					}
+					continue
 				}
-				if time.Since(start) >= tc.max {
-					t.Fatalf("same QUIC session did not recover in %s (hints received at proxy: %d)", tc.max, hints.Load())
-				}
+				break
 			}
 			elapsed := time.Since(start)
-			t.Logf("same QUIC session recovered in %s", elapsed)
+			t.Logf("same direct media session recovered in %s", elapsed)
 			if elapsed >= tc.max || GetRelayRebindCount() <= initialRebinds || hints.Load() == 0 {
 				t.Fatalf("recovery evidence: time=%s, fast binds=%d, hints at proxy=%d", elapsed, GetRelayRebindCount()-initialRebinds, hints.Load())
 			}
@@ -321,16 +328,13 @@ func TestDirectICECarriesAuthenticatedQUIC(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tcp, audio := startMockApollo(t)
+	tcp, udp := startMockApollo(t)
 	hostReady := make(chan error, 1)
 	go func() {
 		conn, err := host.Connect(offer, false, 5*time.Second)
-		hostReady <- err
+		hostReady <- requireMediaMode(conn, err, true)
 		if err == nil {
-			_ = serveHost(conn,
-				map[uint16]uint16{47984: uint16(tcp.Addr().(*net.TCPAddr).Port)},
-				map[uint16]uint16{48000: uint16(audio.LocalAddr().(*net.UDPAddr).Port)},
-			)
+			_ = serveHost(conn, tcp, udp)
 		}
 	}()
 
@@ -341,13 +345,13 @@ func TestDirectICECarriesAuthenticatedQUIC(t *testing.T) {
 	if err := <-hostReady; err != nil {
 		t.Fatal(err)
 	}
-	if err := WaitDatagram(conn); err != nil {
+	if err := requireMediaMode(conn, nil, true); err != nil {
 		t.Fatal(err)
 	}
 	if client.SelectedPath() == "" || host.SelectedPath() == "" {
 		t.Fatal("ICE selected path is missing")
 	}
-	verifyForwarding(t, conn, tcp, audio)
+	verifyForwarding(t, conn)
 }
 
 func TestRelayCarriesAuthenticatedQUICAndFallbackAfterQUICFailure(t *testing.T) {
@@ -409,13 +413,7 @@ func TestRelayCarriesAuthenticatedQUICAndFallbackAfterQUICFailure(t *testing.T) 
 			conn, err := hostSess.Connect(relayAddr4, sid2, hostTok2, clientSess.Fingerprint(), protocol.RelayRoleHost, 4*time.Second)
 			hostDone <- err
 			if err == nil {
-				for {
-					d, err := conn.ReceiveDatagram(conn.Context())
-					if err != nil {
-						return
-					}
-					_ = conn.SendDatagram(d)
-				}
+				_ = serveHost(conn, nil, nil)
 			}
 		}()
 
@@ -469,6 +467,13 @@ func TestRelayCarriesAuthenticatedQUICAndFallbackAfterQUICFailure(t *testing.T) 
 		case <-cliConn.Context().Done():
 		case <-time.After(2 * time.Second):
 			t.Fatal("client QUIC conn did not observe close")
+		}
+		deadline := time.Now().Add(time.Second)
+		for IsDirectMedia(hostConn) || IsDirectMedia(cliConn) {
+			if time.Now().After(deadline) {
+				t.Fatal("closed connections remained in the direct media registry")
+			}
+			time.Sleep(time.Millisecond)
 		}
 	})
 }
@@ -611,16 +616,13 @@ func runRelayE2E(t *testing.T, relSrv *relay.Server, hostRelayAddr, clientRelayA
 	}
 	defer clientSess.Close()
 
-	tcp, audio := startMockApollo(t)
+	tcp, udp := startMockApollo(t)
 	hostReady := make(chan error, 1)
 	go func() {
 		conn, err := hostSess.Connect(hostRelayAddr, sid, hostTok, clientSess.Fingerprint(), protocol.RelayRoleHost, 5*time.Second)
-		hostReady <- err
+		hostReady <- requireMediaMode(conn, err, true)
 		if err == nil {
-			_ = serveHost(conn,
-				map[uint16]uint16{47984: uint16(tcp.Addr().(*net.TCPAddr).Port)},
-				map[uint16]uint16{48000: uint16(audio.LocalAddr().(*net.UDPAddr).Port)},
-			)
+			_ = serveHost(conn, tcp, udp)
 		}
 	}()
 
@@ -631,13 +633,13 @@ func runRelayE2E(t *testing.T, relSrv *relay.Server, hostRelayAddr, clientRelayA
 	if err := <-hostReady; err != nil {
 		t.Fatal(err)
 	}
-	if err := WaitDatagram(conn); err != nil {
+	if err := requireMediaMode(conn, nil, true); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(clientSess.SelectedPath(), "relay ") {
 		t.Fatalf("unexpected relay path: %q", clientSess.SelectedPath())
 	}
-	verifyForwarding(t, conn, tcp, audio)
+	verifyForwarding(t, conn)
 }
 
 func supportsIPv6UDPLoopback() bool {
@@ -660,49 +662,128 @@ func supportsIPv6UDPLoopback() bool {
 	return err == nil && n == 4
 }
 
-func startMockApollo(t *testing.T) (net.Listener, *net.UDPConn) {
-	t.Helper()
-	tcp, err := net.Listen("tcp4", "127.0.0.1:0")
+func requireMediaMode(conn *quic.Conn, err error, direct bool) error {
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
-	t.Cleanup(func() { _ = tcp.Close() })
-	audio, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
+	alpn := alpnProtocolV1
+	if direct {
+		alpn = alpnProtocolV2
 	}
-	t.Cleanup(func() { _ = audio.Close() })
-	return tcp, audio
+	if negotiated := conn.ConnectionState().TLS.NegotiatedProtocol; negotiated != alpn || IsDirectMedia(conn) != direct {
+		return fmt.Errorf("negotiated ALPN %q, direct media=%t; expected %q and direct media=%t", negotiated, IsDirectMedia(conn), alpn, direct)
+	}
+	return nil
 }
 
-func verifyForwarding(t *testing.T, connection *quic.Conn, tcp net.Listener, audio *net.UDPConn) {
+func startMockApollo(t *testing.T) (map[uint16]uint16, map[uint16]uint16) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-
-	probe := bytes.Repeat([]byte{0x5a}, 1024)
-	go func() {
-		socket, err := tcp.Accept()
-		if err == nil {
-			defer socket.Close()
-			_, _ = io.Copy(socket, socket)
+	tcp := make(map[uint16]uint16, len(tcpPorts))
+	for _, port := range tcpPorts {
+		listener, err := net.Listen("tcp4", localAddress(0))
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
-	stream, err := connection.OpenStreamSync(ctx)
+		t.Cleanup(func() { _ = listener.Close() })
+		tcp[port] = uint16(listener.Addr().(*net.TCPAddr).Port)
+		go func() {
+			socket, err := listener.Accept()
+			if err == nil {
+				defer socket.Close()
+				_, _ = io.Copy(socket, socket)
+			}
+		}()
+	}
+	udp := make(map[uint16]uint16, len(udpPorts))
+	for _, port := range udpPorts {
+		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = socket.Close() })
+		udp[port] = uint16(socket.LocalAddr().(*net.UDPAddr).Port)
+		go func() {
+			var packet [maxGameDatagram]byte
+			n, peer, err := socket.ReadFromUDP(packet[:])
+			if err == nil {
+				_, _ = socket.WriteToUDP(packet[:n], peer)
+			}
+		}()
+	}
+	return tcp, udp
+}
+
+func verifyForwarding(t *testing.T, conn *quic.Conn) {
+	t.Helper()
+	if err := WaitDatagram(conn); err != nil {
+		t.Fatal(err)
+	}
+	local := make(map[uint16]string, len(tcpPorts))
+	// Live Apollo can already own the TCP ports on the machine running tests.
+	// Use ephemeral TCP listeners while preserving all six protocol port IDs.
+	stop, err := serveClientWithCloser(conn, func(port uint16) (net.Listener, error) {
+		listener, err := net.Listen("tcp4", localAddress(0))
+		if err == nil {
+			local[port] = listener.Addr().String()
+		}
+		return listener, err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = stream.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err = stream.Write(append(portHeader(47984), probe...)); err != nil {
-		t.Fatal(err)
-	}
-	_ = stream.Close()
-	if actual, err := io.ReadAll(stream); err != nil || !bytes.Equal(actual, probe) {
-		t.Fatalf("TCP payload len %d, err %v", len(actual), err)
+	defer stop()
+
+	for _, port := range tcpPorts {
+		t.Run(fmt.Sprintf("TCP %d", port), func(t *testing.T) {
+			socket, err := net.DialTimeout("tcp4", local[port], time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer socket.Close()
+			_ = socket.SetDeadline(time.Now().Add(2 * time.Second))
+			payload := []byte(fmt.Sprintf("Apollo TCP %d", port))
+			if _, err := socket.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			if err := socket.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(socket)
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("TCP echo mismatch: %q, %v", got, err)
+			}
+		})
 	}
 
-	// Management port 47990 must be actively reset (QUIC StreamError), never timed out or accepted.
-	restricted, err := connection.OpenStreamSync(ctx)
+	for _, port := range udpPorts {
+		t.Run(fmt.Sprintf("UDP %d", port), func(t *testing.T) {
+			socket, err := net.Dial("udp4", localAddress(port))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer socket.Close()
+			_ = socket.SetDeadline(time.Now().Add(2 * time.Second))
+			payload := bytes.Repeat([]byte{byte(port)}, 1024)
+			if _, err := socket.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			var got [maxGameDatagram]byte
+			n, err := socket.Read(got[:])
+			if err != nil || !bytes.Equal(got[:n], payload) {
+				t.Fatalf("UDP echo mismatch: n=%d, %v", n, err)
+			}
+		})
+	}
+
+	if IsDirectMedia(conn) {
+		if err := WaitDatagram(conn); err != nil {
+			t.Fatalf("direct probe with client forwarding active: %v", err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(conn.Context(), 2*time.Second)
+	defer cancel()
+	restricted, err := conn.OpenStreamSync(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -713,87 +794,80 @@ func verifyForwarding(t *testing.T, connection *quic.Conn, tcp net.Listener, aud
 	if !errors.As(err, &streamErr) {
 		t.Fatalf("management port 47990 expected QUIC StreamError reset, got %v", err)
 	}
-
-	go func() {
-		var packet [1200]byte
-		if size, peer, err := audio.ReadFromUDP(packet[:]); err == nil {
-			_, _ = audio.WriteToUDP(packet[:size], peer)
-		}
-	}()
-	if err := connection.SendDatagram(append(portHeader(48000), probe...)); err != nil {
-		t.Fatal(err)
-	}
-	actual, err := connection.ReceiveDatagram(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(actual) != 2+len(probe) || binary.BigEndian.Uint16(actual) != 48000 || !bytes.Equal(actual[2:], probe) {
-		t.Fatalf("UDP datagram echo mismatch: len=%d", len(actual))
-	}
 }
 
-func TestAllThreeProductionUDPPortsRoundTrip(t *testing.T) {
-	relSrv, err := relay.Start(0, 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer relSrv.Close()
-	addr := fmt.Sprintf("127.0.0.1:%d", relSrv.Addr4().Port)
-	sid, hostTok, clientTok, err := relSrv.Allocate(30 * time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hostSess, _ := NewRelaySession()
-	defer hostSess.Close()
-	cliSess, _ := NewRelaySession()
-	defer cliSess.Close()
-
-	udpTargets := map[uint16]uint16{}
-	for _, p := range udpPorts {
-		sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = sock.Close() })
-		udpTargets[p] = uint16(sock.LocalAddr().(*net.UDPAddr).Port)
-		go func(u *net.UDPConn) {
-			var buf [1200]byte
-			for {
-				n, peer, err := u.ReadFromUDP(buf[:])
+func TestV1OnlyPeerFallsBackToQUICDatagrams(t *testing.T) {
+	for _, legacyClient := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy client=%t", legacyClient), func(t *testing.T) {
+			tcp, udp := startMockApollo(t)
+			newSocket := func() net.PacketConn {
+				t.Helper()
+				socket, err := net.ListenPacket("udp4", localAddress(0))
 				if err != nil {
-					return
+					t.Fatal(err)
 				}
-				_, _ = u.WriteToUDP(buf[:n], peer)
+				t.Cleanup(func() { _ = socket.Close() })
+				return socket
 			}
-		}(sock)
-	}
-
-	go func() {
-		if c, err := hostSess.Connect(addr, sid, hostTok, cliSess.Fingerprint(), protocol.RelayRoleHost, 4*time.Second); err == nil {
-			_ = serveHost(c, map[uint16]uint16{}, udpTargets)
-		}
-	}()
-	conn, err := cliSess.Connect(addr, sid, clientTok, hostSess.Fingerprint(), protocol.RelayRoleClient, 4*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := WaitDatagram(conn); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	for _, p := range []uint16{47998, 47999, 48000} {
-		payload := []byte(fmt.Sprintf("media-udp-port-%d", p))
-		if err := conn.SendDatagram(append(portHeader(p), payload...)); err != nil {
-			t.Fatalf("send UDP port %d: %v", p, err)
-		}
-		got, err := conn.ReceiveDatagram(ctx)
-		if err != nil {
-			t.Fatalf("recv UDP port %d: %v", p, err)
-		}
-		if binary.BigEndian.Uint16(got) != p || !bytes.Equal(got[2:], payload) {
-			t.Fatalf("UDP port %d echo mismatch: got port=%d payload=%q", p, binary.BigEndian.Uint16(got), string(got[2:]))
-		}
+			hostPacket, clientPacket := newSocket(), newSocket()
+			hostCert, hostFP, err := MakeEphemeralCert()
+			if err != nil {
+				t.Fatal(err)
+			}
+			clientCert, clientFP, err := MakeEphemeralCert()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			hostReady := make(chan error, 1)
+			hostDone := make(chan struct{})
+			go func() {
+				defer close(hostDone)
+				var conn *quic.Conn
+				var qt *quic.Transport
+				var err error
+				if legacyClient {
+					conn, qt, err = connectPinnedQUIC(ctx, hostPacket, clientPacket.LocalAddr(), hostCert, clientFP, false)
+				} else {
+					conn, qt, err = connectPinnedQUICWithALPN(ctx, hostPacket, clientPacket.LocalAddr(), hostCert, clientFP, false, []string{alpnProtocolV1})
+				}
+				hostReady <- requireMediaMode(conn, err, false)
+				if err == nil {
+					stop := context.AfterFunc(ctx, func() { _ = conn.CloseWithError(0, "test done") })
+					defer stop()
+					defer qt.Close()
+					_ = serveHost(conn, tcp, udp)
+				}
+			}()
+			defer func() {
+				cancel()
+				<-hostDone
+			}()
+			var conn *quic.Conn
+			var qt *quic.Transport
+			if legacyClient {
+				conn, qt, err = connectPinnedQUICWithALPN(ctx, clientPacket, hostPacket.LocalAddr(), clientCert, hostFP, true, []string{alpnProtocolV1})
+			} else {
+				conn, qt, err = connectPinnedQUIC(ctx, clientPacket, hostPacket.LocalAddr(), clientCert, hostFP, true)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer qt.Close()
+			defer conn.CloseWithError(0, "test done")
+			if err := <-hostReady; err != nil {
+				t.Fatal(err)
+			}
+			if err := requireMediaMode(conn, nil, false); err != nil {
+				t.Fatal(err)
+			}
+			before := GetForwardStats()
+			verifyForwarding(t, conn)
+			after := GetForwardStats()
+			if before.DirectMediaSent != after.DirectMediaSent || before.DirectMediaReceived != after.DirectMediaReceived {
+				t.Fatal("legacy forwarding used the direct media channel")
+			}
+		})
 	}
 }

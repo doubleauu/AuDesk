@@ -17,7 +17,7 @@ import (
 
 const (
 	relayKeepAliveInterval = 4 * time.Second // Keep the NAT mapping alive during idle QUIC sessions.
-	relayRebindCheck       = 50 * time.Millisecond
+	relayRebindCheck       = 25 * time.Millisecond
 	relayRebindMinGap      = 100 * time.Millisecond
 	relayRebindSilence     = 150 * time.Millisecond
 	relayRecentWrite       = time.Second
@@ -379,7 +379,7 @@ func (p *relayPacketConn) ReadFrom(dst []byte) (int, net.Addr, error) {
 }
 
 func (p *relayPacketConn) WriteTo(payload []byte, destination net.Addr) (int, error) {
-	if destination == nil || destination.String() != p.remote.String() {
+	if destination != p.remote && (destination == nil || destination.String() != p.remote.String()) {
 		return 0, errors.New("destination is outside this relay session")
 	}
 	if len(payload) == 0 || len(payload) > protocol.RelayMaxPayloadLen {

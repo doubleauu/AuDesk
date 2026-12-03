@@ -26,8 +26,6 @@ import (
 	"audesk/server/store"
 	"audesk/server/stun"
 	"audesk/transport"
-
-	"github.com/quic-go/quic-go"
 )
 
 func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
@@ -67,15 +65,6 @@ func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
 		LANProbePort:     0,
 		AllowHTTPForTest: true,
 		AllowLoopbackICE: true,
-		ServeConnOverride: func(conn *quic.Conn) error {
-			for {
-				d, err := conn.ReceiveDatagram(conn.Context())
-				if err != nil {
-					return err
-				}
-				_ = conn.SendDatagram(d)
-			}
-		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -232,11 +221,8 @@ func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
 		t.Fatalf("expected 0 host active tunnels after server-pushed revoke, got %+v", tunnels)
 	}
 	// Verify revoked client can no longer exchange datagrams through the dead tunnel.
-	_ = conn.SendDatagram([]byte("after-revoke-probe"))
-	recvCtx, recvCancel := context.WithTimeout(ctx, 300*time.Millisecond)
-	defer recvCancel()
-	if got, err := conn.ReceiveDatagram(recvCtx); err == nil {
-		t.Fatalf("expected datagram failure after revoke, got %q", string(got))
+	if err := transport.WaitDatagram(conn); err == nil {
+		t.Fatal("revoked client can still exchange media probes")
 	}
 }
 

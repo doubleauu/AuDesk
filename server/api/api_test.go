@@ -265,14 +265,7 @@ func TestEndToEndEnrollPairLanRelayAndRevoke(t *testing.T) {
 			return
 		}
 		hostDone <- nil
-		// Answer datagram probe inside ServeHost-style echo loop.
-		for {
-			d, err := conn.ReceiveDatagram(conn.Context())
-			if err != nil {
-				return
-			}
-			_ = conn.SendDatagram(d)
-		}
+		_ = transport.ServeHost(conn)
 	}()
 
 	var sessStatus protocol.SessionStatusResponse
@@ -363,13 +356,7 @@ func TestEndToEndEnrollPairLanRelayAndRevoke(t *testing.T) {
 			return
 		}
 		iceHostErr <- nil
-		for {
-			d, err := conn.ReceiveDatagram(conn.Context())
-			if err != nil {
-				return
-			}
-			_ = conn.SendDatagram(d)
-		}
+		_ = transport.ServeHost(conn)
 	}()
 
 	var iceStatus protocol.SessionStatusResponse

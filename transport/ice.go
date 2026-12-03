@@ -264,7 +264,7 @@ func (p *icePacketConn) ReadFrom(buffer []byte) (int, net.Addr, error) {
 }
 
 func (p *icePacketConn) WriteTo(buffer []byte, destination net.Addr) (int, error) {
-	if destination == nil || destination.String() != p.remote.String() {
+	if destination != p.remote && (destination == nil || destination.String() != p.remote.String()) {
 		return 0, errors.New("destination is outside this ICE connection")
 	}
 	return p.Write(buffer)

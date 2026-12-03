@@ -19,7 +19,10 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-const alpnProtocol = "apollo-ice-bridge-v1"
+const (
+	alpnProtocolV2 = "audesk-bridge-v2"
+	alpnProtocolV1 = "apollo-ice-bridge-v1"
+)
 
 // MakeEphemeralCert generates an ephemeral ECDSA P-256 certificate and its
 // lowercase 64-hex SHA-256 fingerprint for mutually pinned QUIC handshakes.
@@ -57,11 +60,25 @@ func connectPinnedQUIC(
 	remoteFingerprintHex string,
 	initiator bool,
 ) (*quic.Conn, *quic.Transport, error) {
+	return connectPinnedQUICWithALPN(ctx, packet, remoteAddr, cert, remoteFingerprintHex,
+		initiator, []string{alpnProtocolV2, alpnProtocolV1})
+}
+
+func connectPinnedQUICWithALPN(
+	ctx context.Context,
+	packet net.PacketConn,
+	remoteAddr net.Addr,
+	cert tls.Certificate,
+	remoteFingerprintHex string,
+	initiator bool,
+	nextProtos []string,
+) (*quic.Conn, *quic.Transport, error) {
 	pin, err := hex.DecodeString(remoteFingerprintHex)
 	if err != nil || len(pin) != sha256.Size {
 		return nil, nil, errors.New("invalid remote QUIC certificate fingerprint")
 	}
-	transport := &quic.Transport{Conn: packet, ConnectionIDLength: 8}
+	mux := &muxPacketConn{PacketConn: packet}
+	transport := &quic.Transport{Conn: mux, ConnectionIDLength: 8}
 	config := &quic.Config{
 		EnableDatagrams:         true,
 		InitialPacketSize:       1200,
@@ -75,7 +92,7 @@ func connectPinnedQUIC(
 	tlsConfig := &tls.Config{
 		MinVersion:         tls.VersionTLS13,
 		Certificates:       []tls.Certificate{cert},
-		NextProtos:         []string{alpnProtocol},
+		NextProtos:         nextProtos,
 		InsecureSkipVerify: true, // Peer certificate is pinned strictly below.
 		VerifyConnection: func(state tls.ConnectionState) error {
 			if len(state.PeerCertificates) != 1 {
@@ -103,6 +120,22 @@ func connectPinnedQUIC(
 	if err != nil {
 		transport.Close()
 		return nil, nil, fmt.Errorf("authenticated QUIC handshake: %w", err)
+	}
+	state := connection.ConnectionState().TLS
+	if state.NegotiatedProtocol == alpnProtocolV2 {
+		keys, err := state.ExportKeyingMaterial("audesk-media-aead-v1", nil, 64)
+		if err != nil {
+			_ = connection.CloseWithError(1, "media key derivation failed")
+			_ = transport.Close()
+			return nil, nil, fmt.Errorf("export direct media keys: %w", err)
+		}
+		media := newDirectMediaChannel(connection.Context(), packet, remoteAddr, keys, initiator)
+		mux.media.Store(media)
+		directMediaRegistry.Store(connection, media)
+		context.AfterFunc(connection.Context(), func() {
+			mux.media.Store(nil)
+			directMediaRegistry.Delete(connection)
+		})
 	}
 	return connection, transport, nil
 }
