@@ -6,6 +6,10 @@ AuDesk 使用 HTTPS 控制面下发配对与路由信息。媒体路径使用 Ap
 
 配对链接格式为 `audesk://pair?v=2&server=…&host=…&name=…&cert=…&code=…`。其中 `server` 是无路径前缀的 HTTPS origin，`host` 是 16 位小写十六进制主机 ID，`cert` 是 Apollo 证书 SHA-256，`code` 是一次性 base64url 配对码。二维码使用前应核对控制面地址与主机证书指纹。配对码默认 300 秒，允许 60–600 秒，每台主机最多保留 5 个有效码。
 
+`server` 支持域名、IPv4 和带方括号的 IPv6，可含自定义 HTTPS 端口。示例为 `https://203.0.113.10`、`https://203.0.113.10:8443`、`https://[2001:db8::1]` 和 `https://[2001:db8::1]:8443`。部署脚本把该 origin 写入 `AUDESK_PUBLIC_URL`，默认 443 省略端口。HTTPS 监听端口纳入 GOST TCP 保留，Caddy 同时保留对应 UDP 端口供 HTTP/3。控制面地址族和端口保留在配对链接中，请求签名只使用下列 `PATH`，协议版本仍为 v2。
+
+无域名部署使用 `deploy-vps.sh --https caddy --ip-https`，或用 `--public-url 'https://[2001:db8::1]:8443'` 指定 origin 并替换示例地址。纯 IP 模式由 Caddy 2.10.0 或更新版本向 Let's Encrypt 申请 `shortlived` IP 证书并自动续期，公网 TCP 80 需长期开放以供 HTTP-01。Windows 和 Android 用系统信任库验证控制面证书。配对链接的 `cert` 对应 Apollo 主机证书。[部署参数和端口](../README.md#无域名纯-ip-自动-https--automatic-https-without-a-domain)
+
 注册使用 VPS enroll bearer。主机管理 API 使用 host bearer。客户端以证书私钥签名请求，头字段为 `X-Audesk-Time`、`X-Audesk-Nonce` 和 `X-Audesk-Signature`。已注册客户端另外发送 `X-Audesk-Client` 证书指纹。签名输入为以下 UTF-8 字段以 LF 拼接，最后一行无尾随 LF。
 
 ```text

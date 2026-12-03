@@ -75,6 +75,20 @@ func parseCIDRs(raw string) []netip.Prefix {
 	return out
 }
 
+func reservePublicHTTPSPort(ports *store.ReservedPorts, publicURL string, http3 bool) {
+	// The caller validates the origin before reserving any ports.
+	u, err := url.Parse(publicURL)
+	if err != nil {
+		return
+	}
+	if port, err := strconv.Atoi(u.Port()); err == nil && port != 443 {
+		ports.TCP = append(ports.TCP, port)
+		if http3 {
+			ports.UDP = append(ports.UDP, port)
+		}
+	}
+}
+
 func main() {
 	httpAddr := flag.String("http", envOr("AUDESK_HTTP_ADDR", "127.0.0.1:8080"), "HTTP control-plane listen address (put behind HTTPS proxy)")
 	wgPort := flag.Int("wg-port", envIntOr("AUDESK_WG_PORT", protocol.DefaultWGPort), "public WireGuard UDP port")
@@ -149,6 +163,7 @@ func main() {
 		log.Fatal("invalid WireGuard subnet")
 	}
 	reserved := store.ReservedPorts{TCP: []int{80, 443}, UDP: []int{443, *wgPort}}
+	reservePublicHTTPSPort(&reserved, *publicURL, os.Getenv("AUDESK_PUBLIC_HTTP3") == "true")
 	if _, rawPort, err := net.SplitHostPort(*httpAddr); err == nil {
 		port, err := strconv.Atoi(rawPort)
 		if err != nil {

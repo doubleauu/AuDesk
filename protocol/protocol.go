@@ -3,8 +3,10 @@ package protocol
 import (
 	"encoding/hex"
 	"errors"
+	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -131,7 +133,8 @@ type PairURI struct {
 }
 
 func FormatPairURI(p PairURI) (string, error) {
-	if _, err := ValidateHTTPSURL(p.ServerURL); err != nil {
+	serverURL, err := ValidateHTTPSURL(p.ServerURL)
+	if err != nil {
 		return "", err
 	}
 	if !IsHexID(p.HostID, 16) {
@@ -146,7 +149,7 @@ func FormatPairURI(p PairURI) (string, error) {
 	}
 	q := url.Values{}
 	q.Set("v", "2")
-	q.Set("server", strings.TrimRight(p.ServerURL, "/"))
+	q.Set("server", serverURL)
 	q.Set("host", p.HostID)
 	if strings.TrimSpace(p.HostName) != "" {
 		q.Set("name", strings.TrimSpace(p.HostName))
@@ -205,6 +208,19 @@ func ValidateHTTPSURL(raw string) (string, error) {
 	}
 	if (u.Path != "" && u.Path != "/") || (u.RawPath != "" && u.RawPath != "/") {
 		return "", errors.New("server URL must be a root https:// origin without a path prefix")
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		addr, err := netip.ParseAddr(u.Hostname())
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", errors.New("server URL must contain a valid bracketed IPv6 address")
+		}
+	} else if strings.Contains(u.Hostname(), ":") {
+		return "", errors.New("server URL must enclose an IPv6 address in brackets")
+	}
+	if rawPort := u.Port(); rawPort != "" || strings.HasSuffix(u.Host, ":") {
+		if port, err := strconv.ParseUint(rawPort, 10, 16); err != nil || port == 0 {
+			return "", errors.New("server URL port must be between 1 and 65535")
+		}
 	}
 	return strings.TrimRight(trimmed, "/"), nil
 }

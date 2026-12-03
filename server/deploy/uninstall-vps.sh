@@ -1,4 +1,32 @@
 #!/usr/bin/env bash
+remove_caddy_site() (
+  local caddy_config=$1 site_dir=$2 tmp caddy_changed=0
+  local site=$site_dir/control-plane.caddy
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  if [[ -f $site ]]; then
+    cp -p "$site" "$tmp/site"
+    rm -f "$site"
+    caddy_changed=1
+  fi
+  if { [[ ! -e $site_dir ]] || rmdir "$site_dir" 2>/dev/null; } &&
+      [[ -f $caddy_config ]] && grep -Fxq 'import /etc/caddy/audesk.d/*.caddy' "$caddy_config"; then
+    cp -p "$caddy_config" "$tmp/Caddyfile"
+    sed -i '\|^import /etc/caddy/audesk\.d/\*\.caddy$|d' "$caddy_config"
+    caddy_changed=1
+  fi
+  if ((caddy_changed)) && systemctl is-active --quiet caddy && ! systemctl reload caddy; then
+    if [[ -f $tmp/Caddyfile ]]; then cp -p "$tmp/Caddyfile" "$caddy_config"; fi
+    if [[ -f $tmp/site ]]; then
+      install -d -m 0755 "$site_dir"
+      cp -p "$tmp/site" "$site"
+    fi
+    printf 'Caddy could not withdraw the AuDesk configuration. Correct it and rerun uninstall.\n' >&2
+    return 1
+  fi
+)
+
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 set -euo pipefail
 
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
@@ -26,32 +54,7 @@ rm -f /etc/systemd/system/audesk-{server,gost,wg-firewall}.service \
 rmdir /etc/systemd/system/wg-quick@wg-audesk.service.d /etc/systemd/system/nftables.service.d 2>/dev/null || true
 systemctl daemon-reload
 
-site_dir=/etc/caddy/audesk.d
-site=$site_dir/control-plane.caddy
-caddy_config=/etc/caddy/Caddyfile
-tmp=$(mktemp -d)
-trap 'rm -rf -- "$tmp"' EXIT
-caddy_changed=0
-if [[ -f $site ]]; then
-  cp -p "$site" "$tmp/site"
-  rm -f "$site"
-  caddy_changed=1
-fi
-if { [[ ! -e $site_dir ]] || rmdir "$site_dir" 2>/dev/null; } &&
-    [[ -f $caddy_config ]] && grep -Fxq 'import /etc/caddy/audesk.d/*.caddy' "$caddy_config"; then
-  cp -p "$caddy_config" "$tmp/Caddyfile"
-  sed -i '\|^import /etc/caddy/audesk\.d/\*\.caddy$|d' "$caddy_config"
-  caddy_changed=1
-fi
-if ((caddy_changed)) && systemctl is-active --quiet caddy && ! systemctl reload caddy; then
-  if [[ -f $tmp/Caddyfile ]]; then cp -p "$tmp/Caddyfile" "$caddy_config"; fi
-  if [[ -f $tmp/site ]]; then
-    install -d -m 0755 "$site_dir"
-    cp -p "$tmp/site" "$site"
-  fi
-  printf 'Caddy could not withdraw the AuDesk configuration. Correct it and rerun uninstall.\n' >&2
-  exit 1
-fi
+remove_caddy_site /etc/caddy/Caddyfile /etc/caddy/audesk.d
 if ((purge)); then
   rm -f /etc/wireguard/wg-audesk.conf /etc/wireguard/wg-audesk.key /etc/audesk/server.env /etc/audesk/gost.env
   rmdir /etc/audesk 2>/dev/null || true

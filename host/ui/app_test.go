@@ -3,6 +3,12 @@
 package main
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -56,5 +62,62 @@ func TestAppDashboardAndDegradedMode(t *testing.T) {
 	}
 	if !strings.HasPrefix(dash.Status.PipeName, `\\.\pipe\audesk-ui-test-`) {
 		t.Fatalf("unexpected pipe name: %q", dash.Status.PipeName)
+	}
+}
+
+func TestGeneratePairQRWithIPHTTPS(t *testing.T) {
+	const hostID = "0123456789abcdef"
+	const token = "test-only-local-host-token"
+	for _, origin := range []string{
+		"https://203.0.113.10", "https://203.0.113.10:8443",
+		"https://[2001:db8::1]", "https://[2001:db8::1]:8443",
+	} {
+		t.Run(origin, func(t *testing.T) {
+			code := strings.Repeat("a", 32)
+			pairURI, err := protocol.FormatPairURI(protocol.PairURI{ServerURL: origin, HostID: hostID,
+				ApolloCertSHA256: strings.Repeat("ab", 32), PairCode: code})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/api/v2/hosts/"+hostID+"/pair-codes" {
+					http.NotFound(w, r)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(protocol.CreatePairCodeResponse{PairCode: code, PairURI: pairURI})
+			}))
+			defer server.Close()
+			path := filepath.Join(t.TempDir(), "settings.json")
+			if err := core.SaveConfig(path, core.HostConfig{ServerURL: server.URL, HostID: hostID, HostToken: token}); err != nil {
+				t.Fatal(err)
+			}
+			agent, err := core.NewAgent(core.AgentOptions{ConfigPath: path, SandboxMode: true, AllowHTTPForTest: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer agent.Stop()
+			suffix, err := protocol.RandomHex(6)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pipe := `\\.\pipe\audesk-ui-test-` + suffix
+			ipcServer, err := ipc.StartServer(pipe, agent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ipcServer.Close()
+			result, err := NewApp(pipe).GeneratePairQR(60)
+			if err != nil || result.PairURI != pairURI {
+				t.Fatalf("QR did not preserve the pair URI: %v", err)
+			}
+			encoded, ok := strings.CutPrefix(result.QRDataURL, "data:image/png;base64,")
+			data, err := base64.StdEncoding.DecodeString(encoded)
+			if !ok || err != nil {
+				t.Fatal("invalid QR data URL")
+			}
+			if image, err := png.Decode(bytes.NewReader(data)); err != nil || image.Bounds().Dx() != 256 {
+				t.Fatalf("invalid QR PNG: %v", err)
+			}
+		})
 	}
 }

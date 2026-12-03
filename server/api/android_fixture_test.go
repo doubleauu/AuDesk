@@ -29,7 +29,7 @@ func TestAndroidControlPlaneFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := NewServer(Config{PublicURL: "https://audesk.example.com", RelayIPv4: "127.0.0.1",
+	handler := NewServer(Config{PublicURL: os.Getenv("AUDESK_ANDROID_TEST_ORIGIN"), RelayIPv4: "203.0.113.10",
 		WGServerPublicKey: wgKey("s")}, st, &wg.Memory{}, fwd)
 	if err := handler.SyncNetwork(); err != nil {
 		t.Fatal(err)

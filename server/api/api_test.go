@@ -166,6 +166,56 @@ func (f *faultWireGuard) RemovePeer(key string) error {
 	return f.Memory.RemovePeer(key)
 }
 
+func TestIPHTTPSOriginsInPairAndLAN(t *testing.T) {
+	key, cert, clientFP := makeClientIdentity(t)
+	const token = "test-only-enroll-token-for-ip"
+	for _, origin := range []string{
+		"https://203.0.113.10", "https://203.0.113.10:8443",
+		"https://[2001:db8::1]", "https://[2001:db8::1]:8443",
+	} {
+		t.Run(origin, func(t *testing.T) {
+			st, err := store.Open(t.TempDir(), token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			forwarder, err := gost.New(gost.Config{Path: filepath.Join(t.TempDir(), "gost.json"), BindIPv4: "127.0.0.1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(NewServer(Config{PublicURL: origin, RelayIPv4: "203.0.113.10",
+				RelayIPv6: "2001:db8::1", WGServerPublicKey: wgKey("s")}, st, &wg.Memory{}, forwarder))
+			defer server.Close()
+			var enrolled protocol.EnrollHostResponse
+			certFP := strings.Repeat("ab", 32)
+			if status := doHostJSON(t, server.URL, "POST", "/api/v2/hosts/enroll", token,
+				protocol.EnrollHostRequest{Name: "Test Host", ApolloCertSHA256: certFP, WGPublicKey: wgKey("a")}, &enrolled); status != 200 {
+				t.Fatalf("enroll: HTTP %d", status)
+			}
+			host := "/api/v2/hosts/" + enrolled.HostID
+			var pairing protocol.CreatePairCodeResponse
+			if status := doHostJSON(t, server.URL, "POST", host+"/pair-codes", enrolled.HostToken,
+				protocol.CreatePairCodeRequest{TTLSeconds: 120}, &pairing); status != 200 {
+				t.Fatalf("create pairing: HTTP %d", status)
+			}
+			invite, err := protocol.ParsePairURI(pairing.PairURI)
+			if err != nil || invite.ServerURL != origin || invite.HostID != enrolled.HostID {
+				t.Fatalf("incorrect pair invite origin or host: %v", err)
+			}
+			var bound protocol.ClaimPairResponse
+			if status, _, _ := doClientSignedJSON(t, server.URL, "POST", "/api/v2/pair/claim", key, "",
+				protocol.ClaimPairRequest{PairCode: invite.PairCode, DeviceName: "Tablet", ClientCertPEM: cert}, &bound); status != 200 || bound.ClientCertSHA256 != clientFP {
+				t.Fatalf("claim pairing: HTTP %d", status)
+			}
+			var lan protocol.LanRouteResponse
+			if status, _, _ := doClientSignedJSON(t, server.URL, "GET", host+"/lan", key, clientFP, nil, &lan); status != 200 ||
+				lan.RelayIPv4 != "203.0.113.10" || lan.RelayIPv6 != "2001:db8::1" {
+				t.Fatalf("signed LAN query: HTTP %d", status)
+			}
+		})
+	}
+}
+
 func TestEnrollmentPairLANStatusRotationAndRemoval(t *testing.T) {
 	dir := t.TempDir()
 	const enrollmentToken = "test-only-shared-enroll-token"

@@ -334,22 +334,36 @@ public class ApolloRouteStoreTest {
         org.junit.Assume.assumeTrue("Go toolchain and AuDesk monorepo required for cross-language test",
                 repoRoot != null && goExe != null);
 
-        int httpPort = findFreeTcpPort();
         java.io.File tmpData = java.nio.file.Files.createTempDirectory("audesk-xlang-").toFile();
         java.io.File serverBin = new java.io.File(tmpData, isWindows() ? "audesk-server-test.exe" : "audesk-server-test");
 
-        Process buildProc = new ProcessBuilder(
-                goExe.getAbsolutePath(), "test", "-c", "-o", serverBin.getAbsolutePath(), "./server/api"
-        ).directory(repoRoot).redirectErrorStream(true).start();
-        String buildOut = readAllText(buildProc.getInputStream());
-        assertEquals("go build audesk-server failed: " + buildOut, 0, buildProc.waitFor());
+        try {
+            Process buildProc = new ProcessBuilder(
+                    goExe.getAbsolutePath(), "test", "-c", "-o", serverBin.getAbsolutePath(), "./server/api"
+            ).directory(repoRoot).redirectErrorStream(true).start();
+            String buildOut = readAllText(buildProc.getInputStream());
+            assertEquals("Go API fixture build failed: " + buildOut, 0, buildProc.waitFor());
 
+            for (String origin : new String[]{"https://203.0.113.10", "https://203.0.113.10:8443",
+                    "https://[2001:db8::1]", "https://[2001:db8::1]:8443"}) {
+                java.io.File stateDir = java.nio.file.Files.createTempDirectory(tmpData.toPath(), "state-").toFile();
+                verifyJavaSignedRequests(serverBin, stateDir, origin);
+            }
+        } finally {
+            deleteRecursively(tmpData);
+        }
+    }
+
+    private void verifyJavaSignedRequests(java.io.File serverBin, java.io.File stateDir,
+                                          String origin) throws Exception {
+        int httpPort = findFreeTcpPort();
         String enrollToken = "xlang-enroll-token-9876543210";
         ProcessBuilder pb = new ProcessBuilder(serverBin.getAbsolutePath(),
                 "-test.run=^TestAndroidControlPlaneFixture$");
         pb.environment().put("AUDESK_ANDROID_TEST_PORT", Integer.toString(httpPort));
-        pb.environment().put("AUDESK_ANDROID_TEST_DIR", tmpData.getAbsolutePath());
+        pb.environment().put("AUDESK_ANDROID_TEST_DIR", stateDir.getAbsolutePath());
         pb.environment().put("AUDESK_ANDROID_TEST_TOKEN", enrollToken);
+        pb.environment().put("AUDESK_ANDROID_TEST_ORIGIN", origin);
         pb.redirectErrorStream(true);
         Process serverProc = pb.start();
         try {
@@ -409,15 +423,27 @@ public class ApolloRouteStoreTest {
             }
 
             // 3. Java ApolloRouteStore.claimPairUri signs with AndroidCryptoProvider RSA key -> verified by REAL Go server!
+            assertTrue(ApolloRouteStore.isValidServerOrigin(origin));
+            PairInvite invite = ApolloRouteStore.parsePairUri(pairUri);
+            assertEquals(origin, invite.serverUrl);
             LimelightCryptoProvider identity = PlatformBinding.getCryptoProvider(context);
             Profile claimed = ApolloRouteStore.claimPairUri(context, pairUri, "Android-XLang", identity, baseUrl);
+            assertEquals(origin, claimed.serverUrl);
             assertEquals(hostId, claimed.hostId);
             assertEquals(hostCert, claimed.apolloCertSha256);
 
             // 4. Java signed GET /lan -> verified by REAL Go server!
-            HttpUrl lanUrl = HttpUrl.parse(baseUrl + "/api/v2/hosts/" + hostId + "/lan");
+            String lanPath = "/api/v2/hosts/" + hostId + "/lan";
+            HttpUrl lanUrl = HttpUrl.parse(claimed.serverUrl + lanPath);
             assertNotNull(lanUrl);
-            Request lanReq = ApolloRouteStore.buildSignedRequest(lanUrl, "GET", new byte[0], identity, true);
+            assertTrue(lanUrl.isHttps());
+            assertEquals(origin.endsWith(":8443") ? 8443 : 443, lanUrl.port());
+            assertEquals(origin.contains("[") ? "2001:db8::1" : "203.0.113.10", lanUrl.host());
+            assertEquals(lanPath, lanUrl.encodedPath());
+            Request signed = ApolloRouteStore.buildSignedRequest(lanUrl, "GET", new byte[0], identity, true);
+            // Send the already signed path to the local Go API without dialing documentation addresses.
+            Request lanReq = signed.newBuilder().url(lanUrl.newBuilder().scheme("http")
+                    .host("127.0.0.1").port(httpPort).build()).build();
             try (okhttp3.Response r = http.newCall(lanReq).execute()) {
                 assertEquals("Go server rejected Java signed GET /lan", 200, r.code());
                 JSONObject lanJson = new JSONObject(r.body().string());
@@ -439,7 +465,6 @@ public class ApolloRouteStoreTest {
         } finally {
             serverProc.destroyForcibly();
             serverProc.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
-            deleteRecursively(tmpData);
         }
     }
 

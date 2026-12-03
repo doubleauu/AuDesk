@@ -2,6 +2,12 @@ package core
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +19,7 @@ import (
 	"time"
 
 	hostwg "audesk/host/wg"
+	"audesk/protocol"
 	"audesk/server/api"
 	"audesk/server/gost"
 	"audesk/server/store"
@@ -34,6 +41,86 @@ func TestSandboxRejectsServiceDataPath(t *testing.T) {
 	if agent, err := NewAgent(AgentOptions{ConfigPath: path, SandboxMode: true}); err == nil {
 		agent.Stop()
 		t.Fatal("sandbox accepted the service data directory")
+	}
+}
+
+func TestAgentEnrollAndPairWithIPHTTPS(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		IPAddresses: []net.IP{net.ParseIP("203.0.113.10"), net.ParseIP("2001:db8::1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	const token = "test-only-local-enroll-token"
+	for _, origin := range []string{
+		"https://203.0.113.10", "https://203.0.113.10:8443",
+		"https://[2001:db8::1]", "https://[2001:db8::1]:8443",
+	} {
+		t.Run(origin, func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := store.Open(dir, token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			_, pubkey, err := hostwg.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			fwd, err := gost.New(gost.Config{Path: filepath.Join(dir, "gost.json"), BindIPv4: "127.0.0.1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := api.NewServer(api.Config{WGServerPublicKey: pubkey, RelayIPv4: "203.0.113.10"}, st, &serverwg.Memory{}, fwd)
+			server := httptest.NewUnstartedServer(handler)
+			server.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+			server.StartTLS()
+			defer server.Close()
+
+			agent, err := NewAgent(AgentOptions{ConfigPath: filepath.Join(dir, "host", "settings.json"), SandboxMode: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Prevent background LAN and tunnel workers while testing the TLS control-plane paths.
+			agent.Stop()
+			transport := agent.httpClient.Transport.(*http.Transport)
+			defer transport.CloseIdleConnections()
+			transport.TLSClientConfig = &tls.Config{RootCAs: roots}
+			wantAddress := strings.TrimPrefix(origin, "https://")
+			if !strings.HasSuffix(wantAddress, ":8443") {
+				wantAddress += ":443"
+			}
+			transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				if address != wantAddress {
+					t.Errorf("HTTPS dial address = %q, want %q", address, wantAddress)
+				}
+				return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+			}
+			cfg, err := agent.Enroll(t.Context(), " "+origin+"/ ", token, "Test-PC", strings.Repeat("ab", 32), 0)
+			if err != nil || cfg.ServerURL != origin || !cfg.Enrolled {
+				t.Fatalf("enrollment did not preserve the HTTPS origin: %v", err)
+			}
+			pairing, err := agent.CreatePairCode(t.Context(), 60)
+			if err != nil {
+				t.Fatal(err)
+			}
+			invite, err := protocol.ParsePairURI(pairing.PairURI)
+			if err != nil || invite.ServerURL != origin || invite.HostID != cfg.HostID {
+				t.Fatalf("pairing did not preserve the HTTPS origin: %v", err)
+			}
+		})
 	}
 }
 

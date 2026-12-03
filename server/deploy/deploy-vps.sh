@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-set -euo pipefail
-umask 077
-
 usage() {
   cat <<'EOF'
-Usage: deploy-vps.sh --https caddy --domain DOMAIN [options]
+Usage: deploy-vps.sh --https caddy [--domain DOMAIN_OR_IP | --public-url HTTPS_ORIGIN] [options]
        deploy-vps.sh --https proxy --public-url https://DOMAIN [options]
+  --domain DOMAIN_OR_IP      DNS name or public IPv4/IPv6 for Caddy (default: detected public IP)
+  --public-url HTTPS_ORIGIN  HTTPS origin with optional port; put IPv6 in brackets
+  --ip-https                 Require a Let's Encrypt shortlived public IP certificate
+  --https-port PORT          Caddy HTTPS port (default: URL port or 443)
   --server FILE              Linux audesk-server binary (default: ../../dist/audesk-server-linux-amd64)
   --server-sha256 HASH       SHA-256 (default: read FILE.sha256)
   --gost-archive FILE        Local GOST 3.x .tar.gz (requires --gost-sha256)
@@ -20,50 +21,97 @@ EOF
 }
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
+parse_args() {
+  while (($#)); do
+    case "$1" in
+      --show-token) show_token=1; shift ;;
+      --ip-https) ip_https=1; shift ;;
+      --https|--domain|--public-url|--https-port|--server|--server-sha256|--gost-archive|--gost-sha256|--ipv4|--ipv6|--bind-ipv6|--wg-cidr|--wg-port)
+        [[ $# -ge 2 && $2 != --* ]] || die "Missing value for $1"
+        case "$1" in
+          --https) https=$2 ;;
+          --domain) domain=$2 ;;
+          --public-url) public_url=$2 ;;
+          --https-port) https_port=$2 ;;
+          --server) server=$2 ;;
+          --server-sha256) server_sha=$2 ;;
+          --gost-archive) gost_archive=$2 ;;
+          --gost-sha256) gost_sha=$2 ;;
+          --ipv4) ipv4=$2 ;;
+          --ipv6) ipv6=$2 ;;
+          --bind-ipv6) bind_ipv6=$2 ;;
+          --wg-cidr) wg_cidr=$2 ;;
+          --wg-port) wg_port=$2 ;;
+        esac
+        shift 2 ;;
+      *) die "Unknown argument: $1" ;;
+    esac
+  done
+}
+
+caddy_version_supported() {
+  local version=${1%%[[:space:]]*} major minor patch suffix
+  [[ $version =~ ^v?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})([-+][0-9A-Za-z.+-]+)?$ ]] || return 1
+  major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]} suffix=${BASH_REMATCH[4]}
+  ((major > 2 || (major == 2 && (minor > 10 || (minor == 10 && patch > 0))))) ||
+    [[ $major == 2 && $minor == 10 && $patch == 0 && $suffix != -* ]]
+}
+
+ensure_caddy() {
+  local installed_version
+  if installed_version=$(caddy version 2>/dev/null) && caddy_version_supported "$installed_version"; then return; fi
+  ensure_packages gnupg
+  (
+    umask 022
+    caddy_repo=https://dl.cloudsmith.io/public/caddy/stable
+    curl --proto '=https' -fsSL "$caddy_repo/gpg.key" | gpg --batch --dearmor -o "$tmp/caddy.gpg"
+    curl --proto '=https' -fsSL "$caddy_repo/debian.deb.txt" -o "$tmp/caddy.list"
+    install -m 0644 "$tmp/caddy.gpg" /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    install -m 0644 "$tmp/caddy.list" /etc/apt/sources.list.d/caddy-stable.list
+    apt-get update
+    apt-get install -y --no-install-recommends caddy
+  )
+  installed_version=$(caddy version 2>/dev/null) && caddy_version_supported "$installed_version" ||
+    die 'Caddy v2.10.0 or newer is required.'
+}
+
+render_caddy_site() {
+  local origin=$1 address_kind=$2 port=$3
+  printf '%s {\n' "$origin"
+  if [[ $address_kind == ip || $port != 443 ]]; then
+    printf '\ttls {\n\t\tissuer acme {\n\t\t\tdir https://acme-v02.api.letsencrypt.org/directory\n'
+    if [[ $address_kind == ip ]]; then printf '\t\t\tprofile shortlived\n'; fi
+    if [[ $port != 443 ]]; then printf '\t\t\tdisable_tlsalpn_challenge\n'; fi
+    printf '\t\t}\n\t}\n'
+  fi
+  cat <<'EOF'
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Real-IP {remote_host}
+	}
+}
+EOF
+}
+
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
+set -euo pipefail
+umask 077
 [[ ${1:-} != -h && ${1:-} != --help ]] || { usage; exit 0; }
-https='' domain='' public_url='' ipv4=auto ipv6=auto bind_ipv6=''
+https='' domain='' public_url='' https_port='' ip_https=0 ipv4=auto ipv6=auto bind_ipv6=''
 wg_cidr=10.78.0.1/16 wg_port=51820 gost_archive='' gost_sha='' server_sha='' show_token=0
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 server="$script_dir/../../dist/audesk-server-linux-amd64"
-while (($#)); do
-  case "$1" in
-    --show-token) show_token=1; shift; continue ;;
-    --https|--domain|--public-url|--server|--server-sha256|--gost-archive|--gost-sha256|--ipv4|--ipv6|--bind-ipv6|--wg-cidr|--wg-port)
-      (($# >= 2)) || die "Missing value for $1"
-      case "$1" in
-        --https) https=$2 ;;
-        --domain) domain=$2 ;;
-        --public-url) public_url=$2 ;;
-        --server) server=$2 ;;
-        --server-sha256) server_sha=$2 ;;
-        --gost-archive) gost_archive=$2 ;;
-        --gost-sha256) gost_sha=$2 ;;
-        --ipv4) ipv4=$2 ;;
-        --ipv6) ipv6=$2 ;;
-        --bind-ipv6) bind_ipv6=$2 ;;
-        --wg-cidr) wg_cidr=$2 ;;
-        --wg-port) wg_port=$2 ;;
-      esac
-      shift 2 ;;
-    *) die "Unknown argument: $1" ;;
-  esac
-done
+parse_args "$@"
 
 if [[ -t 0 ]]; then
   if [[ -z $https ]]; then read -r -p 'HTTPS mode (caddy/proxy): ' https; fi
-  if [[ $https == caddy && -z $domain ]]; then read -r -p 'Public DNS name: ' domain; fi
+  if [[ $https == caddy && -z $domain && -z $public_url ]] && ((!ip_https)); then
+    read -r -p "DNS name or public IP (bracketed IPv6 also accepted). Leave blank for a detected IP and a Let's Encrypt shortlived certificate: " domain
+  fi
   if [[ $https == proxy && -z $public_url && -z $domain ]]; then
     read -r -p 'Public HTTPS origin: ' public_url
   fi
 fi
 [[ $https == proxy || $https == caddy ]] || { usage >&2; die 'Select an HTTPS mode.'; }
-domain_pattern='^([a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$'
-if [[ $https == caddy ]]; then
-  [[ $domain =~ $domain_pattern ]] || die 'Caddy requires a valid DNS name.'
-  [[ -z $public_url || $public_url == "https://$domain" ]] || die 'Public URL must match the Caddy domain.'
-fi
-if [[ -z $public_url ]]; then public_url="https://$domain"; fi
-[[ $public_url =~ ^https://[^[:space:]/?#@]+$ ]] || die 'Use an HTTPS origin without a path or credentials.'
 [[ $wg_port =~ ^[1-9][0-9]{0,4}$ ]] && ((wg_port <= 65535)) || die 'Invalid WireGuard UDP port.'
 [[ $(id -u) == 0 ]] || die 'Run as root.'
 [[ $(uname -s) == Linux && -d /run/systemd/system ]] || die 'A running Linux systemd instance is required.'
@@ -102,44 +150,30 @@ ensure_packages() {
     (umask 022; apt-get update; apt-get install -y --no-upgrade --no-install-recommends "${missing[@]}")
   fi
 }
-ensure_packages wireguard-tools nftables curl ca-certificates iproute2 python3
-modprobe wireguard 2>/dev/null || [[ -d /sys/module/wireguard ]] || die 'Kernel WireGuard is unavailable.'
-
+ensure_packages curl ca-certificates python3
 if [[ $ipv4 == auto ]]; then ipv4=$(curl -4fsS --max-time 5 https://api64.ipify.org || true); fi
 if [[ $ipv6 == auto ]]; then ipv6=$(curl -6fsS --max-time 5 https://api64.ipify.org || true); fi
 if [[ $ipv4 == none ]]; then ipv4=''; fi
 if [[ $ipv6 == none ]]; then ipv6=''; fi
 if [[ -z $bind_ipv6 ]]; then bind_ipv6=$ipv6; fi
-read -r wg_ip wg_subnet < <(python3 - "$wg_cidr" "$ipv4" "$ipv6" "$bind_ipv6" "$public_url" <<'PY'
-import ipaddress
-import sys
-from urllib.parse import urlsplit
-try:
-    gateway = ipaddress.IPv4Interface(sys.argv[1])
-    if gateway.network.prefixlen > 29 or not gateway.ip.is_private or gateway.ip != gateway.network.network_address + 1:
-        raise ValueError("WireGuard gateway must be the first usable address of a private IPv4 subnet (/29 or larger)")
-    if not (sys.argv[2] or sys.argv[3]):
-        raise ValueError("Configure at least one public IP address")
-    for raw, family in zip(sys.argv[2:5], (4, 6, 6)):
-        if raw:
-            ip = ipaddress.ip_address(raw)
-            if ip.version != family or ip.is_unspecified or ip.is_multicast or '%' in raw:
-                raise ValueError("Invalid relay IP address")
-    origin = urlsplit(sys.argv[5])
-    if not origin.hostname or origin.username or origin.password or (origin.port is not None and origin.port == 0):
-        raise ValueError("Invalid public HTTPS origin")
-    print(gateway.ip, gateway.network)
-except ValueError as exc:
-    print(exc, file=sys.stderr)
-    sys.exit(1)
-PY
-) || die 'Network configuration validation failed.'
+network=$(python3 "$script_dir/network.py" "$wg_cidr" "$ipv4" "$ipv6" "$bind_ipv6" \
+  "$https" "$domain" "$public_url" "$https_port" "$ip_https" "$wg_port") || die 'Network configuration validation failed.'
+read -r wg_ip wg_subnet public_url address_kind https_port <<< "$network"
+ensure_packages wireguard-tools nftables iproute2
+modprobe wireguard 2>/dev/null || [[ -d /sys/module/wireguard ]] || die 'Kernel WireGuard is unavailable.'
+
 if [[ -n $ipv6 ]]; then
   ip -6 -o addr show | python3 -c '
 import ipaddress, sys
 target = ipaddress.IPv6Address(sys.argv[1])
 sys.exit(not any(ipaddress.IPv6Interface(line.split()[3]).ip == target for line in sys.stdin))
 ' "$bind_ipv6" || die 'Set --bind-ipv6 to the corresponding IPv6 address assigned to this VPS.'
+fi
+
+public_http3=false
+if [[ $https == caddy ]]; then
+  ensure_caddy
+  public_http3=true
 fi
 
 if [[ -z $gost_archive ]]; then
@@ -210,6 +244,7 @@ AUDESK_GOST_API_PASSWORD=$gost_pass
 AUDESK_HTTP_ADDR=127.0.0.1:8080
 AUDESK_DATA_DIR=/var/lib/audesk
 AUDESK_PUBLIC_URL=$public_url
+AUDESK_PUBLIC_HTTP3=$public_http3
 AUDESK_RELAY_IPV4=$ipv4
 AUDESK_RELAY_IPV6=$ipv6
 AUDESK_GOST_BIND_IPV6=$bind_ipv6
@@ -360,29 +395,8 @@ done
 
 caddy_site=/etc/caddy/audesk.d/control-plane.caddy
 if [[ $https == caddy ]]; then
-  if ! dpkg-query -W -f='${Status}' caddy 2>/dev/null | grep -qx 'install ok installed'; then
-    (umask 022; apt-get update)
-    if ! apt-cache show caddy >/dev/null 2>&1; then
-      ensure_packages gnupg
-      (
-        umask 022
-        caddy_repo=https://dl.cloudsmith.io/public/caddy/stable
-        curl -fsSL "$caddy_repo/gpg.key" | gpg --batch --dearmor -o "$tmp/caddy.gpg"
-        curl -fsSL "$caddy_repo/debian.deb.txt" -o "$tmp/caddy.list"
-        install -m 0644 "$tmp/caddy.gpg" /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-        install -m 0644 "$tmp/caddy.list" /etc/apt/sources.list.d/caddy-stable.list
-      )
-    fi
-    ensure_packages caddy
-  fi
   install -d -m 0755 /etc/caddy/audesk.d
-  cat > "$tmp/site" <<EOF
-$domain {
-  reverse_proxy 127.0.0.1:8080 {
-    header_up X-Real-IP {remote_host}
-  }
-}
-EOF
+  render_caddy_site "$public_url" "$address_kind" "$https_port" > "$tmp/site"
   caddy_config=/etc/caddy/Caddyfile
   cp -p "$caddy_config" "$tmp/Caddyfile.old"
   if [[ -f $caddy_site ]]; then cp -p "$caddy_site" "$tmp/site.old"; fi
@@ -423,9 +437,14 @@ EOF
 fi
 printf '\nControl plane: %s\nEnrollment token: sudo cat /var/lib/audesk/enroll-token.txt\n' "$public_url"
 if ((show_token)); then cat /var/lib/audesk/enroll-token.txt; fi
-printf 'Cloud ingress: UDP %s for WireGuard and TCP 443 for HTTPS' "$wg_port"
-if [[ $https == caddy ]]; then printf ' plus TCP 80 for ACME'; fi
-printf '.\nOpen these Apollo ports per registered slot (actual set is listed below):\n'
+printf 'Cloud ingress: UDP %s for WireGuard and TCP %s for HTTPS.\n' "$wg_port" "$https_port"
+if [[ $https == caddy ]]; then
+  printf 'Keep public TCP 80 reachable for ACME HTTP-01 issuance and renewal.\n'
+  if [[ $address_kind == ip ]]; then
+    printf "Let's Encrypt shortlived IP certificates last about six days; Caddy renews them automatically.\n"
+  fi
+fi
+printf 'Open these Apollo ports per registered slot (actual set is listed below):\n'
 printf '  TCP 47984/47989/48010 + slot*100; UDP 47998/47999/48000 + slot*100.\n'
 printf '  Keep TCP/UDP 47990 closed. Use the registered HTTP base for custom-port hosts.\n'
 python3 - /var/lib/audesk/gost.json <<'PY'

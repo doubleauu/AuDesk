@@ -103,6 +103,39 @@ func TestValidateHTTPSURLStrictOrigin(t *testing.T) {
 	}
 }
 
+func TestIPHTTPSPairURI(t *testing.T) {
+	for _, origin := range []string{
+		"https://203.0.113.10", "https://203.0.113.10:8443",
+		"https://[2001:db8::1]", "https://[2001:db8::1]:8443",
+	} {
+		t.Run(origin, func(t *testing.T) {
+			raw := " " + origin + "/ "
+			if clean, err := ValidateHTTPSURL(raw); err != nil || clean != origin {
+				t.Fatalf("ValidateHTTPSURL = %q, %v", clean, err)
+			}
+			encoded, err := FormatPairURI(PairURI{
+				ServerURL: raw, HostID: "0123456789abcdef", HostName: "Test Host",
+				ApolloCertSHA256: strings.Repeat("ab", 32), PairCode: strings.Repeat("X", 32),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			parsed, err := ParsePairURI(encoded)
+			if err != nil || parsed.ServerURL != origin {
+				t.Fatalf("PairURI server = %q, %v", parsed.ServerURL, err)
+			}
+		})
+	}
+	for _, invalid := range []string{
+		"https://2001:db8::1", "https://[203.0.113.10]", "https://[2001:db8::1%25zone]",
+		"https://203.0.113.10:0", "https://[2001:db8::1]:65536", "https://[2001:db8::1]:",
+	} {
+		if _, err := ValidateHTTPSURL(invalid); err == nil {
+			t.Errorf("accepted malformed origin %q", invalid)
+		}
+	}
+}
+
 func TestPairURIRoundTrip(t *testing.T) {
 	code, _ := RandomToken(32)
 	in := PairURI{

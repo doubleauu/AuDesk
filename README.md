@@ -10,19 +10,35 @@ AuDesk is a self-hosted remote control suite for Apollo. Android uses native Apo
 
 Use the native deployment script on Debian 11/12/13 or Ubuntu 20.04/22.04/24.04. It installs kernel WireGuard, a dedicated nftables table, GOST, and the AuDesk control plane. Upgrades preserve the WireGuard key, enrollment token, and `state.json`.
 
-将 `server/deploy/`、Linux 服务端二进制及其 SHA-256 文件复制到计划部署的 VPS。Caddy 模式要求域名已指向 VPS。已有 HTTPS 反代的环境用 proxy 模式，脚本会打印反代片段。
+将 `server/deploy/`、Linux 服务端二进制及其 SHA-256 文件复制到计划部署的 VPS。Caddy 支持指向 VPS 的 DNS 域名和公网 IP。已有 Nginx/OpenResty HTTPS 反代的环境可用 proxy 模式，脚本会打印反代片段。
 
-Copy `server/deploy/`, the Linux server binary, and its SHA-256 file to the intended VPS. Point the DNS name to the VPS before installing in Caddy mode. Use proxy mode with an existing HTTPS reverse proxy. The script prints the proxy configuration.
+Copy `server/deploy/`, the Linux server binary, and its SHA-256 file to the intended VPS. Caddy supports a DNS name pointing to the VPS or a public IP address. For an existing Nginx/OpenResty HTTPS reverse proxy, use proxy mode to print the proxy configuration.
 
 ```bash
 sudo bash deploy-vps.sh --server ./audesk-server-linux-amd64 --https caddy --domain audesk.example.com
 sudo bash deploy-vps.sh --server ./audesk-server-linux-amd64 --https proxy --public-url https://audesk.example.com
 ```
 
+### 无域名纯 IP 自动 HTTPS / Automatic HTTPS without a domain
+
+Caddy 通过 Let's Encrypt 的 `shortlived` 配置签发公网 IPv4 或 IPv6 证书，有效期约六天，由 Caddy 自动续期。脚本会在 Caddy 缺失或版本低于 2.10.0 时，通过官方稳定源安装或升级并再次检查版本。省略目标时优先选择探测到的公网 IPv4，未探测到可用 IPv4 时改用公网 IPv6。也可通过 `--domain <公网IP>` 或 `--public-url <HTTPS origin>` 指定地址。`--ip-https` 要求使用 IP 证书。
+
+Caddy uses Let's Encrypt's `shortlived` profile to issue and automatically renew public IPv4 or IPv6 certificates, which are valid for about six days. The script uses the official stable repository to install or upgrade Caddy when it is missing or older than 2.10.0, then checks the version again. Omit the target to prefer detected public IPv4 and fall back to public IPv6, or select an IP with `--domain` or `--public-url`. The `--ip-https` flag requires an IP certificate.
+
+```bash
+sudo bash deploy-vps.sh --server ./audesk-server-linux-amd64 --https caddy --ip-https
+sudo bash deploy-vps.sh --server ./audesk-server-linux-amd64 --https caddy --domain 203.0.113.10 --https-port 8443
+sudo bash deploy-vps.sh --server ./audesk-server-linux-amd64 --https caddy --public-url 'https://[2001:db8::1]:8443'
+```
+
+显式地址是文档示例，部署时请替换为 VPS 的实际公网单播地址。IPv6 在 URL 和二维码中使用方括号。HTTPS 默认使用 TCP 443，使用其他端口时，Windows 注册地址和 Android 配对链接都携带该端口。Caddy 在非默认 HTTPS 端口下使用 TCP 80 上的 HTTP-01。若 VPS 通过 NAT 接收公网流量，Caddy 需要用 `default_sni` 指定该公网 IP，以便向不发送 SNI 的 IP 客户端返回对应证书。
+
+The explicit IPs above are documentation addresses. Replace them with your VPS's real public unicast address. Use brackets around IPv6 in URLs and QR invites. HTTPS defaults to TCP 443. Include a custom port in the Windows enrollment address and Android pair invite. Caddy uses HTTP-01 on TCP 80 when HTTPS uses a custom port. For a VPS receiving traffic through NAT, configure Caddy's `default_sni` with the public IP so clients connecting by IP without SNI receive the correct certificate. [Caddy TLS options](https://caddyserver.com/docs/caddyfile/options#default-sni) · [Let's Encrypt IP certificates](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability)
+
 - 公网地址可用 `--ipv4`、`--ipv6` 覆盖，`none` 表示关闭该地址族。若对外 IPv6 与本机监听地址不同，另设 `--bind-ipv6`。GOST 支持指定已校验的离线压缩包 `--gost-archive FILE --gost-sha256 HASH`。
 - Override public addresses with `--ipv4` and `--ipv6`. Use `none` to disable an address family. Use `--bind-ipv6` when the local listener address differs from the advertised IPv6 address. Supply a verified local GOST archive with `--gost-archive FILE --gost-sha256 HASH`.
-- 控制面只监听 `127.0.0.1:8080`。GOST 管理 API 监听 `127.0.0.1:18080`。云安全组开放 HTTPS、WireGuard UDP 51820，以及已注册槽位的 Apollo 端口。Caddy 签发证书需允许 TCP 80。
-- The control plane listens on loopback TCP 8080. The GOST Admin API listens on loopback TCP 18080. Open HTTPS, WireGuard UDP 51820, and the Apollo ports for the registered slots in the cloud firewall. Caddy certificate issuance also needs TCP 80.
+- 控制面和 GOST 管理 API 分别监听回环 TCP 8080 和 18080。云安全组开放 HTTPS TCP 443 或自定义端口、WireGuard UDP 51820 或 `--wg-port`，以及每个已注册槽位的六个 Apollo 端口。域名和纯 IP 的 Caddy 模式均需长期放行公网 TCP 80，供 ACME HTTP-01 签发与续期。
+- The control plane and GOST Admin API listen on loopback TCP 8080 and 18080, respectively. Allow TCP 443 or the custom HTTPS port, UDP 51820 or `--wg-port` for WireGuard, and six Apollo ports per registered slot. Keep public TCP 80 reachable in both Caddy modes for ACME HTTP-01 issuance and renewal.
 - 注册令牌查看命令为 `sudo cat /var/lib/audesk/enroll-token.txt`。卸载执行 `sudo bash uninstall-vps.sh`，需要同时清理注册数据和密钥时加 `--purge`。
 - Read the enrollment token with `sudo cat /var/lib/audesk/enroll-token.txt`. Run `sudo bash uninstall-vps.sh` to remove the deployment. Add `--purge` to also remove enrollment state and keys.
 
@@ -72,6 +88,8 @@ Revoking a device removes its AuDesk control-plane authorization. Remove the dev
 
 - Go 项目在仓库根目录运行 `go vet ./...` 和 `go test -race -count=1 ./...`。Linux AMD64 入口为 `./server/cmd/audesk-server`，Windows AMD64 两个入口为 `./host/cmd/audesk-host-service` 和 `./host/cmd/audesk-hook`。
 - Run `go vet ./...` and `go test -race -count=1 ./...` at the repository root. Build `./server/cmd/audesk-server` for Linux AMD64 and the two host commands for Windows AMD64.
+- 在本地执行 `bash server/deploy/test-vps.sh` 检查部署参数、站点生成和卸载清理。可用 `CADDY` 环境变量指向本地 Caddy 2.10.0 或更高版本，额外执行配置校验。
+- Run `bash server/deploy/test-vps.sh` locally for deployment arguments, site generation, and uninstall cleanup. Set `CADDY` to a local Caddy 2.10.0 or newer binary to validate the generated configurations.
 - `host/ui` 是独立 Go 模块，运行 `go vet ./...`、`go test -count=1 ./...` 和 `wails build -platform windows/amd64 -s -o audesk-host-ui.exe`。
 - `host/ui` is a separate Go module. Run its vet and tests, then build the tray UI with Wails.
 - 在仓库根目录运行 `.\client-android\scripts\build-generic-apk.ps1`。脚本执行全量单测，构建签名 ARM64 APK，并验证清单、签名、原生库和 DEX 路由类。
