@@ -67,6 +67,20 @@ func PublicKey(privateKey string) (string, error) {
 	return base64.StdEncoding.EncodeToString(pub), nil
 }
 
+func ParseEndpoint(raw string) (netip.AddrPort, error) {
+	endpoint, err := netip.ParseAddrPort(raw)
+	addr := endpoint.Addr()
+	if err != nil || endpoint.Port() == 0 || addr.Is4In6() || addr.Zone() != "" ||
+		(!addr.IsGlobalUnicast() && !addr.IsLoopback()) {
+		return netip.AddrPort{}, errors.New("invalid WireGuard endpoint")
+	}
+	return endpoint, nil
+}
+
+func ValidMTU(mtu int) bool {
+	return mtu >= 1280 && mtu <= 65535
+}
+
 func RenderConfig(cfg TunnelConfig) ([]byte, error) {
 	if _, err := PublicKey(cfg.PrivateKey); err != nil {
 		return nil, err
@@ -82,12 +96,11 @@ func RenderConfig(cfg TunnelConfig) ([]byte, error) {
 	if err != nil || !server.Is4() || !server.IsGlobalUnicast() || server == assigned.Addr() {
 		return nil, errors.New("invalid WireGuard server IP")
 	}
-	endpoint, err := netip.ParseAddrPort(cfg.Endpoint)
-	if err != nil || endpoint.Port() == 0 || !endpoint.Addr().IsGlobalUnicast() && !endpoint.Addr().IsLoopback() ||
-		endpoint.Addr().Zone() != "" {
-		return nil, errors.New("invalid WireGuard endpoint")
+	endpoint, err := ParseEndpoint(cfg.Endpoint)
+	if err != nil {
+		return nil, err
 	}
-	if cfg.MTU != protocol.DefaultWGMTU {
+	if !ValidMTU(cfg.MTU) {
 		return nil, errors.New("unsupported WireGuard MTU")
 	}
 	return fmt.Appendf(nil, "[Interface]\nPrivateKey = %s\nAddress = %s\nMTU = %d\n\n[Peer]\nPublicKey = %s\nEndpoint = %s\nAllowedIPs = %s/32\nPersistentKeepalive = 25\n",

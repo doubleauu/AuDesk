@@ -136,6 +136,12 @@ func (s *Server) handleHostStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	last := stats[host.WGPublicKey]
 	response := protocol.HostStatusResponse{}
+	if host.WGIP != "" {
+		assignment := s.enrollResponse(host, "")
+		response.WGEndpointIPv4, response.WGEndpointIPv6 = assignment.WGEndpointIPv4, assignment.WGEndpointIPv6
+		response.RelayIPv4, response.RelayIPv6 = assignment.RelayIPv4, assignment.RelayIPv6
+		response.RelayPortOffset, response.WGMTU = assignment.RelayPortOffset, assignment.WGMTU
+	}
 	if !last.IsZero() {
 		response.WGLatestHandshake = last.Unix()
 		response.WGConnected = s.nowFunc().Sub(last) < 3*time.Minute

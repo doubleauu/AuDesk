@@ -7,8 +7,13 @@
   let appliedCfgVersion = -1;
   let settingsDirty = false;
   let enrollDirty = false;
+  let familyDirty = false;
+  let familyHostID = '';
+  let wgBusy = false;
   let enrollmentBusy = false;
   let enrollmentEpoch = 0;
+  let dashboardRequest = 0;
+  let dashboardApplied = 0;
 
   const $ = (id) => document.getElementById(id);
 
@@ -51,9 +56,11 @@
   async function refreshDashboard() {
     if (!api()) return;
     const epoch = enrollmentEpoch;
+    const request = ++dashboardRequest;
     try {
       const dash = await api().GetDashboard();
-      if (epoch !== enrollmentEpoch) return;
+      if (epoch !== enrollmentEpoch || request <= dashboardApplied) return;
+      dashboardApplied = request;
       currentDash = dash;
       renderDashboard(dash);
     } catch (e) {
@@ -140,7 +147,7 @@
       ? `${formatBytes(wg.rx_bytes)} / ${formatBytes(wg.tx_bytes)}` : '--';
     $('valRelayV6').textContent = cfg.relay_ipv6 || '--';
     $('valRelayV4').textContent = cfg.relay_ipv4 || '--';
-    $('valRelayOffset').textContent = cfg.wg_assigned_ip ? '+' + cfg.relay_port_offset : '--';
+    $('valRelayOffset').textContent = cfg.wg_assigned_ip ? '+' + (cfg.relay_port_offset ?? 0) : '--';
     $('valWGError').textContent = wg.error || '';
     $('btnWGReconnect').disabled = !dash.service_connected || !cfg.wg_assigned_ip || wgBusy;
     $('btnUnenroll').disabled = !dash.service_connected || !cfg.enrolled || enrollmentBusy;
@@ -148,8 +155,20 @@
     $('btnGenQR').disabled = !dash.service_connected || !cfg.enrolled || enrollmentBusy;
     $('inEnrollToken').required = !cfg.enrolled;
     const family = $('selWGFamily');
-    family.options[1].disabled = !cfg.wg_endpoint_ipv6;
-    family.options[2].disabled = !cfg.wg_endpoint_ipv4;
+    const endpoints = { ipv6: cfg.wg_endpoint_ipv6, ipv4: cfg.wg_endpoint_ipv4 };
+    for (const option of family.options) {
+      if (option.value in endpoints) option.disabled = !endpoints[option.value];
+    }
+    const hostID = cfg.host_id || '';
+    if (familyHostID !== hostID || (family.value in endpoints && !endpoints[family.value])) {
+      familyDirty = false;
+    }
+    familyHostID = hostID;
+    if (!familyDirty) {
+      const saved = cfg.wg_endpoint_family || 'auto';
+      family.value = saved in endpoints && !endpoints[saved] ? 'auto' : saved;
+    }
+    family.disabled = wgBusy;
 
     // Dynamically sync WLAN dropdown options (both additions and removals, #40)
     const sel = $('selWlanAlias');
@@ -178,7 +197,6 @@
       if (!cfg.apollo_cert_sha256 && apollo.cert_sha256) $('inApolloCert').value = apollo.cert_sha256;
     }
     if (cfgVer !== appliedCfgVersion) {
-      family.value = cfg.wg_endpoint_family || 'auto';
       if (!enrollDirty) {
         if (cfg.server_url) $('inServerURL').value = cfg.server_url;
         if (cfg.host_name) $('inHostName').value = cfg.host_name;
@@ -300,22 +318,27 @@
   $('btnOpenApolloWeb').addEventListener('click', openWeb);
   $('btnOpenApolloWeb2').addEventListener('click', openWeb);
 
-  let wgBusy = false;
   function formatBytes(bytes = 0) {
     if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(2) + ' GiB';
     if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MiB';
     if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KiB';
     return bytes + ' B';
   }
+  $('selWGFamily').addEventListener('change', () => { familyDirty = true; });
   $('btnWGReconnect').addEventListener('click', async () => {
+    const family = $('selWGFamily');
     wgBusy = true;
+    family.disabled = true;
     $('btnWGReconnect').disabled = true;
     try {
-      await api().ReconnectWireGuard($('selWGFamily').value);
+      await api().ReconnectWireGuard(family.value);
+      familyDirty = false;
+      dashboardApplied = dashboardRequest;
     } catch (err) {
       showToast(String(err), true);
     } finally {
       wgBusy = false;
+      family.disabled = false;
       await refreshDashboard();
     }
   });

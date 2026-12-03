@@ -23,14 +23,15 @@ func (c HostConfig) tunnelConfig(family string) wg.TunnelConfig {
 	}
 }
 
-func (a *Agent) applyTunnel(cfg HostConfig, family string) error {
-	if err := a.tunnel.EnsureTunnel(cfg.tunnelConfig(family)); err != nil {
+func (a *Agent) applyTunnel(cfg wg.TunnelConfig, apolloHTTPPort int) error {
+	if err := a.tunnel.EnsureTunnel(cfg); err != nil {
 		return err
 	}
-	return a.tunnel.EnsureFirewall(cfg.WGServerIP, cfg.ApolloHTTPPort)
+	return a.tunnel.EnsureFirewall(cfg.ServerIP, apolloHTTPPort)
 }
 
 func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
+	now := time.Now()
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	family := cfg.WGEndpointFamily
@@ -40,13 +41,13 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 			family = "ipv6"
 		}
 	}
-	selectedAt := time.Now()
+	selectedAt := now
 	lastTick := selectedAt
 	lastHealth := time.Time{}
 	serverOnline := false
 	remote := protocol.HostStatusResponse{}
+	var applied wg.TunnelConfig
 	for {
-		now := time.Now()
 		gap := now.Round(0).Sub(lastTick.Round(0))
 		if gap > 30*time.Second || gap < 0 {
 			selectedAt = now
@@ -59,7 +60,16 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 			status.Error = "Register again with the upgraded control plane to activate WireGuard"
 		} else {
 			a.tunnelMu.Lock()
-			err := a.applyTunnel(cfg, family)
+			desired := cfg.tunnelConfig(family)
+			// A refreshed endpoint or MTU takes effect on recovery or an explicit reconnect.
+			if applied.Endpoint != "" && applied != desired && a.tunnel.Status().Connected {
+				desired = applied
+			}
+			err := a.tunnel.EnsureTunnel(desired)
+			if err == nil {
+				applied = desired
+				err = a.tunnel.EnsureFirewall(cfg.WGServerIP, cfg.ApolloHTTPPort)
+			}
 			status = a.tunnel.Status()
 			if err != nil {
 				status.Error = SanitizeLogMessage(err.Error())
@@ -76,16 +86,8 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 			healthCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 			rtt, err := a.ProbeServerHealth(healthCtx)
 			cancel()
-			lastHealth = time.Now()
+			lastHealth = now
 			serverOnline = err == nil
-			if switchDue && serverOnline {
-				if family == "ipv4" {
-					family = "ipv6"
-				} else {
-					family = "ipv4"
-				}
-				selectedAt = lastHealth
-			}
 			a.mu.Lock()
 			a.serverOnline, a.serverErr, a.serverRTTMs = err == nil, "", rtt
 			if err != nil {
@@ -94,8 +96,28 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 			a.mu.Unlock()
 			statusCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 			remote = protocol.HostStatusResponse{}
-			_ = a.doJSON(statusCtx, a.httpClient, "GET", cfg.ServerURL+"/api/v2/hosts/"+cfg.HostID+"/status", cfg.HostToken, nil, &remote)
+			err = a.doJSON(statusCtx, a.httpClient, "GET", cfg.ServerURL+"/api/v2/hosts/"+cfg.HostID+"/status", cfg.HostToken, nil, &remote)
 			cancel()
+			if err == nil {
+				cfg = a.syncEndpoints(ctx, cfg, remote)
+			} else {
+				remote = protocol.HostStatusResponse{}
+			}
+			switch {
+			case cfg.tunnelConfig(family).Endpoint == "":
+				family = "ipv4"
+				if cfg.WGEndpointIPv4 == "" {
+					family = "ipv6"
+				}
+				selectedAt = time.Now()
+			case switchDue && serverOnline && cfg.WGEndpointIPv4 != "" && cfg.WGEndpointIPv6 != "":
+				if family == "ipv4" {
+					family = "ipv6"
+				} else {
+					family = "ipv4"
+				}
+				selectedAt = time.Now()
+			}
 		}
 		a.mu.Lock()
 		a.tunnelStatus, a.serverWG = status, remote
@@ -103,9 +125,69 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case now = <-ticker.C:
 		}
 	}
+}
+
+func (a *Agent) syncEndpoints(ctx context.Context, cfg HostConfig, remote protocol.HostStatusResponse) HostConfig {
+	if remote.WGEndpointIPv4 == "" && remote.WGEndpointIPv6 == "" {
+		return cfg // Older servers return handshake status only.
+	}
+	if err := validateEndpoints(remote.WGEndpointIPv4, remote.WGEndpointIPv6); err != nil {
+		a.logs.Warn("config", "%s", err)
+		return cfg
+	}
+	for i, raw := range []string{remote.RelayIPv4, remote.RelayIPv6} {
+		if raw == "" {
+			continue
+		}
+		ip, err := netip.ParseAddr(raw)
+		if err != nil || ip.Is4() != (i == 0) || ip.Is4In6() || ip.Zone() != "" {
+			a.logs.Warn("config", "Server returned an invalid relay address")
+			return cfg
+		}
+	}
+	if remote.RelayPortOffset < 0 || remote.RelayPortOffset%protocol.PortSlotStride != 0 ||
+		(remote.WGMTU != 0 && !wg.ValidMTU(remote.WGMTU)) {
+		a.logs.Warn("config", "Server returned an invalid relay port offset or WireGuard MTU")
+		return cfg
+	}
+	// Foreground config changes can hold cfgWriteMu while waiting for this worker to stop.
+	if !a.cfgWriteMu.TryLock() {
+		return cfg
+	}
+	defer a.cfgWriteMu.Unlock()
+	latest := a.Config()
+	if ctx.Err() != nil || !latest.IsEnrolled() || latest.HostID != cfg.HostID {
+		return cfg
+	}
+	if _, err := protocol.RelayPorts(latest.ApolloHTTPPort, remote.RelayPortOffset/protocol.PortSlotStride); err != nil {
+		a.logs.Warn("config", "Server returned an invalid relay port assignment")
+		return cfg
+	}
+
+	next := latest
+	next.WGEndpointIPv4, next.WGEndpointIPv6 = remote.WGEndpointIPv4, remote.WGEndpointIPv6
+	next.RelayIPv4, next.RelayIPv6, next.RelayPortOffset = remote.RelayIPv4, remote.RelayIPv6, remote.RelayPortOffset
+	if remote.WGMTU > 0 {
+		next.WGMTU = remote.WGMTU
+	}
+	if next.tunnelConfig(next.WGEndpointFamily).Endpoint == "" {
+		next.WGEndpointFamily = "auto"
+	}
+	if next == latest {
+		return latest
+	}
+	if err := SaveConfig(a.opts.ConfigPath, next); err != nil {
+		a.logs.Warn("config", "Could not persist refreshed WireGuard endpoints: %v", err)
+		return cfg
+	}
+	a.mu.Lock()
+	a.cfg = next
+	a.cfgVersion++
+	a.mu.Unlock()
+	return next
 }
 
 func (a *Agent) Reconnect(family string) (PublicConfig, error) {
@@ -131,21 +213,21 @@ func (a *Agent) Reconnect(family string) (PublicConfig, error) {
 	defer a.tunnelMu.Unlock()
 	// EnsureTunnel handles endpoint switches without removing the previous config on failure.
 	// Retrying the current endpoint explicitly re-creates only the dedicated AuDesk service.
-	previousFamily := cfg.WGEndpointFamily
-	previousEndpoint := a.tunnel.Status().Endpoint
-	if previousFamily == "auto" && previousEndpoint == cfg.WGEndpointIPv6 && previousEndpoint != "" {
-		previousFamily = "ipv6"
+	previous := cfg.tunnelConfig(cfg.WGEndpointFamily)
+	if endpoint, err := wg.ParseEndpoint(a.tunnel.Status().Endpoint); err == nil {
+		previous.Endpoint = endpoint.String()
 	}
-	if candidate.tunnelConfig(family).Endpoint == cfg.tunnelConfig(previousFamily).Endpoint {
+	target := candidate.tunnelConfig(family)
+	if endpoint, err := wg.ParseEndpoint(target.Endpoint); err == nil && endpoint.String() == previous.Endpoint {
 		if err := a.tunnel.RemoveTunnel(); err != nil {
 			return PublicConfig{}, err
 		}
 	}
-	if err := a.applyTunnel(candidate, family); err != nil {
-		return PublicConfig{}, errors.Join(err, a.applyTunnel(cfg, previousFamily))
+	if err := a.applyTunnel(target, candidate.ApolloHTTPPort); err != nil {
+		return PublicConfig{}, errors.Join(err, a.applyTunnel(previous, cfg.ApolloHTTPPort))
 	}
 	if err := SaveConfig(a.opts.ConfigPath, candidate); err != nil {
-		return PublicConfig{}, errors.Join(err, a.applyTunnel(cfg, previousFamily))
+		return PublicConfig{}, errors.Join(err, a.applyTunnel(previous, cfg.ApolloHTTPPort))
 	}
 	a.setConfig(candidate)
 	return candidate.Public(), nil
@@ -213,15 +295,19 @@ func validateAssignment(resp protocol.EnrollHostResponse, expectedPort int) erro
 		server != subnet.Masked().Addr().Next() || server == host.Addr() {
 		return errors.New("server returned invalid WireGuard assignment")
 	}
-	if resp.WGEndpointIPv4 == "" && resp.WGEndpointIPv6 == "" {
+	return validateEndpoints(resp.WGEndpointIPv4, resp.WGEndpointIPv6)
+}
+
+func validateEndpoints(ipv4, ipv6 string) error {
+	if ipv4 == "" && ipv6 == "" {
 		return errors.New("server returned no WireGuard endpoints")
 	}
-	for i, raw := range []string{resp.WGEndpointIPv4, resp.WGEndpointIPv6} {
+	for i, raw := range []string{ipv4, ipv6} {
 		if raw == "" {
 			continue
 		}
-		ep, err := netip.ParseAddrPort(raw)
-		if err != nil || ep.Addr().Is4() != (i == 0) || ep.Addr().Is4In6() || ep.Port() == 0 {
+		ep, err := wg.ParseEndpoint(raw)
+		if err != nil || ep.Addr().Is4() != (i == 0) {
 			return errors.New("server returned an invalid WireGuard endpoint family")
 		}
 	}

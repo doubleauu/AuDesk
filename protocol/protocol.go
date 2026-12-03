@@ -258,6 +258,12 @@ func SanitizeLabel(s string, maxLen int) (string, error) {
 }
 
 type HostStatusResponse struct {
-	WGLatestHandshake int64 `json:"wg_latest_handshake"`
-	WGConnected       bool  `json:"wg_connected"`
+	WGLatestHandshake int64  `json:"wg_latest_handshake"`
+	WGConnected       bool   `json:"wg_connected"`
+	WGEndpointIPv4    string `json:"wg_endpoint_ipv4,omitempty"`
+	WGEndpointIPv6    string `json:"wg_endpoint_ipv6,omitempty"`
+	RelayIPv4         string `json:"relay_ipv4,omitempty"`
+	RelayIPv6         string `json:"relay_ipv6,omitempty"`
+	RelayPortOffset   int    `json:"relay_port_offset,omitempty"`
+	WGMTU             int    `json:"wg_mtu,omitempty"`
 }

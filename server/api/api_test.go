@@ -28,6 +28,57 @@ import (
 	"audesk/server/store"
 )
 
+func TestHostStatusReflectsIPv6EnabledAfterEnrollment(t *testing.T) {
+	dir := t.TempDir()
+	const enrollmentToken = "test-only-local-enroll-token"
+	st, err := store.Open(dir, enrollmentToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	forward, err := gost.New(gost.Config{Path: filepath.Join(dir, "gost.json"), BindIPv4: "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := Config{RelayIPv4: "203.0.113.2", WGServerPublicKey: wgKey("s"), WGPort: 3479}
+	tunnel := new(wg.Memory)
+	v4 := httptest.NewServer(NewServer(config, st, tunnel, forward))
+	defer v4.Close()
+	var enrolled protocol.EnrollHostResponse
+	for _, key := range []string{"a", "b"} {
+		request := protocol.EnrollHostRequest{Name: "PC", ApolloCertSHA256: strings.Repeat("ab", 32), WGPublicKey: wgKey(key)}
+		if code := doHostJSON(t, v4.URL, "POST", "/api/v2/hosts/enroll", enrollmentToken, request, &enrolled); code != 200 {
+			t.Fatalf("enroll IPv4 host: HTTP %d", code)
+		}
+	}
+	if enrolled.WGEndpointIPv6 != "" || enrolled.RelayIPv6 != "" || enrolled.RelayPortOffset != protocol.PortSlotStride {
+		t.Fatal("expected a single-stack enrollment in a nonzero port slot")
+	}
+	config.RelayIPv6 = "2001:db8::2"
+	dualStack := httptest.NewServer(NewServer(config, st, tunnel, forward))
+	defer dualStack.Close()
+	var status protocol.HostStatusResponse
+	var response map[string]json.RawMessage
+	if code := doHostJSON(t, dualStack.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/status", enrolled.HostToken, nil, &response); code != 200 {
+		t.Fatalf("status: HTTP %d", code)
+	}
+	if len(response) != 8 {
+		t.Fatal("status did not return exactly the handshake and endpoint fields")
+	}
+	raw, err := json.Marshal(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.WGEndpointIPv4 != "203.0.113.2:3479" || status.WGEndpointIPv6 != "[2001:db8::2]:3479" ||
+		status.RelayIPv4 != config.RelayIPv4 || status.RelayIPv6 != config.RelayIPv6 ||
+		status.RelayPortOffset != protocol.PortSlotStride || status.WGMTU != protocol.DefaultWGMTU {
+		t.Fatalf("unexpected endpoint assignment: %+v", status)
+	}
+}
+
 func makeClientIdentity(t *testing.T) (*rsa.PrivateKey, string, string) {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
