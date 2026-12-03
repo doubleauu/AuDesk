@@ -48,9 +48,13 @@ func TestDirectMediaRoundTripAndTampering(t *testing.T) {
 	probe := bytes.Repeat([]byte{1}, mediaProbeLen)
 	payload := bytes.Repeat([]byte{0xb6}, maxGameDatagram)
 	before := GetForwardStats()
-	delivered := make(chan receivedMedia, 2)
+	type deliveredFrame struct {
+		port    uint16
+		payload []byte
+	}
+	delivered := make(chan deliveredFrame, 2)
 	defer host.attach(func(port uint16, data []byte) {
-		delivered <- receivedMedia{port, data}
+		delivered <- deliveredFrame{port, slices.Clone(data)}
 	})()
 	if err := client.Send(videoPort, payload); err != nil {
 		t.Fatal(err)
@@ -102,6 +106,81 @@ func TestDirectMediaRoundTripAndTampering(t *testing.T) {
 		after.DirectMediaAuthErrors-before.DirectMediaAuthErrors != 5 ||
 		after.DirectMediaReplayDropped-before.DirectMediaReplayDropped != 1 {
 		t.Fatalf("incorrect direct media counters: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestDirectMediaVideoBurst(t *testing.T) {
+	const count = 256
+	base := &mediaTestPacketConn{}
+	client, host := testMediaPair(t, base)
+	var payload [maxGameDatagram]byte
+	for i := range count {
+		binary.BigEndian.PutUint16(payload[:], uint16(i))
+		if err := client.Send(videoPort, payload[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := make(chan uint16, count)
+	detach := host.attach(func(port uint16, data []byte) {
+		seen <- binary.BigEndian.Uint16(data)
+	})
+	defer detach()
+	before := GetForwardStats()
+	for _, frame := range base.frames {
+		host.handleIncoming(frame)
+		clear(frame) // The UDP reader can reuse its scratch buffer immediately.
+	}
+	timeout := time.NewTimer(time.Second)
+	defer timeout.Stop()
+	for want := range count {
+		select {
+		case got := <-seen:
+			if got != uint16(want) {
+				t.Fatalf("received frame %d, want %d", got, want)
+			}
+		case <-timeout.C:
+			t.Fatalf("received %d of %d frames", want, count)
+		}
+	}
+	after := GetForwardStats()
+	if after.VideoQueueDropped != before.VideoQueueDropped || after.VideoStaleDropped != before.VideoStaleDropped {
+		t.Fatalf("burst caused drops: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestDirectMediaHighQueueOverflowAndDetach(t *testing.T) {
+	_, host := testMediaPair(t, &mediaTestPacketConn{})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var released sync.Once
+	unblock := func() { released.Do(func() { close(release) }) }
+	defer unblock()
+	detach := host.attach(func(uint16, []byte) {
+		close(started)
+		<-release
+	})
+	defer detach()
+	receiver := host.receiver.Load()
+	receiver.enqueue(47999, []byte{1})
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("control handler did not start")
+	}
+	before := GetForwardStats()
+	for range mediaHighQueueSize + 1 {
+		receiver.enqueue(48000, []byte{2})
+	}
+	after := GetForwardStats()
+	if after.HighQueueDropped-before.HighQueueDropped != 2 || after.VideoQueueDropped != before.VideoQueueDropped {
+		t.Fatalf("unexpected overflow counters: before=%+v after=%+v", before, after)
+	}
+	detach()
+	unblock()
+	select {
+	case <-receiver.done:
+	case <-time.After(time.Second):
+		t.Fatal("workers did not exit with queued frames")
 	}
 }
 
@@ -159,7 +238,7 @@ func TestDirectMediaReceiverDoesNotBlockQUIC(t *testing.T) {
 			started <- struct{}{}
 			<-host.conn.Context().Done() // Simulate a write stalled until its socket closes.
 		case 47999:
-			control <- payload
+			control <- slices.Clone(payload)
 		case 0:
 			_ = hostMedia.Send(0, payload)
 		}
@@ -175,7 +254,7 @@ func TestDirectMediaReceiverDoesNotBlockQUIC(t *testing.T) {
 		t.Fatal("video did not enter the blocked handler")
 	}
 	before := GetForwardStats().VideoQueueDropped
-	for range cap(receiver.video) + 8 {
+	for range cap(receiver.video.ready) + 8 {
 		if err := clientMedia.Send(videoPort, []byte{2}); err != nil {
 			t.Fatal(err)
 		}

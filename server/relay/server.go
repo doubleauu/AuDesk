@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,11 +28,11 @@ const (
 
 type peerEndpoint struct {
 	conn *net.UDPConn
-	addr *net.UDPAddr
+	addr netip.AddrPort
 }
 
-func (p *peerEndpoint) matches(conn *net.UDPConn, addr *net.UDPAddr) bool {
-	return p != nil && p.conn == conn && p.addr.Port == addr.Port && p.addr.IP.Equal(addr.IP)
+func (p *peerEndpoint) matches(conn *net.UDPConn, addr netip.AddrPort) bool {
+	return p != nil && p.conn == conn && p.addr == addr
 }
 
 type session struct {
@@ -247,7 +248,7 @@ func (s *Server) serve(conn *net.UDPConn) {
 	// Allocate +2 bytes over unified max so oversized datagrams are detected and discarded whole.
 	buf := make([]byte, protocol.RelayMaxFrameLen+2)
 	for {
-		n, peer, err := conn.ReadFromUDP(buf)
+		n, peer, err := conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
@@ -278,7 +279,7 @@ func (s *Server) serve(conn *net.UDPConn) {
 	}
 }
 
-func (s *Server) handleData(srcConn *net.UDPConn, srcAddr *net.UDPAddr, id protocol.RelaySessionID, frame []byte) {
+func (s *Server) handleData(srcConn *net.UDPConn, srcAddr netip.AddrPort, id protocol.RelaySessionID, frame []byte) {
 	s.mu.RLock()
 	sess := s.sessions[id]
 	s.mu.RUnlock()
@@ -303,19 +304,19 @@ func (s *Server) handleData(srcConn *net.UDPConn, srcAddr *net.UDPAddr, id proto
 			last := sess.lastHintNs.Load()
 			if now-last >= relayHintInterval.Nanoseconds() && sess.lastHintNs.CompareAndSwap(last, now) {
 				response := protocol.EncodeHintFrame(id)
-				_, _ = srcConn.WriteToUDP(response[:], srcAddr)
+				_, _ = srcConn.WriteToUDPAddrPort(response[:], srcAddr)
 			}
 		}
 		return
 	}
 	sess.lastActive.Store(time.Now().UnixNano())
-	if written, err := dst.conn.WriteToUDP(frame, dst.addr); err == nil && written > 0 {
+	if written, err := dst.conn.WriteToUDPAddrPort(frame, dst.addr); err == nil && written > 0 {
 		sess.bytesRelayed.Add(uint64(written))
 		s.totalRelayed.Add(uint64(written))
 	}
 }
 
-func (s *Server) handleBind(srcConn *net.UDPConn, srcAddr *net.UDPAddr, role byte, id protocol.RelaySessionID, seq uint64, frame []byte) {
+func (s *Server) handleBind(srcConn *net.UDPConn, srcAddr netip.AddrPort, role byte, id protocol.RelaySessionID, seq uint64, frame []byte) {
 	s.mu.RLock()
 	sess := s.sessions[id]
 	s.mu.RUnlock()
@@ -330,14 +331,7 @@ func (s *Server) handleBind(srcConn *net.UDPConn, srcAddr *net.UDPAddr, role byt
 		return
 	}
 
-	ep := &peerEndpoint{
-		conn: srcConn,
-		addr: &net.UDPAddr{
-			IP:   append(net.IP(nil), srcAddr.IP...),
-			Port: srcAddr.Port,
-			Zone: srcAddr.Zone,
-		},
-	}
+	ep := &peerEndpoint{conn: srcConn, addr: srcAddr}
 
 	sess.mu.Lock()
 	if role == protocol.RelayRoleHost {
@@ -359,7 +353,7 @@ func (s *Server) handleBind(srcConn *net.UDPConn, srcAddr *net.UDPAddr, role byt
 	sess.lastActive.Store(time.Now().UnixNano())
 
 	ack := protocol.EncodeAckFrame(id, seq)
-	_, _ = srcConn.WriteToUDP(ack[:], srcAddr)
+	_, _ = srcConn.WriteToUDPAddrPort(ack[:], srcAddr)
 }
 
 // handleClose processes an authenticated ADCL close frame so a peer tearing down

@@ -7,9 +7,9 @@ import (
 	"errors"
 	"io"
 	"net"
-	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"audesk/protocol"
 
@@ -25,14 +25,18 @@ const (
 	mediaCounterLimit   = 1 << 62
 	mediaReplaySize     = 2048
 	mediaProbeLen       = 16
+	mediaVideoQueueSize = 512
+	mediaHighQueueSize  = 128
 )
 
 var (
 	directMediaRegistry sync.Map // *quic.Conn -> *directMediaChannel
-	mediaBuffers        = sync.Pool{New: func() any { return new([protocol.RelayMaxPayloadLen]byte) }}
+	mediaSendBuffers    = sync.Pool{New: func() any { return new(mediaSendBuffer) }}
 
 	directMediaSent          atomic.Uint64
 	directMediaReceived      atomic.Uint64
+	directMediaVideoSent     atomic.Uint64
+	directMediaVideoReceived atomic.Uint64
 	directMediaAuthErrors    atomic.Uint64
 	directMediaReplayDropped atomic.Uint64
 )
@@ -54,15 +58,35 @@ type muxPacketConn struct {
 }
 
 func (m *muxPacketConn) ReadFrom(dst []byte) (int, net.Addr, error) {
-	for {
-		n, addr, err := m.PacketConn.ReadFrom(dst)
-		if err != nil || n == 0 || dst[0] != directMediaTypeByte {
-			return n, addr, err
-		}
-		if media := m.media.Load(); media != nil {
-			media.handleIncoming(dst[:n])
+	// The relay can read directly into QUIC's scratch buffer. Media uses the
+	// payload in place; only QUIC packets need to move past the relay header.
+	if relay, ok := m.PacketConn.(*relayPacketConn); ok && len(dst) > protocol.RelayMaxFrameLen {
+		for {
+			payload, err := relay.readPayload(dst[:protocol.RelayMaxFrameLen+1])
+			if err != nil {
+				return 0, nil, err
+			}
+			if !m.dispatchMedia(payload) {
+				return copy(dst, payload), relay.remote, nil
+			}
 		}
 	}
+	for {
+		n, addr, err := m.PacketConn.ReadFrom(dst)
+		if err != nil || n == 0 || !m.dispatchMedia(dst[:n]) {
+			return n, addr, err
+		}
+	}
+}
+
+func (m *muxPacketConn) dispatchMedia(payload []byte) bool {
+	if payload[0] != directMediaTypeByte {
+		return false
+	}
+	if media := m.media.Load(); media != nil {
+		media.handleIncoming(payload)
+	}
+	return true
 }
 
 func (m *muxPacketConn) SetReadBuffer(bytes int) error {
@@ -119,41 +143,58 @@ func (w *mediaReplayWindow) commit(seq uint64) {
 type mediaHandler func(port uint16, payload []byte)
 
 type receivedMedia struct {
-	port    uint16
-	payload []byte
+	port     uint16
+	size     uint16
+	queuedAt time.Time
+	payload  [maxGameDatagram]byte
+}
+
+type mediaReceiveQueue struct {
+	ready   chan *receivedMedia
+	free    chan *receivedMedia
+	dropped *atomic.Uint64
+}
+
+func newMediaReceiveQueue(size int, dropped *atomic.Uint64) mediaReceiveQueue {
+	q := mediaReceiveQueue{ready: make(chan *receivedMedia, size), free: make(chan *receivedMedia, size), dropped: dropped}
+	frames := make([]receivedMedia, size)
+	for i := range frames {
+		q.free <- &frames[i]
+	}
+	return q
 }
 
 type mediaReceiver struct {
 	ctx            context.Context
-	high, video    chan receivedMedia
+	high, video    mediaReceiveQueue
 	workersRunning atomic.Int32
 	done           chan struct{}
 }
 
 func (r *mediaReceiver) enqueue(port uint16, payload []byte) {
-	queue := r.high
-	if port == videoPort {
-		queue = r.video
-	}
 	if r.ctx.Err() != nil {
 		return
 	}
-	if len(queue) == cap(queue) {
-		if port == videoPort {
-			videoQueueDropped.Add(1)
-		}
-		return
+	queue := &r.high
+	if port == videoPort {
+		queue = &r.video
 	}
 	select {
-	case queue <- receivedMedia{port, slices.Clone(payload)}:
-	default:
+	case frame := <-queue.free:
+		frame.port = port
+		frame.size = uint16(copy(frame.payload[:], payload))
 		if port == videoPort {
-			videoQueueDropped.Add(1)
+			frame.queuedAt = time.Now()
 		}
+		// Every occupied slot has a corresponding buffer, including the slot
+		// reserved above, so publishing to ready cannot block the UDP reader.
+		queue.ready <- frame
+	default:
+		queue.dropped.Add(1)
 	}
 }
 
-func (r *mediaReceiver) run(queue <-chan receivedMedia, handle mediaHandler) {
+func (r *mediaReceiver) run(queue *mediaReceiveQueue, handle mediaHandler) {
 	defer func() {
 		if r.workersRunning.Add(-1) == 0 {
 			close(r.done)
@@ -163,12 +204,22 @@ func (r *mediaReceiver) run(queue <-chan receivedMedia, handle mediaHandler) {
 		select {
 		case <-r.ctx.Done():
 			return
-		case frame := <-queue:
+		case frame := <-queue.ready:
 			if r.ctx.Err() == nil {
-				handle(frame.port, frame.payload)
+				if frame.port == videoPort && time.Since(frame.queuedAt) > videoMaxAge {
+					videoStaleDropped.Add(1)
+				} else {
+					handle(frame.port, frame.payload[:frame.size])
+				}
 			}
+			queue.free <- frame
 		}
 	}
+}
+
+type mediaSendBuffer struct {
+	data  [protocol.RelayMaxPayloadLen]byte
+	nonce [chacha20poly1305.NonceSize]byte
 }
 
 type directMediaChannel struct {
@@ -182,6 +233,7 @@ type directMediaChannel struct {
 	sendSeq   atomic.Uint64
 	replayMu  sync.Mutex
 	replay    mediaReplayWindow
+	recvNonce [chacha20poly1305.NonceSize]byte // guarded by replayMu
 	initiator bool
 	receiver  atomic.Pointer[mediaReceiver]
 	probeCh   chan [mediaProbeLen]byte
@@ -244,18 +296,17 @@ func (m *directMediaChannel) Send(port uint16, payload []byte) error {
 	if err != nil {
 		return err
 	}
-	buffer := mediaBuffers.Get().(*[protocol.RelayMaxPayloadLen]byte)
-	defer mediaBuffers.Put(buffer)
-	header := buffer[:mediaHeaderLen]
+	buffer := mediaSendBuffers.Get().(*mediaSendBuffer)
+	defer mediaSendBuffers.Put(buffer)
+	header := buffer.data[:mediaHeaderLen]
 	header[0] = directMediaTypeByte
 	binary.BigEndian.PutUint64(header[1:], seq)
-	plain := buffer[mediaHeaderLen : mediaHeaderLen+mediaPortLen+len(payload)]
+	plain := buffer.data[mediaHeaderLen : mediaHeaderLen+mediaPortLen+len(payload)]
 	binary.BigEndian.PutUint16(plain, port)
 	copy(plain[mediaPortLen:], payload)
-	var nonce [chacha20poly1305.NonceSize]byte
-	copy(nonce[:4], m.sendSalt)
-	copy(nonce[4:], header[1:])
-	frame := m.sendAEAD.Seal(header, nonce[:], plain, header)
+	copy(buffer.nonce[:4], m.sendSalt)
+	copy(buffer.nonce[4:], header[1:])
+	frame := m.sendAEAD.Seal(header, buffer.nonce[:], plain, header)
 	n, err := m.base.WriteTo(frame, m.remote)
 	if err != nil {
 		return err
@@ -264,6 +315,9 @@ func (m *directMediaChannel) Send(port uint16, payload []byte) error {
 		return io.ErrShortWrite
 	}
 	directMediaSent.Add(1)
+	if port == videoPort {
+		directMediaVideoSent.Add(1)
+	}
 	return nil
 }
 
@@ -271,11 +325,14 @@ func (m *directMediaChannel) Send(port uint16, payload []byte) error {
 // closes its sockets on shutdown, waking any in-progress local writes.
 func (m *directMediaChannel) attach(handle mediaHandler) func() {
 	ctx, cancel := context.WithCancel(m.ctx)
-	receiver := &mediaReceiver{ctx: ctx, high: make(chan receivedMedia, 64),
-		video: make(chan receivedMedia, 16), done: make(chan struct{})}
+	receiver := &mediaReceiver{
+		ctx: ctx, done: make(chan struct{}),
+		high:  newMediaReceiveQueue(mediaHighQueueSize, &highQueueDropped),
+		video: newMediaReceiveQueue(mediaVideoQueueSize, &videoQueueDropped),
+	}
 	receiver.workersRunning.Store(2)
-	go receiver.run(receiver.high, handle)
-	go receiver.run(receiver.video, handle)
+	go receiver.run(&receiver.high, handle)
+	go receiver.run(&receiver.video, handle)
 	m.receiver.Store(receiver)
 	return func() {
 		m.receiver.CompareAndSwap(receiver, nil)
@@ -294,34 +351,10 @@ func (m *directMediaChannel) handleIncoming(raw []byte) {
 	if len(raw) <= mediaOverhead || len(raw) > mediaOverhead+maxGameDatagram {
 		return
 	}
-	header := raw[:mediaHeaderLen]
-	seq := binary.BigEndian.Uint64(header[1:])
-	m.replayMu.Lock()
-	acceptable := m.replay.accepts(seq)
-	m.replayMu.Unlock()
-	if !acceptable {
-		directMediaReplayDropped.Add(1)
+	plain := m.openIncoming(raw)
+	if plain == nil {
 		return
 	}
-	var nonce [chacha20poly1305.NonceSize]byte
-	copy(nonce[:4], m.recvSalt)
-	copy(nonce[4:], header[1:])
-	// The mux owns this read buffer until dispatch returns. Reusing it
-	// avoids a per-packet plaintext allocation through the AEAD interface.
-	ciphertext := raw[mediaHeaderLen:]
-	plain, err := m.recvAEAD.Open(ciphertext[:0], nonce[:], ciphertext, header)
-	if err != nil {
-		directMediaAuthErrors.Add(1)
-		return
-	}
-	m.replayMu.Lock()
-	if !m.replay.accepts(seq) {
-		m.replayMu.Unlock()
-		directMediaReplayDropped.Add(1)
-		return
-	}
-	m.replay.commit(seq)
-	m.replayMu.Unlock()
 
 	port := binary.BigEndian.Uint16(plain)
 	payload := plain[mediaPortLen:]
@@ -329,9 +362,34 @@ func (m *directMediaChannel) handleIncoming(raw []byte) {
 		return
 	}
 	directMediaReceived.Add(1)
+	if port == videoPort {
+		directMediaVideoReceived.Add(1)
+	}
 	if port == 0 && m.initiator {
 		m.deliverProbe(payload)
 	} else if receiver := m.receiver.Load(); receiver != nil {
 		receiver.enqueue(port, payload)
 	}
+}
+
+func (m *directMediaChannel) openIncoming(raw []byte) []byte {
+	header := raw[:mediaHeaderLen]
+	seq := binary.BigEndian.Uint64(header[1:])
+	m.replayMu.Lock()
+	defer m.replayMu.Unlock()
+	if !m.replay.accepts(seq) {
+		directMediaReplayDropped.Add(1)
+		return nil
+	}
+	copy(m.recvNonce[:4], m.recvSalt)
+	copy(m.recvNonce[4:], header[1:])
+	// The mux owns the read buffer until dispatch returns.
+	ciphertext := raw[mediaHeaderLen:]
+	plain, err := m.recvAEAD.Open(ciphertext[:0], m.recvNonce[:], ciphertext, header)
+	if err != nil {
+		directMediaAuthErrors.Add(1)
+		return nil
+	}
+	m.replay.commit(seq)
+	return plain
 }

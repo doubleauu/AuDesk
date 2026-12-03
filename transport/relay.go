@@ -20,11 +20,13 @@ const (
 	relayRebindCheck       = 25 * time.Millisecond
 	relayRebindMinGap      = 100 * time.Millisecond
 	relayRebindSilence     = 150 * time.Millisecond
+	relaySocketBuffer      = 4 * 1024 * 1024
 )
 
 var (
 	relayClockStart  = time.Now()
 	relayRebindCount atomic.Uint64
+	relayBuffers     = sync.Pool{New: func() any { return new([protocol.RelayMaxFrameLen + 1]byte) }}
 )
 
 // GetRelayRebindCount returns the number of fast-path bind frames sent by this process.
@@ -142,8 +144,8 @@ func (r *RelaySession) Connect(
 	if udpAddr.IP.To4() == nil {
 		network = "udp6"
 	}
-	_ = udpConn.SetReadBuffer(2 * 1024 * 1024)
-	_ = udpConn.SetWriteBuffer(2 * 1024 * 1024)
+	_ = udpConn.SetReadBuffer(relaySocketBuffer)
+	_ = udpConn.SetWriteBuffer(relaySocketBuffer)
 
 	initiator := role == protocol.RelayRoleClient
 	clientSynth := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1}
@@ -395,15 +397,30 @@ func (p *relayPacketConn) bind(ctx context.Context) error {
 }
 
 func (p *relayPacketConn) ReadFrom(dst []byte) (int, net.Addr, error) {
-	// Read 2 extra bytes beyond RelayMaxFrameLen to detect & discard oversized frames whole.
-	var raw [protocol.RelayMaxFrameLen + 2]byte
+	buf := relayBuffers.Get().(*[protocol.RelayMaxFrameLen + 1]byte)
+	defer relayBuffers.Put(buf)
 	for {
-		n, err := p.read(raw[:])
+		payload, err := p.readPayload(buf[:])
+		if err != nil {
+			return 0, nil, err
+		}
+		// Never silently truncate a QUIC packet if the caller buffer is smaller.
+		if len(payload) <= len(dst) {
+			return copy(dst, payload), p.remote, nil
+		}
+	}
+}
+
+// readPayload uses a scratch buffer larger than the maximum wire frame so an
+// oversized datagram is rejected on both truncating and error-returning sockets.
+func (p *relayPacketConn) readPayload(raw []byte) ([]byte, error) {
+	for {
+		n, err := p.read(raw)
 		if err != nil {
 			if isMessageTooLong(err) {
 				continue
 			}
-			return 0, nil, err
+			return nil, err
 		}
 		if n > protocol.RelayMaxFrameLen {
 			continue
@@ -428,12 +445,7 @@ func (p *relayPacketConn) ReadFrom(dst []byte) (int, net.Addr, error) {
 			continue
 		}
 		p.noteRead()
-		// Never silently truncate a QUIC packet if caller buffer is smaller than payload.
-		if len(payload) > len(dst) {
-			continue
-		}
-		copy(dst, payload)
-		return len(payload), p.remote, nil
+		return payload, nil
 	}
 }
 
@@ -449,7 +461,8 @@ func (p *relayPacketConn) WriteTo(payload []byte, destination net.Addr) (int, er
 	if len(payload) == 0 || len(payload) > protocol.RelayMaxPayloadLen {
 		return 0, errors.New("relay packet exceeds maximum unified payload size")
 	}
-	var frame [protocol.RelayMaxFrameLen]byte
+	frame := relayBuffers.Get().(*[protocol.RelayMaxFrameLen + 1]byte)
+	defer relayBuffers.Put(frame)
 	protocol.WriteDataHeader(frame[:protocol.RelayDataHeaderLen], p.sessionID)
 	copy(frame[protocol.RelayDataHeaderLen:], payload)
 	p.unackedWriteSinceNs.CompareAndSwap(0, relayNowNs())

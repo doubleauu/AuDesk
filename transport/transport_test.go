@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -757,8 +758,8 @@ func TestProductionAllowlistRejectsManagementPortImmediately(t *testing.T) {
 func TestUDPSlotResistsLocalPeerHijack(t *testing.T) {
 	s := &slot{}
 	now := time.Now()
-	legit := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51001}
-	attacker := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51002}
+	legit := netip.MustParseAddrPort("127.0.0.1:51001")
+	attacker := netip.MustParseAddrPort("127.0.0.1:51002")
 
 	if !s.acceptOrLockPeer(legit, now) {
 		t.Fatal("first peer should lock")

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,7 +26,8 @@ const (
 	loopback          = "127.0.0.1"
 	udpPeerLockExpiry = 10 * time.Second
 	videoPort         = 47998
-	videoSocketBuffer = 256 * 1024
+	videoSocketBuffer = 2 * 1024 * 1024
+	highSocketBuffer  = 512 * 1024
 	videoMaxAge       = 25 * time.Millisecond
 	videoSlowSend     = 3 * time.Millisecond
 	videoShedTime     = 10 * time.Millisecond
@@ -36,11 +38,14 @@ const (
 type ForwardStats struct {
 	OversizedUDPDropped      uint64
 	UDPSendErrors            uint64
+	HighQueueDropped         uint64
 	VideoQueueDropped        uint64
 	VideoStaleDropped        uint64
 	VideoBackpressureDropped uint64
 	DirectMediaSent          uint64
 	DirectMediaReceived      uint64
+	DirectMediaVideoSent     uint64
+	DirectMediaVideoReceived uint64
 	DirectMediaAuthErrors    uint64
 	DirectMediaReplayDropped uint64
 }
@@ -48,6 +53,7 @@ type ForwardStats struct {
 var (
 	oversizedUDPDropped      atomic.Uint64
 	udpSendErrors            atomic.Uint64
+	highQueueDropped         atomic.Uint64
 	videoQueueDropped        atomic.Uint64
 	videoStaleDropped        atomic.Uint64
 	videoBackpressureDropped atomic.Uint64
@@ -57,11 +63,14 @@ func GetForwardStats() ForwardStats {
 	return ForwardStats{
 		OversizedUDPDropped:      oversizedUDPDropped.Load(),
 		UDPSendErrors:            udpSendErrors.Load(),
+		HighQueueDropped:         highQueueDropped.Load(),
 		VideoQueueDropped:        videoQueueDropped.Load(),
 		VideoStaleDropped:        videoStaleDropped.Load(),
 		VideoBackpressureDropped: videoBackpressureDropped.Load(),
 		DirectMediaSent:          directMediaSent.Load(),
 		DirectMediaReceived:      directMediaReceived.Load(),
+		DirectMediaVideoSent:     directMediaVideoSent.Load(),
+		DirectMediaVideoReceived: directMediaVideoReceived.Load(),
 		DirectMediaAuthErrors:    directMediaAuthErrors.Load(),
 		DirectMediaReplayDropped: directMediaReplayDropped.Load(),
 	}
@@ -118,6 +127,7 @@ func (s *datagramSender) enqueue(port uint16, data []byte) {
 	}
 	select {
 	case <-s.highCh:
+		highQueueDropped.Add(1)
 	default:
 	}
 	// No other producer can fill the slot while highMu is held.
@@ -203,10 +213,12 @@ func (s *datagramSender) sendFrame(data []byte) bool {
 }
 
 func tuneLoopbackUDP(socket *net.UDPConn, port uint16) {
+	size := highSocketBuffer
 	if port == videoPort {
-		_ = socket.SetReadBuffer(videoSocketBuffer)
-		_ = socket.SetWriteBuffer(videoSocketBuffer)
+		size = videoSocketBuffer
 	}
+	_ = socket.SetReadBuffer(size)
+	_ = socket.SetWriteBuffer(size)
 }
 
 func localAddress(port uint16) string { return fmt.Sprintf("%s:%d", loopback, port) }
@@ -389,26 +401,21 @@ func serveHost(connection *quic.Conn, tcpTargets, udpTargets map[uint16]uint16) 
 type slot struct {
 	socket   *net.UDPConn
 	mu       sync.Mutex
-	peer     netipEndpoint
+	peer     netip.AddrPort
 	lastSeen time.Time
-}
-
-type netipEndpoint struct {
-	ip   net.IP
-	port int
 }
 
 // acceptOrLockPeer binds the return UDP target to the first local peer and
 // resists hijacking by another local process while the peer remains active.
-func (s *slot) acceptOrLockPeer(address *net.UDPAddr, now time.Time) bool {
+func (s *slot) acceptOrLockPeer(address netip.AddrPort, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.peer.port == 0 || now.Sub(s.lastSeen) > udpPeerLockExpiry {
-		s.peer = netipEndpoint{ip: append(net.IP(nil), address.IP...), port: address.Port}
+	if !s.peer.IsValid() || now.Sub(s.lastSeen) > udpPeerLockExpiry {
+		s.peer = address
 		s.lastSeen = now
 		return true
 	}
-	if s.peer.port == address.Port && s.peer.ip.Equal(address.IP) {
+	if s.peer == address {
 		s.lastSeen = now
 		return true
 	}
@@ -421,18 +428,18 @@ func (s *slot) write(data []byte) {
 
 func (s *slot) writeAt(data []byte, now time.Time) bool {
 	s.mu.Lock()
-	if s.peer.port != 0 && now.Sub(s.lastSeen) > udpPeerLockExpiry {
-		s.peer = netipEndpoint{}
+	if s.peer.IsValid() && now.Sub(s.lastSeen) > udpPeerLockExpiry {
+		s.peer = netip.AddrPort{}
 		s.mu.Unlock()
 		return false
 	}
 	address := s.peer
 	s.mu.Unlock()
-	if address.port == 0 {
+	if !address.IsValid() {
 		return false
 	}
 	if s.socket != nil {
-		if _, err := s.socket.WriteToUDP(data, &net.UDPAddr{IP: address.ip, Port: address.port}); err != nil {
+		if _, err := s.socket.WriteToUDPAddrPort(data, address); err != nil {
 			udpSendErrors.Add(1)
 		}
 	}
@@ -548,7 +555,7 @@ func serveClientWithCloser(connection *quic.Conn, listenTCP func(uint16) (net.Li
 func forwardUDP(ctx context.Context, send mediaHandler, socket *net.UDPConn, port uint16, endpoint *slot) {
 	var buffer [65536]byte
 	for ctx.Err() == nil {
-		n, source, err := socket.ReadFromUDP(buffer[:])
+		n, source, err := socket.ReadFromUDPAddrPort(buffer[:])
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 				return
@@ -564,7 +571,7 @@ func forwardUDP(ctx context.Context, send mediaHandler, socket *net.UDPConn, por
 			continue
 		}
 		if endpoint != nil {
-			if !source.IP.IsLoopback() || !endpoint.acceptOrLockPeer(source, time.Now()) {
+			if !source.Addr().IsLoopback() || !endpoint.acceptOrLockPeer(source, time.Now()) {
 				continue
 			}
 		}
