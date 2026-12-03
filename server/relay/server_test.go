@@ -2,12 +2,98 @@ package relay
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"testing"
 	"time"
 
 	"audesk/protocol"
 )
+
+func TestRebindHintRequiresKnownSessionBoundPeerAndMinimumFrame(t *testing.T) {
+	srv, err := Start(0, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	idHex, hostTokenHex, clientTokenHex, err := srv.Allocate(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := protocol.ParseRelaySessionID(idHex)
+	hostToken, _ := protocol.ParseRelayToken(hostTokenHex)
+	clientToken, _ := protocol.ParseRelayToken(clientTokenHex)
+	dial := func() *net.UDPConn {
+		t.Helper()
+		conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: srv.Addr4().Port})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+	host, client, moved := dial(), dial(), dial()
+	expectSilence := func(conn *net.UDPConn) {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		var raw [64]byte
+		var netErr net.Error
+		if n, err := conn.Read(raw[:]); !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("expected timeout, got %d bytes and %v", n, err)
+		}
+	}
+	expectHint := func(conn *net.UDPConn) time.Time {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		var raw [64]byte
+		n, err := conn.Read(raw[:])
+		if got, ok := protocol.DecodeHintFrame(raw[:n]); err != nil || !ok || got != id {
+			t.Fatalf("expected session hint, got %d bytes and %v", n, err)
+		}
+		return time.Now()
+	}
+	payload := bytes.Repeat([]byte{'v'}, 40-protocol.RelayDataHeaderLen)
+	unknownID := id
+	unknownID[0] ^= 1
+	sendData(t, moved, id, payload)
+	expectSilence(moved) // The session exists but neither role is bound.
+	mustBind(t, host, protocol.RelayRoleHost, id, 1, hostToken)
+	sendData(t, moved, unknownID, payload)
+	expectSilence(moved)
+	sendData(t, moved, id, payload[:len(payload)-1])
+	expectSilence(moved)
+	sendData(t, host, id, payload)
+	expectSilence(host) // The sender is already bound, even though its destination is absent.
+
+	sendData(t, moved, id, payload)
+	firstHint := expectHint(moved) // Exactly 40 bytes and only one bound role suffice.
+	sendData(t, client, id, payload)
+	expectSilence(client) // A different source port shares the same session rate limit.
+	time.Sleep(time.Until(firstHint.Add(relayHintInterval)))
+	mustBind(t, client, protocol.RelayRoleClient, id, 1, clientToken)
+	sendData(t, moved, id, payload)
+	expectHint(moved)
+	expectSilence(host)
+	if got := srv.Stats().TotalRelayed; got != 0 {
+		t.Fatalf("hint traffic was forwarded: %d bytes", got)
+	}
+	wrongToken := clientToken
+	wrongToken[0] ^= 1
+	forged := protocol.EncodeBindFrame(protocol.RelayRoleClient, id, 2, wrongToken)
+	if _, err := moved.Write(forged[:]); err != nil {
+		t.Fatal(err)
+	}
+	expectSilence(moved)
+	sendData(t, host, id, payload)
+	if got := recvData(t, client, id); !bytes.Equal(got, payload) {
+		t.Fatal("old client stopped receiving before authenticated rebind")
+	}
+	mustBind(t, moved, protocol.RelayRoleClient, id, 2, clientToken)
+	sendData(t, host, id, payload)
+	if got := recvData(t, moved, id); !bytes.Equal(got, payload) {
+		t.Fatal("new client did not receive after authenticated rebind")
+	}
+}
 
 func TestRelayAuthReplayProtectionNATRebindAndRevoke(t *testing.T) {
 	srv, err := Start(0, 8)

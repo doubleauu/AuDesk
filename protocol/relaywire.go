@@ -20,12 +20,13 @@ const (
 
 	RelaySessionIDLen  = 16
 	RelayTokenLen      = 16
-	RelayBindPrefixLen = 4 + 1 + RelaySessionIDLen + 8            // 29 bytes (magic+role+sid+seq)
-	RelayBindFrameLen  = RelayBindPrefixLen + sha256.Size         // 61 bytes (HMAC-SHA256 authenticated)
-	RelayAckFrameLen   = 4 + RelaySessionIDLen + 8                // 28 bytes ("ADK2"+sid+seq)
-	RelayDataHeaderLen = 4 + RelaySessionIDLen                    // 20 bytes ("ADRD"+sid)
-	RelayMaxPayloadLen = 1400                                     // Unified outer payload limit
-	RelayMaxFrameLen   = RelayDataHeaderLen + RelayMaxPayloadLen  // 1420 bytes
+	RelayBindPrefixLen = 4 + 1 + RelaySessionIDLen + 8           // 29 bytes (magic+role+sid+seq)
+	RelayBindFrameLen  = RelayBindPrefixLen + sha256.Size        // 61 bytes (HMAC-SHA256 authenticated)
+	RelayAckFrameLen   = 4 + RelaySessionIDLen + 8               // 28 bytes ("ADK2"+sid+seq)
+	RelayHintFrameLen  = 4 + RelaySessionIDLen                   // 20 bytes ("ADRN"+sid)
+	RelayDataHeaderLen = 4 + RelaySessionIDLen                   // 20 bytes ("ADRD"+sid)
+	RelayMaxPayloadLen = 1400                                    // Unified outer payload limit
+	RelayMaxFrameLen   = RelayDataHeaderLen + RelayMaxPayloadLen // 1420 bytes
 )
 
 var (
@@ -33,10 +34,27 @@ var (
 	RelayMagicAck   = [4]byte{'A', 'D', 'K', '2'}
 	RelayMagicClose = [4]byte{'A', 'D', 'C', 'L'}
 	RelayMagicData  = [4]byte{'A', 'D', 'R', 'D'}
+	RelayHintMagic  = [4]byte{'A', 'D', 'R', 'N'}
 )
 
 type RelaySessionID [RelaySessionIDLen]byte
 type RelayToken [RelayTokenLen]byte
+
+// EncodeHintFrame asks a peer to refresh its authenticated relay binding.
+func EncodeHintFrame(id RelaySessionID) [RelayHintFrameLen]byte {
+	var frame [RelayHintFrameLen]byte
+	copy(frame[:4], RelayHintMagic[:])
+	copy(frame[4:], id[:])
+	return frame
+}
+
+func DecodeHintFrame(frame []byte) (id RelaySessionID, ok bool) {
+	if len(frame) != RelayHintFrameLen || !bytes.Equal(frame[:4], RelayHintMagic[:]) {
+		return id, false
+	}
+	copy(id[:], frame[4:])
+	return id, true
+}
 
 func ParseRelaySessionID(hexStr string) (RelaySessionID, error) {
 	var id RelaySessionID

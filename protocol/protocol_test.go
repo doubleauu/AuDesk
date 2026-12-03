@@ -202,3 +202,26 @@ func TestRelayWireCodecAndFrameLimit(t *testing.T) {
 		t.Fatal("oversized relay frame was accepted")
 	}
 }
+
+func TestRelayHintCodec(t *testing.T) {
+	id := RelaySessionID{0: 0x01, 15: 0xff}
+	frame := EncodeHintFrame(id)
+	if len(frame) != 20 || string(frame[:4]) != "ADRN" {
+		t.Fatalf("invalid hint wire header: %x", frame)
+	}
+	if got, ok := DecodeHintFrame(frame[:]); !ok || got != id {
+		t.Fatalf("DecodeHintFrame = %x, %v", got, ok)
+	}
+	for n := range len(frame) {
+		if _, ok := DecodeHintFrame(frame[:n]); ok {
+			t.Fatalf("accepted %d-byte hint", n)
+		}
+	}
+	if _, ok := DecodeHintFrame(append(frame[:], 0)); ok {
+		t.Fatal("accepted oversized hint")
+	}
+	frame[3] = 'D'
+	if _, ok := DecodeHintFrame(frame[:]); ok {
+		t.Fatal("accepted wrong hint magic")
+	}
+}

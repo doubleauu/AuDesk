@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +18,287 @@ import (
 
 	"github.com/quic-go/quic-go"
 )
+
+func TestDatagramSenderPriorityAndBackpressure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	before := GetForwardStats()
+	blocked, release := make(chan struct{}), make(chan struct{})
+	controls := make(chan byte, 64)
+	firstVideo := true
+	sender := newDatagramSender(func(data []byte) error {
+		if binary.BigEndian.Uint16(data) != videoPort {
+			controls <- data[2]
+		} else if firstVideo {
+			firstVideo = false
+			close(blocked)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}, func() uint64 { return 0 })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sender.run(ctx)
+	}()
+	video := append(portHeader(videoPort), 0)
+	sender.enqueue(videoPort, video)
+	select {
+	case <-blocked:
+	case <-time.After(time.Second):
+		t.Fatal("video send never started")
+	}
+	// Hold one in-flight video send while ingress fills the queues. The first
+	// waiting frame will be stale and a fresh one should hit the shed window.
+	sender.videoCh <- queuedVideo{data: video, queuedAt: time.Now().Add(-time.Second)}
+	time.Sleep(5 * time.Millisecond)
+	for range 32 {
+		sender.enqueue(videoPort, video)
+	}
+	for i := range 70 {
+		const port = 47999
+		sender.enqueue(port, append(portHeader(port), byte(i)))
+	}
+	if got := GetForwardStats().VideoQueueDropped - before.VideoQueueDropped; got != 17 {
+		t.Fatalf("overflow drops = %d, want 17", got)
+	}
+	deadline := time.NewTimer(80 * time.Millisecond)
+	defer deadline.Stop()
+	close(release)
+	for i := 6; i < 70; i++ {
+		select {
+		case got := <-controls:
+			if got != byte(i) {
+				t.Fatalf("control FIFO got %d, want %d", got, i)
+			}
+		case <-deadline.C:
+			t.Fatalf("control delayed behind video at packet %d", i)
+		}
+	}
+	for {
+		stats := GetForwardStats()
+		if stats.VideoStaleDropped > before.VideoStaleDropped && stats.VideoBackpressureDropped > before.VideoBackpressureDropped {
+			break
+		}
+		select {
+		case <-deadline.C:
+			t.Fatalf("missing stale or backpressure drops: before %+v, after %+v", before, stats)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("dispatcher did not exit on cancel")
+	}
+}
+
+func TestDatagramSenderReservesQUICCapacityForControl(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var bytesSent atomic.Uint64
+	sent := make(chan uint16, 32)
+	sender := newDatagramSender(func(frame []byte) error {
+		sent <- binary.BigEndian.Uint16(frame)
+		return nil
+	}, bytesSent.Load)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sender.run(ctx)
+	}()
+	expect := func(port uint16) {
+		t.Helper()
+		select {
+		case got := <-sent:
+			if got != port {
+				t.Fatalf("next send port = %d, want %d", got, port)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for port %d", port)
+		}
+	}
+	frame := make([]byte, 2+maxGameDatagram)
+	binary.BigEndian.PutUint16(frame, videoPort)
+	for range videoPendingLimit / len(frame) {
+		sender.enqueue(videoPort, frame)
+		expect(videoPort)
+	}
+	before := GetForwardStats().VideoBackpressureDropped
+	sender.enqueue(videoPort, frame)
+	deadline := time.After(time.Second)
+	for GetForwardStats().VideoBackpressureDropped == before {
+		select {
+		case <-deadline:
+			t.Fatal("video was not shed while QUIC had no send progress")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	sender.enqueue(47999, portHeader(47999))
+	expect(47999)
+	bytesSent.Add(uint64(len(frame)))
+	sender.enqueue(videoPort, frame)
+	expect(videoPort)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("dispatcher did not exit on cancel")
+	}
+}
+
+func TestRelayFastNATRebind(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hint bool
+		max  time.Duration
+	}{
+		{"server hint", true, 175 * time.Millisecond},
+		{"legacy server silence fallback", false, 300 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, err := relay.Start(0, 8)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+			addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: srv.Addr4().Port}
+			proxy, swap, hints := startRelayPortProxy(t, addr, tc.hint)
+			sid, hostToken, clientToken, err := srv.Allocate(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			host, err := NewRelaySession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer host.Close()
+			client, err := NewRelaySession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			hostReady := make(chan error, 1)
+			go func() {
+				conn, err := host.Connect(addr.String(), sid, hostToken, client.Fingerprint(), protocol.RelayRoleHost, 3*time.Second)
+				hostReady <- err
+				if err == nil {
+					_ = serveHost(conn, nil, nil)
+				}
+			}()
+			conn, err := client.Connect(proxy, sid, clientToken, host.Fingerprint(), protocol.RelayRoleClient, 3*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := <-hostReady; err != nil {
+				t.Fatal(err)
+			}
+			if err := WaitDatagram(conn); err != nil {
+				t.Fatal(err)
+			}
+			// Keep the link healthy through several timer ticks, then refresh the
+			// last read immediately before swapping to a different outer socket.
+			initialRebinds := GetRelayRebindCount()
+			for range 20 {
+				time.Sleep(10 * time.Millisecond)
+				if err := WaitDatagram(conn); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if GetRelayRebindCount() != initialRebinds {
+				t.Fatal("steady traffic triggered a fast rebind")
+			}
+			start := time.Now()
+			swap()
+			var probe [probeLength]byte
+			probe[2] = 1
+			for {
+				if err := conn.SendDatagram(probe[:]); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(conn.Context(), 10*time.Millisecond)
+				got, err := conn.ReceiveDatagram(ctx)
+				cancel()
+				if err == nil && bytes.Equal(got, probe[:]) {
+					break
+				}
+				if time.Since(start) >= tc.max {
+					t.Fatalf("same QUIC session did not recover in %s (hints received at proxy: %d)", tc.max, hints.Load())
+				}
+			}
+			elapsed := time.Since(start)
+			t.Logf("same QUIC session recovered in %s", elapsed)
+			if elapsed >= tc.max || GetRelayRebindCount() <= initialRebinds || hints.Load() == 0 {
+				t.Fatalf("recovery evidence: time=%s, fast binds=%d, hints at proxy=%d", elapsed, GetRelayRebindCount()-initialRebinds, hints.Load())
+			}
+			if !tc.hint && elapsed < 125*time.Millisecond {
+				t.Fatalf("legacy rebind recovered before the 150ms receive-silence threshold: %s", elapsed)
+			}
+		})
+	}
+}
+
+// startRelayPortProxy keeps QUIC's local socket stable and changes only the
+// source port seen by the relay. Filtering ADRN simulates a legacy relay.
+func startRelayPortProxy(t *testing.T, server *net.UDPAddr, forwardHints bool) (string, func(), *atomic.Uint64) {
+	t.Helper()
+	front, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = front.Close() })
+	var active atomic.Pointer[net.UDPConn]
+	var client atomic.Pointer[net.UDPAddr]
+	var hints atomic.Uint64
+	open := func() *net.UDPConn {
+		conn, err := net.DialUDP("udp4", nil, server)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		go func() {
+			var raw [protocol.RelayMaxFrameLen + 2]byte
+			for {
+				n, err := conn.Read(raw[:])
+				if err != nil {
+					return
+				}
+				if active.Load() != conn {
+					continue
+				}
+				if _, ok := protocol.DecodeHintFrame(raw[:n]); ok {
+					hints.Add(1)
+					if !forwardHints {
+						continue
+					}
+				}
+				if peer := client.Load(); peer != nil {
+					_, _ = front.WriteToUDP(raw[:n], peer)
+				}
+			}
+		}()
+		return conn
+	}
+	active.Store(open())
+	next := open()
+	go func() {
+		var raw [protocol.RelayMaxFrameLen + 2]byte
+		for {
+			n, peer, err := front.ReadFromUDP(raw[:])
+			if err != nil {
+				return
+			}
+			client.Store(peer)
+			_, _ = active.Load().Write(raw[:n])
+		}
+	}()
+	return front.LocalAddr().String(), func() { active.Store(next) }, &hints
+}
 
 func TestDirectICECarriesAuthenticatedQUIC(t *testing.T) {
 	client, err := NewICESession("", true)

@@ -21,6 +21,8 @@ const (
 	DefaultUnclaimedTTL         = 35 * time.Second
 	DefaultIdleTimeout          = 60 * time.Second
 	gcInterval                  = 15 * time.Second
+	relayHintInterval           = 100 * time.Millisecond
+	relayHintMinDataLen         = 2 * protocol.RelayHintFrameLen
 )
 
 type peerEndpoint struct {
@@ -41,6 +43,7 @@ type session struct {
 	createdAt    time.Time
 	idleTimeout  time.Duration
 	lastActive   atomic.Int64 // unix nanos
+	lastHintNs   atomic.Int64
 	bytesRelayed atomic.Uint64
 
 	mu            sync.RWMutex
@@ -283,15 +286,26 @@ func (s *Server) handleData(srcConn *net.UDPConn, srcAddr *net.UDPAddr, id proto
 		return
 	}
 	var dst *peerEndpoint
+	var hint bool
 	sess.mu.RLock()
 	if sess.hostPeer.matches(srcConn, srcAddr) {
 		dst = sess.clientPeer
 	} else if sess.clientPeer.matches(srcConn, srcAddr) {
 		dst = sess.hostPeer
+	} else {
+		hint = len(frame) >= relayHintMinDataLen && (sess.hostPeer != nil || sess.clientPeer != nil)
 	}
 	sess.mu.RUnlock()
 
 	if dst == nil {
+		if hint {
+			now := time.Now().UnixNano()
+			last := sess.lastHintNs.Load()
+			if now-last >= relayHintInterval.Nanoseconds() && sess.lastHintNs.CompareAndSwap(last, now) {
+				response := protocol.EncodeHintFrame(id)
+				_, _ = srcConn.WriteToUDP(response[:], srcAddr)
+			}
+		}
 		return
 	}
 	sess.lastActive.Store(time.Now().UnixNano())

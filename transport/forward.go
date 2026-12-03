@@ -24,22 +24,159 @@ const (
 	probeLength       = 2 + 16
 	loopback          = "127.0.0.1"
 	udpPeerLockExpiry = 10 * time.Second
+	videoPort         = 47998
+	videoSocketBuffer = 256 * 1024
+	videoMaxAge       = 25 * time.Millisecond
+	videoSlowSend     = 3 * time.Millisecond
+	videoShedTime     = 10 * time.Millisecond
+	videoPendingLimit = 8 * (2 + maxGameDatagram)
 )
 
 type ForwardStats struct {
-	OversizedUDPDropped uint64
-	UDPSendErrors       uint64
+	OversizedUDPDropped      uint64
+	UDPSendErrors            uint64
+	VideoQueueDropped        uint64
+	VideoStaleDropped        uint64
+	VideoBackpressureDropped uint64
 }
 
 var (
-	oversizedUDPDropped atomic.Uint64
-	udpSendErrors       atomic.Uint64
+	oversizedUDPDropped      atomic.Uint64
+	udpSendErrors            atomic.Uint64
+	videoQueueDropped        atomic.Uint64
+	videoStaleDropped        atomic.Uint64
+	videoBackpressureDropped atomic.Uint64
 )
 
 func GetForwardStats() ForwardStats {
 	return ForwardStats{
-		OversizedUDPDropped: oversizedUDPDropped.Load(),
-		UDPSendErrors:       udpSendErrors.Load(),
+		OversizedUDPDropped:      oversizedUDPDropped.Load(),
+		UDPSendErrors:            udpSendErrors.Load(),
+		VideoQueueDropped:        videoQueueDropped.Load(),
+		VideoStaleDropped:        videoStaleDropped.Load(),
+		VideoBackpressureDropped: videoBackpressureDropped.Load(),
+	}
+}
+
+type queuedVideo struct {
+	data     []byte
+	queuedAt time.Time
+}
+
+type datagramSender struct {
+	send      func([]byte) error
+	bytesSent func() uint64
+	highMu    sync.Mutex // Serialize producers during eviction.
+	highCh    chan []byte
+	videoCh   chan queuedVideo
+}
+
+func newDatagramSender(send func([]byte) error, bytesSent func() uint64) *datagramSender {
+	return &datagramSender{
+		send:      send,
+		bytesSent: bytesSent,
+		highCh:    make(chan []byte, 64),
+		videoCh:   make(chan queuedVideo, 16),
+	}
+}
+
+func quicDatagramSender(connection *quic.Conn) *datagramSender {
+	return newDatagramSender(connection.SendDatagram, func() uint64 {
+		return connection.ConnectionStats().BytesSent
+	})
+}
+
+func (s *datagramSender) enqueue(port uint16, data []byte) {
+	if port == videoPort {
+		select {
+		case s.videoCh <- queuedVideo{data: data, queuedAt: time.Now()}:
+		default:
+			videoQueueDropped.Add(1)
+		}
+		return
+	}
+
+	s.highMu.Lock()
+	defer s.highMu.Unlock()
+	select {
+	case s.highCh <- data:
+		return
+	default:
+	}
+	select {
+	case <-s.highCh:
+	default:
+	}
+	// No other producer can fill the slot while highMu is held.
+	s.highCh <- data
+}
+
+func (s *datagramSender) run(ctx context.Context) {
+	var video queuedVideo
+	var shedUntil time.Time
+	lastSent := s.bytesSent()
+	var pendingVideo uint64
+	for ctx.Err() == nil {
+		select {
+		case data := <-s.highCh:
+			s.sendFrame(data)
+			continue
+		default:
+		}
+		if video.data == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case data := <-s.highCh:
+				s.sendFrame(data)
+			case video = <-s.videoCh:
+				// Recheck highCh in case both channels woke this select.
+			}
+			continue
+		}
+
+		now := time.Now()
+		switch {
+		case now.Sub(video.queuedAt) > videoMaxAge:
+			videoStaleDropped.Add(1)
+		case now.Before(shedUntil):
+			videoBackpressureDropped.Add(1)
+		default:
+			// Sent QUIC bytes include other traffic and packet overhead, so this
+			// estimates video backlog. Shed before video fills the 32-frame FIFO
+			// and keep the slow-send check as a fallback.
+			sent := s.bytesSent()
+			pendingVideo -= min(pendingVideo, sent-lastSent)
+			lastSent = sent
+			size := uint64(len(video.data))
+			if pendingVideo+size > videoPendingLimit {
+				videoBackpressureDropped.Add(1)
+				break
+			}
+			started := time.Now()
+			if s.sendFrame(video.data) {
+				pendingVideo += size
+			}
+			if completed := time.Now(); completed.Sub(started) >= videoSlowSend {
+				shedUntil = completed.Add(videoShedTime)
+			}
+		}
+		video = queuedVideo{}
+	}
+}
+
+func (s *datagramSender) sendFrame(data []byte) bool {
+	if err := s.send(data); err != nil {
+		udpSendErrors.Add(1)
+		return false
+	}
+	return true
+}
+
+func tuneLoopbackUDP(socket *net.UDPConn, port uint16) {
+	if port == videoPort {
+		_ = socket.SetReadBuffer(videoSocketBuffer)
+		_ = socket.SetWriteBuffer(videoSocketBuffer)
 	}
 }
 
@@ -100,8 +237,13 @@ func serveHost(connection *quic.Conn, tcpTargets, udpTargets map[uint16]uint16) 
 			return err
 		}
 		defer socket.Close()
+		tuneLoopbackUDP(socket, port)
 		udp[port] = socket
-		go forwardUDP(connection, socket, port, nil)
+	}
+	sender := quicDatagramSender(connection)
+	go sender.run(ctx)
+	for port, socket := range udp {
+		go forwardUDP(ctx, sender, socket, port, nil)
 	}
 	go func() {
 		for {
@@ -145,9 +287,7 @@ func serveHost(connection *quic.Conn, tcpTargets, udpTargets map[uint16]uint16) 
 		}
 		port := binary.BigEndian.Uint16(data)
 		if port == 0 && len(data) == probeLength {
-			if err := connection.SendDatagram(data); err != nil {
-				udpSendErrors.Add(1)
-			}
+			sender.enqueue(port, data)
 		} else if target := udp[port]; target != nil {
 			if _, err := target.Write(data[2:]); err != nil {
 				udpSendErrors.Add(1)
@@ -220,12 +360,14 @@ func ServeClient(connection *quic.Conn) error {
 // guarantee all 127.0.0.1 sockets are closed BEFORE returning (#14).
 func ServeClientWithCloser(connection *quic.Conn) (func(), error) {
 	ctx := connection.Context()
+	udpCtx, cancelUDP := context.WithCancel(ctx)
 	tcp := make(map[uint16]net.Listener, len(tcpPorts))
 	udp := make(map[uint16]*slot, len(udpPorts))
 	var localResources []io.Closer
 	var closeOnce sync.Once
 	closeListeners := func() {
 		closeOnce.Do(func() {
+			cancelUDP()
 			for _, resource := range localResources {
 				_ = resource.Close()
 			}
@@ -247,9 +389,10 @@ func ServeClientWithCloser(connection *quic.Conn) (func(), error) {
 			return nil, err
 		}
 		localResources = append(localResources, socket)
+		tuneLoopbackUDP(socket, port)
 		udp[port] = &slot{socket: socket}
 	}
-	context.AfterFunc(ctx, closeListeners)
+	context.AfterFunc(udpCtx, closeListeners)
 	for port, listener := range tcp {
 		go func(p uint16, l net.Listener) {
 			for {
@@ -281,12 +424,14 @@ func ServeClientWithCloser(connection *quic.Conn) (func(), error) {
 			}
 		}(port, listener)
 	}
+	sender := quicDatagramSender(connection)
+	go sender.run(udpCtx)
 	for port, endpoint := range udp {
-		go forwardUDP(connection, endpoint.socket, port, endpoint)
+		go forwardUDP(udpCtx, sender, endpoint.socket, port, endpoint)
 	}
 	go func() {
 		for {
-			data, err := connection.ReceiveDatagram(ctx)
+			data, err := connection.ReceiveDatagram(udpCtx)
 			if err != nil {
 				return
 			}
@@ -302,13 +447,12 @@ func ServeClientWithCloser(connection *quic.Conn) (func(), error) {
 	return closeListeners, nil
 }
 
-func forwardUDP(connection *quic.Conn, socket *net.UDPConn, port uint16, endpoint *slot) {
+func forwardUDP(ctx context.Context, sender *datagramSender, socket *net.UDPConn, port uint16, endpoint *slot) {
 	var buffer [65536]byte
-	frame := portHeader(port)
-	for {
+	for ctx.Err() == nil {
 		n, source, err := socket.ReadFromUDP(buffer[:])
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) || connection.Context().Err() != nil {
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -326,9 +470,10 @@ func forwardUDP(connection *quic.Conn, socket *net.UDPConn, port uint16, endpoin
 				continue
 			}
 		}
-		if err := connection.SendDatagram(append(frame[:2], buffer[:n]...)); err != nil {
-			udpSendErrors.Add(1)
-		}
+		frame := make([]byte, 2+n)
+		binary.BigEndian.PutUint16(frame, port)
+		copy(frame[2:], buffer[:n])
+		sender.enqueue(port, frame)
 	}
 }
 

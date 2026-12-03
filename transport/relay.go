@@ -15,9 +15,23 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// Keepalive interval stays well below QUIC MaxIdleTimeout (12s) so NAT port
-// changes trigger rapid re-binding before QUIC declares idle timeout.
-const relayKeepAliveInterval = 4 * time.Second
+const (
+	relayKeepAliveInterval = 4 * time.Second // Keep the NAT mapping alive during idle QUIC sessions.
+	relayRebindCheck       = 50 * time.Millisecond
+	relayRebindMinGap      = 100 * time.Millisecond
+	relayRebindSilence     = 150 * time.Millisecond
+	relayRecentWrite       = time.Second
+)
+
+var (
+	relayClockStart  = time.Now()
+	relayRebindCount atomic.Uint64
+)
+
+// GetRelayRebindCount returns the number of fast-path bind frames sent by this process.
+func GetRelayRebindCount() uint64 { return relayRebindCount.Load() }
+
+func relayNowNs() int64 { return time.Since(relayClockStart).Nanoseconds() }
 
 // ErrRelayBindFailed means the relay address could not be reached or did not
 // acknowledge the bind. Only these failures warrant trying another address.
@@ -135,6 +149,7 @@ func (r *RelaySession) Connect(
 		seq:       &r.seq,
 		local:     hostSynth,
 		remote:    clientSynth,
+		rebindCh:  make(chan struct{}, 1),
 	}
 	if initiator {
 		packet.local, packet.remote = clientSynth, hostSynth
@@ -150,27 +165,20 @@ func (r *RelaySession) Connect(
 	}
 	_ = udpConn.SetReadDeadline(time.Time{})
 
+	keepaliveCtx, cancelKeepalive := context.WithCancel(r.ctx)
 	keepaliveDone := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(relayKeepAliveInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-keepaliveDone:
-				return
-			case <-r.ctx.Done():
-				return
-			case <-ticker.C:
-				nextSeq := r.seq.Add(1)
-				bindFrame := protocol.EncodeBindFrame(role, sessionID, nextSeq, roleToken)
-				_, _ = udpConn.Write(bindFrame[:])
-			}
-		}
+		defer close(keepaliveDone)
+		packet.runKeepalive(keepaliveCtx)
 	}()
+	stopKeepalive := func() {
+		cancelKeepalive()
+		<-keepaliveDone
+	}
 
 	connection, qTransport, err := connectPinnedQUIC(ctx, packet, packet.remote, r.cert, remoteFingerprint, initiator)
 	if err != nil {
-		close(keepaliveDone)
+		stopKeepalive()
 		_ = udpConn.Close()
 		resetOnErr()
 		return nil, err
@@ -191,7 +199,7 @@ func (r *RelaySession) Connect(
 			_ = connection.CloseWithError(0, "ending relay session")
 		case <-connection.Context().Done():
 		}
-		close(keepaliveDone)
+		stopKeepalive()
 		_ = qTransport.Close()
 		// Send an authenticated ADCL frame so the VPS relay releases our quota slot immediately (#22).
 		closeSeq := r.seq.Add(1)
@@ -228,6 +236,67 @@ type relayPacketConn struct {
 	roleToken     protocol.RelayToken
 	seq           *atomic.Uint64
 	local, remote *net.UDPAddr
+	lastWriteNs   atomic.Int64
+	lastReadNs    atomic.Int64
+	lastRebindNs  atomic.Int64
+	rebindCh      chan struct{}
+}
+
+func (p *relayPacketConn) writeBind() (uint64, error) {
+	seq := p.seq.Add(1)
+	frame := protocol.EncodeBindFrame(p.role, p.sessionID, seq, p.roleToken)
+	p.lastRebindNs.Store(relayNowNs())
+	_, err := p.conn.Write(frame[:])
+	return seq, err
+}
+
+func (p *relayPacketConn) runKeepalive(ctx context.Context) {
+	ticker := time.NewTicker(relayRebindCheck)
+	defer ticker.Stop()
+	lastRead := p.lastReadNs.Load()
+	var nextRetry int64
+	retryDelay := relayRebindSilence
+	hintPending := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.rebindCh:
+			hintPending = true
+		case <-ticker.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+
+		write := p.lastWriteNs.Load()
+		if read := p.lastReadNs.Load(); read > lastRead {
+			lastRead = read
+			nextRetry = 0
+			retryDelay = relayRebindSilence
+		}
+		now := relayNowNs()
+		sinceBind := time.Duration(now - p.lastRebindNs.Load())
+		if sinceBind < relayRebindMinGap {
+			continue
+		}
+		silent := write > lastRead && time.Duration(now-write) < relayRecentWrite &&
+			time.Duration(now-lastRead) >= relayRebindSilence
+		if hintPending || (silent && now >= nextRetry) {
+			hintPending = false
+			if _, err := p.writeBind(); err == nil {
+				relayRebindCount.Add(1)
+			}
+			nextRetry = p.lastRebindNs.Load() + retryDelay.Nanoseconds()
+			if retryDelay == 1200*time.Millisecond {
+				retryDelay = relayKeepAliveInterval
+			} else {
+				retryDelay = min(retryDelay*2, relayKeepAliveInterval)
+			}
+		} else if sinceBind >= relayKeepAliveInterval {
+			_, _ = p.writeBind()
+		}
+	}
 }
 
 func (p *relayPacketConn) bind(ctx context.Context) error {
@@ -236,9 +305,8 @@ func (p *relayPacketConn) bind(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		seqNum := p.seq.Add(1)
-		bindFrame := protocol.EncodeBindFrame(p.role, p.sessionID, seqNum, p.roleToken)
-		if _, err := p.conn.Write(bindFrame[:]); err != nil {
+		seqNum, err := p.writeBind()
+		if err != nil {
 			return err
 		}
 		deadline := time.Now().Add(250 * time.Millisecond)
@@ -260,6 +328,7 @@ func (p *relayPacketConn) bind(ctx context.Context) error {
 			}
 			// Require exact sequence match with the bind attempt just transmitted (#16).
 			if id, ackSeq, ok := protocol.DecodeAckFrame(buf[:n]); ok && id == p.sessionID && ackSeq == seqNum {
+				p.lastReadNs.Store(relayNowNs())
 				return nil
 			}
 		}
@@ -280,13 +349,26 @@ func (p *relayPacketConn) ReadFrom(dst []byte) (int, net.Addr, error) {
 		if n > protocol.RelayMaxFrameLen {
 			continue
 		}
-		if _, _, isAck := protocol.DecodeAckFrame(raw[:n]); isAck {
+		if id, ok := protocol.DecodeHintFrame(raw[:n]); ok {
+			if id == p.sessionID {
+				select {
+				case p.rebindCh <- struct{}{}:
+				default:
+				}
+			}
+			continue
+		}
+		if id, _, ok := protocol.DecodeAckFrame(raw[:n]); ok {
+			if id == p.sessionID {
+				p.lastReadNs.Store(relayNowNs())
+			}
 			continue
 		}
 		id, payload, ok := protocol.DecodeDataFrame(raw[:n])
 		if !ok || id != p.sessionID {
 			continue
 		}
+		p.lastReadNs.Store(relayNowNs())
 		// Never silently truncate a QUIC packet if caller buffer is smaller than payload.
 		if len(payload) > len(dst) {
 			continue
@@ -306,6 +388,7 @@ func (p *relayPacketConn) WriteTo(payload []byte, destination net.Addr) (int, er
 	var frame [protocol.RelayMaxFrameLen]byte
 	protocol.WriteDataHeader(frame[:protocol.RelayDataHeaderLen], p.sessionID)
 	copy(frame[protocol.RelayDataHeaderLen:], payload)
+	p.lastWriteNs.Store(relayNowNs())
 	if _, err := p.conn.Write(frame[:protocol.RelayDataHeaderLen+len(payload)]); err != nil {
 		return 0, err
 	}
