@@ -1,6 +1,7 @@
 package com.limelight.nvstream;
 
 import android.util.Base64;
+import android.os.SystemClock;
 
 import com.limelight.BuildConfig;
 import com.limelight.LimeLog;
@@ -18,6 +19,10 @@ import java.io.InterruptedIOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.Inet6Address;
+import java.net.NetworkInterface;
+import java.util.Enumeration;
+import java.util.concurrent.ConcurrentHashMap;
 import java.net.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -45,19 +50,17 @@ import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
 
-/** Selects an optimal route (P2P -> LAN Direct -> Docker IPv6 Relay -> Docker IPv4 Relay) before launching an app. */
+/** Selects authenticated LAN or native public relay addresses. */
 public final class ApolloRouteSelector {
     private static final String RELAY_IPV6 = BuildConfig.APOLLO_ROUTE_RELAY_IPV6;
     private static final String RELAY_IPV4 = BuildConfig.APOLLO_ROUTE_RELAY_IPV4;
     private static final int HTTP_PORT = 47989;
-    private static final int HTTPS_PORT = 47984;
     private static final int HEALTH_PORT = 49017;
     private static final int BASE64_FLAGS = Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING;
     private static final int MAX_RESPONSE_BYTES = 16384;
 
     public enum RouteMode {
         AUTO("auto"),
-        P2P("p2p"),
         DIRECT("direct"),
         RELAY_IPV6("relay_v6"),
         RELAY_IPV4("relay_v4");
@@ -77,8 +80,7 @@ public final class ApolloRouteSelector {
     }
 
     public enum RouteStep {
-        P2P(ApolloIceRoute.LABEL),
-        DIRECT("校园网直连"),
+        DIRECT("局域网直连"),
         RELAY_IPV6("公网 IPv6 中转"),
         RELAY_IPV4("公网 IPv4 中转");
 
@@ -90,12 +92,12 @@ public final class ApolloRouteSelector {
     }
 
     private static final List<RouteStep> DEFAULT_ORDER = Collections.unmodifiableList(Arrays.asList(
-            RouteStep.P2P, RouteStep.DIRECT, RouteStep.RELAY_IPV6, RouteStep.RELAY_IPV4));
+            RouteStep.DIRECT, RouteStep.RELAY_IPV6, RouteStep.RELAY_IPV4));
 
     public static List<RouteStep> planSteps(RouteMode mode, boolean fallback) {
         if (mode == null || mode == RouteMode.AUTO) return DEFAULT_ORDER;
         RouteStep primary = RouteStep.valueOf(mode.name());
-        if (!fallback) return Collections.singletonList(primary);
+        if (!fallback || mode == RouteMode.DIRECT) return Collections.singletonList(primary);
 
         List<RouteStep> steps = new ArrayList<>(DEFAULT_ORDER);
         steps.remove(primary);
@@ -169,14 +171,18 @@ public final class ApolloRouteSelector {
         public final int httpsPort;
         public final RouteStep step;
         public final String description;
-        public final ApolloIceRoute bridge;
+        public final int portOffset;
 
-        Selection(ComputerDetails.AddressTuple address, RouteStep step, ApolloIceRoute bridge) {
+        public Selection(ComputerDetails.AddressTuple address, RouteStep step, int portOffset) {
             this.address = address;
-            this.httpsPort = HTTPS_PORT;
+            this.httpsPort = address.port - 5;
             this.step = step;
             this.description = step.defaultDescription;
-            this.bridge = bridge;
+            this.portOffset = portOffset;
+        }
+
+        public NvHTTP openHttp(String clientId, X509Certificate cert, LimelightCryptoProvider identity) throws IOException {
+            return new NvHTTP(address, httpsPort, clientId, cert, identity, portOffset);
         }
     }
 
@@ -208,27 +214,6 @@ public final class ApolloRouteSelector {
         }
     }
 
-    /** Discovers a live LAN IPv4 address for an AuDesk v2 host profile (used for polling & direct connect). */
-    public static ComputerDetails.AddressTuple discoverVerifiedLanAddressV2(
-            ApolloRouteStore.Profile profile, LimelightCryptoProvider identity, CancelHandle cancelHandle) {
-        if (profile == null) return null;
-        try {
-            JSONObject lan = queryLanV2(profile, identity, cancelHandle);
-            if (!lan.optBoolean("available", false)) return null;
-            String ipv4 = lan.optString("ipv4", "");
-            int udpPort = lan.optInt("udp_port", HEALTH_PORT);
-            String probeKey = lan.optString("probe_key", "");
-            if (!isPrivateIpv4(ipv4) || udpPort < 1024 || udpPort > 65535 || probeKey.isEmpty()) {
-                return null;
-            }
-            byte[] keyBytes = decodeCanonicalBase64(probeKey, 32);
-            verifyUdp(ipv4, udpPort, keyBytes, cancelHandle);
-            return new ComputerDetails.AddressTuple(ipv4, HTTP_PORT);
-        } catch (Exception ignored) {
-            return null;
-        }
-    }
-
     public static Selection select(LimelightCryptoProvider identity, X509Certificate serverCertificate,
                                    String clientId, String hostUuid) {
         return select(identity, serverCertificate, clientId, hostUuid, RouteMode.AUTO, true, null, null);
@@ -251,14 +236,12 @@ public final class ApolloRouteSelector {
         return selectWithExecutor(steps, step -> {
             try {
                 switch (step) {
-                    case P2P:
-                        return verifyIceLegacy(identity, serverCertificate, clientId, hostUuid, cancelHandle);
                     case DIRECT:
                         return verifyDirectLegacy(identity, serverCertificate, clientId, hostUuid, cancelHandle);
                     case RELAY_IPV6:
                     case RELAY_IPV4:
                         String address = step == RouteStep.RELAY_IPV6 ? RELAY_IPV6 : RELAY_IPV4;
-                        return address.isEmpty() ? null : verifyHost(address, step,
+                        return address.isEmpty() ? null : verifyHost(new Selection(new ComputerDetails.AddressTuple(address, HTTP_PORT), step, 0),
                                 identity, serverCertificate, clientId, hostUuid, cancelHandle);
                     default:
                         throw new AssertionError(step);
@@ -272,59 +255,142 @@ public final class ApolloRouteSelector {
         }, progressListener, cancelHandle);
     }
 
-    private static Selection selectV2(ApolloRouteStore.Profile profile, LimelightCryptoProvider identity,
-                                      X509Certificate serverCertificate, String clientId, String hostUuid,
-                                      RouteMode mode, boolean fallback, ProgressListener progressListener,
-                                      CancelHandle cancelHandle) {
-        List<RouteStep> steps = configuredSteps(profile, mode, fallback);
-        return selectWithExecutor(steps, step -> {
-            AuDeskBridgeManager.Slot streamSlot = null;
-            try {
-                if (step == RouteStep.DIRECT) {
-                    return verifyDirectV2(profile, identity, serverCertificate, clientId, hostUuid, cancelHandle);
-                }
-                if (step == RouteStep.RELAY_IPV6 && !AuDeskBridgeManager.shouldTryRelayIpv6(profile)) return null;
-                streamSlot = AuDeskBridgeManager.acquireStreamSlot(profile.apolloCertSha256, cancelHandle);
-                if (streamSlot == null) return null;
+    private static final long IPV6_COOLDOWN_MS = TimeUnit.MINUTES.toMillis(5);
+    private static final ConcurrentHashMap<String, Long> ipv6Failures = new ConcurrentHashMap<>();
+    private static long ipv6Generation;
 
-                CancelHandle slotCancel = streamSlot.cancelHandle();
-                ApolloIceRoute bridge;
-                switch (step) {
-                    case P2P:
-                        bridge = ApolloIceRoute.connectIceV2(profile, identity, slotCancel);
-                        break;
-                    case RELAY_IPV6:
-                        bridge = AuDeskBridgeManager.connectRelayIpv6(profile, identity, slotCancel);
-                        break;
-                    case RELAY_IPV4:
-                        bridge = ApolloIceRoute.connectRelayV2(profile, false, identity, slotCancel);
-                        break;
-                    default:
-                        throw new AssertionError(step);
-                }
-                Selection result = verifyBridgedRoute(bridge, step, identity, serverCertificate,
-                        clientId, hostUuid, slotCancel);
-                if (result == null || !AuDeskBridgeManager.attachBridge(streamSlot, result.bridge)) return null;
-                streamSlot = null; // Closing result.bridge now releases the slot.
-                return result;
-            } catch (Exception error) {
-                if (!isCancelledOrInterrupted(cancelHandle)) {
-                    LimeLog.info("AuDesk " + step + " route unavailable: " + error.getClass().getSimpleName());
-                }
-                return null;
-            } finally {
-                if (streamSlot != null) {
-                    AuDeskBridgeManager.releaseSlot(streamSlot);
-                }
-            }
-        }, progressListener, cancelHandle);
+    private static Selection selectV2(ApolloRouteStore.Profile profile, LimelightCryptoProvider identity,
+                                      X509Certificate cert, String clientId, String uuid,
+                                      RouteMode mode, boolean fallback, ProgressListener progress,
+                                      CancelHandle cancel) {
+        return tryRoutes(profile, identity, mode, fallback, progress, cancel,
+                route -> verifyHost(route, identity, cert, clientId, uuid, cancel));
     }
 
-    static List<RouteStep> configuredSteps(ApolloRouteStore.Profile profile, RouteMode mode, boolean fallback) {
+    public interface RouteOperation<T> {
+        T run(Selection route) throws Exception;
+    }
+
+    public static <T> T tryRoutes(ApolloRouteStore.Profile profile, LimelightCryptoProvider identity,
+                                  RouteMode mode, boolean fallback, ProgressListener listener,
+                                  CancelHandle cancel, RouteOperation<T> operation) {
+        return tryRoutes(profile, identity, mode, fallback, listener, cancel, operation,
+                ApolloRouteSelector::hasGlobalIpv6Address);
+    }
+
+    static <T> T tryRoutes(ApolloRouteStore.Profile profile, LimelightCryptoProvider identity,
+                          RouteMode mode, boolean fallback, ProgressListener listener,
+                          CancelHandle cancel, RouteOperation<T> operation,
+                          java.util.function.BooleanSupplier globalIpv6) {
+        long generation;
+        synchronized (ipv6Failures) {
+            generation = ipv6Generation;
+        }
+        JSONObject lan = null;
+        try {
+            lan = queryLanV2(profile, identity, cancel);
+            ApolloRouteStore.updateHostName(profile, lan);
+            profile = ApolloRouteStore.updateRelayEndpoints(profile, lan);
+        } catch (RouteAuthorizationException rejected) {
+            return null;
+        } catch (Exception unavailable) {
+            // With an unreachable directory, use the previously advertised relay.
+        }
+        List<RouteStep> steps = configuredSteps(profile, mode, fallback, globalIpv6);
+        String ipv6Key = ipv6Key(profile);
+        boolean ipv6Failed = false;
+        RouteStep previous = null;
+        for (int index = 0; index < steps.size(); index++) {
+            if (isCancelledOrInterrupted(cancel)) return null;
+            RouteStep step = steps.get(index);
+            if (listener != null) listener.onStepStarted(step, previous, index + 1, steps.size());
+            if (isCancelledOrInterrupted(cancel)) return null;
+            try {
+                ComputerDetails.AddressTuple address = step == RouteStep.DIRECT
+                        ? verifyLan(lan, profile.apolloHttpPort, cancel)
+                        : profile.getRelayAddress(step == RouteStep.RELAY_IPV6);
+                if (address != null) {
+                    T result = operation.run(new Selection(address, step,
+                            step == RouteStep.DIRECT ? 0 : profile.getRelayPortOffset()));
+                    if (isCancelledOrInterrupted(cancel)) return null;
+                    if (result != null) {
+                        synchronized (ipv6Failures) {
+                            if (generation == ipv6Generation) {
+                                if (step == RouteStep.RELAY_IPV6) {
+                                    ipv6Failures.remove(ipv6Key);
+                                } else if (ipv6Failed) {
+                                    long now = SystemClock.elapsedRealtime();
+                                    ipv6Failures.entrySet().removeIf(entry -> entry.getValue() <= now);
+                                    ipv6Failures.put(ipv6Key, now + IPV6_COOLDOWN_MS);
+                                }
+                            }
+                        }
+                        return result;
+                    }
+                }
+            } catch (Exception error) {
+                if (!isCancelledOrInterrupted(cancel)) {
+                    LimeLog.info("AuDesk " + step + " route unavailable: " + error.getClass().getSimpleName());
+                }
+            }
+            ipv6Failed |= step == RouteStep.RELAY_IPV6;
+            previous = step;
+        }
+        return null;
+    }
+
+    private static String ipv6Key(ApolloRouteStore.Profile profile) {
+        return profile.apolloCertSha256 + ":" + profile.relayIpv6 + ":" + profile.getRelayPortOffset();
+    }
+
+    public static void resetIpv6Cooldown() {
+        synchronized (ipv6Failures) {
+            ipv6Generation++;
+            ipv6Failures.clear();
+        }
+    }
+
+    private static boolean hasGlobalIpv6Address() {
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                NetworkInterface nic = interfaces.nextElement();
+                if (!nic.isUp() || nic.isLoopback()) continue;
+                for (InetAddress addr : Collections.list(nic.getInetAddresses())) {
+                    if (addr instanceof Inet6Address && (addr.getAddress()[0] & 0xe0) == 0x20) return true;
+                }
+            }
+        } catch (IOException ignored) {
+        }
+        return false;
+    }
+
+    private static List<RouteStep> configuredSteps(ApolloRouteStore.Profile profile, RouteMode mode,
+                                                   boolean fallback, java.util.function.BooleanSupplier globalIpv6) {
         List<RouteStep> steps = new ArrayList<>(planSteps(mode, fallback));
-        if (!AuDeskBridgeManager.shouldTryRelayIpv6(profile)) steps.remove(RouteStep.RELAY_IPV6);
-        if (!profile.hasRelay(false)) steps.remove(RouteStep.RELAY_IPV4);
+        if (profile.getRelayAddress(true) == null || (mode != RouteMode.RELAY_IPV6 &&
+                (!globalIpv6.getAsBoolean() ||
+                        ipv6Failures.getOrDefault(ipv6Key(profile), 0L) > SystemClock.elapsedRealtime()))) {
+            steps.remove(RouteStep.RELAY_IPV6);
+        }
+        if (profile.getRelayAddress(false) == null) steps.remove(RouteStep.RELAY_IPV4);
         return steps;
+    }
+
+    public static Selection selectControl(ApolloRouteStore.Profile profile, LimelightCryptoProvider identity,
+                                          X509Certificate cert, String clientId, String uuid) {
+        return tryRoutes(profile, identity, RouteMode.AUTO, true, null, null, route -> {
+            NvHTTP http = route.openHttp(clientId, cert, identity);
+            ComputerDetails details = cert == null ? http.getUnpairedRouteDetails() : http.getPairedRouteDetails();
+            return uuid == null || uuid.equalsIgnoreCase(details.uuid) ? route : null;
+        });
+    }
+
+    public static NvHTTP openControl(ApolloRouteStore.Profile profile, LimelightCryptoProvider identity,
+                                     X509Certificate cert, String clientId, String uuid) throws IOException {
+        Selection route = selectControl(profile, identity, cert, clientId, uuid);
+        if (route == null) throw new IOException("No reachable AuDesk route");
+        return route.openHttp(clientId, cert, identity);
     }
 
     static List<RouteStep> configuredSteps(RouteMode mode, boolean fallback, boolean ipv6, boolean ipv4) {
@@ -349,7 +415,6 @@ public final class ApolloRouteSelector {
 
             Selection selection = executor.execute(step);
             if (isCancelledOrInterrupted(cancelHandle)) {
-                if (selection != null && selection.bridge != null) selection.bridge.close();
                 return null;
             }
             if (selection != null) return selection;
@@ -366,46 +431,18 @@ public final class ApolloRouteSelector {
         if (isCancelledOrInterrupted(cancelHandle)) throw new InterruptedIOException("Apollo route cancelled");
     }
 
-    private static Selection verifyBridgedRoute(ApolloIceRoute bridge, RouteStep step,
-                                                LimelightCryptoProvider identity, X509Certificate serverCertificate,
-                                                String clientId, String hostUuid, CancelHandle cancelHandle)
-            throws Exception {
-        if (bridge == null) return null;
-
-        Runnable unregister = cancelHandle == null ? () -> {} : cancelHandle.registerHook(bridge::close);
-        Selection selection = null;
-        try {
-            Selection route = verifyHost("127.0.0.1", step, identity,
-                    serverCertificate, clientId, hostUuid, cancelHandle);
-            selection = new Selection(route.address, route.step, bridge);
-        } finally {
-            unregister.run();
-            if (selection == null || isCancelledOrInterrupted(cancelHandle)) {
-                bridge.close();
-                selection = null;
-            }
-        }
-        return selection;
+    private static ComputerDetails.AddressTuple verifyLan(JSONObject lan, int httpPort,
+                                                          CancelHandle cancel) throws Exception {
+        if (lan == null || !lan.optBoolean("available", false)) return null;
+        String address = lan.optString("ipv4", "");
+        int expires = lan.optInt("expires_in", 0);
+        if (!isPrivateIpv4(address) || lan.optInt("udp_port", 0) != HEALTH_PORT ||
+                expires <= 0 || expires > 75) return null;
+        verifyUdp(address, HEALTH_PORT, decodeCanonicalBase64(lan.getString("probe_key"), 32), cancel);
+        return new ComputerDetails.AddressTuple(address, httpPort);
     }
 
-    private static Selection verifyDirectV2(ApolloRouteStore.Profile profile, LimelightCryptoProvider identity,
-                                            X509Certificate serverCertificate, String clientId, String hostUuid,
-                                            CancelHandle cancelHandle) throws Exception {
-        JSONObject lan = queryLanV2(profile, identity, cancelHandle);
-        if (!lan.optBoolean("available", false)) {
-            throw new IOException("主机当前未上报局域网直连地址");
-        }
-        String address = lan.getString("ipv4");
-        int udpPort = lan.optInt("udp_port", HEALTH_PORT);
-        int expiresIn = lan.optInt("expires_in", 0);
-        if (!isPrivateIpv4(address) || udpPort < 1024 || udpPort > 65535 || expiresIn <= 0 || expiresIn > 120) {
-            throw new IOException("直连候选已失效或地址无效");
-        }
-        byte[] udpKey = decodeCanonicalBase64(lan.getString("probe_key"), 32);
-        verifyUdp(address, udpPort, udpKey, cancelHandle);
-        return verifyHost(address, RouteStep.DIRECT, identity,
-                serverCertificate, clientId, hostUuid, cancelHandle);
-    }
+    private static final class RouteAuthorizationException extends IOException {}
 
     private static JSONObject queryLanV2(ApolloRouteStore.Profile profile, LimelightCryptoProvider identity,
                                          CancelHandle cancelHandle) throws Exception {
@@ -418,43 +455,12 @@ public final class ApolloRouteSelector {
         Call call = httpClient().build().newCall(request);
         Runnable unregister = cancelHandle == null ? () -> {} : cancelHandle.registerHook(call::cancel);
         try (Response response = call.execute()) {
-            JSONObject obj = new JSONObject(readResponse(response));
-            ApolloRouteStore.updateHostName(profile, obj);
-            // Keep cached relay/STUN endpoints fresh whenever VPS responds.
-            ApolloRouteStore.updateRelayEndpoints(
-                    profile.apolloCertSha256,
-                    obj.optInt("stun_port", 0),
-                    obj.optInt("relay_port", 0),
-                    obj.optString("relay_ipv4", ""),
-                    obj.optString("relay_ipv6", "")
-            );
-            return obj;
+            if (response.code() == 401 || response.code() == 403 || response.code() == 404) {
+                throw new RouteAuthorizationException();
+            }
+            return new JSONObject(readResponse(response));
         } finally {
             unregister.run();
-        }
-    }
-
-    private static Selection verifyIceLegacy(LimelightCryptoProvider identity, X509Certificate serverCertificate,
-                                             String clientId, String hostUuid, CancelHandle cancelHandle)
-            throws Exception {
-        // Coordinate legacy ICE stream bridge through AuDeskBridgeManager too (#14).
-        AuDeskBridgeManager.Slot streamSlot = AuDeskBridgeManager.acquireStreamSlot("legacy-ice", cancelHandle);
-        if (streamSlot == null) return null;
-        try {
-            Selection result = verifyBridgedRoute(ApolloIceRoute.connect(identity, streamSlot.cancelHandle()),
-                    RouteStep.P2P, identity, serverCertificate, clientId, hostUuid, streamSlot.cancelHandle());
-            if (result != null && result.bridge != null) {
-                if (!AuDeskBridgeManager.attachBridge(streamSlot, result.bridge)) {
-                    result.bridge.close();
-                    return null;
-                }
-                streamSlot = null;
-            }
-            return result;
-        } finally {
-            if (streamSlot != null) {
-                AuDeskBridgeManager.releaseSlot(streamSlot);
-            }
         }
     }
 
@@ -471,7 +477,7 @@ public final class ApolloRouteSelector {
         }
         byte[] udpKey = decodeCanonicalBase64(route.getString("udpKey"), 32);
         verifyUdp(address, HEALTH_PORT, udpKey, cancelHandle);
-        return verifyHost(address, RouteStep.DIRECT, identity,
+        return verifyHost(new Selection(new ComputerDetails.AddressTuple(address, HTTP_PORT), RouteStep.DIRECT, 0), identity,
                 serverCertificate, clientId, hostUuid, cancelHandle);
     }
 
@@ -577,19 +583,18 @@ public final class ApolloRouteSelector {
         throw new IOException("直连 UDP 健康检查失败");
     }
 
-    private static Selection verifyHost(String address, RouteStep step, LimelightCryptoProvider identity,
+    private static Selection verifyHost(Selection route, LimelightCryptoProvider identity,
                                         X509Certificate serverCertificate, String clientId, String hostUuid,
                                         CancelHandle cancelHandle)
             throws Exception {
         checkCancelled(cancelHandle);
-        ComputerDetails.AddressTuple candidate = new ComputerDetails.AddressTuple(address, HTTP_PORT);
-        NvHTTP appHttp = new NvHTTP(candidate, HTTPS_PORT, clientId, serverCertificate, identity);
+        NvHTTP appHttp = route.openHttp(clientId, serverCertificate, identity);
         ComputerDetails details = appHttp.getPairedRouteDetails(
                 cancelHandle == null ? null : call -> cancelHandle.registerHook(call::cancel));
         if (details.pairState != PairingManager.PairState.PAIRED || !hostUuid.equalsIgnoreCase(details.uuid)) {
             throw new IOException("此线路未通过已配对主机验证");
         }
-        return new Selection(candidate, step, null);
+        return route;
     }
 
     private static String readResponse(Response response) throws IOException {

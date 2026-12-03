@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -32,6 +35,10 @@ type ClientRecord struct {
 }
 
 type HostRecord struct {
+	WGPublicKey      string                   `json:"wg_public_key,omitempty"`
+	WGIP             string                   `json:"wg_ip,omitempty"`
+	PortSlot         int                      `json:"port_slot"`
+	ApolloHTTPPort   int                      `json:"apollo_http_port"`
 	HostID           string                   `json:"host_id"`
 	Name             string                   `json:"name"`
 	ApolloCertSHA256 string                   `json:"apollo_cert_sha256"`
@@ -53,6 +60,9 @@ type pairTicket struct {
 }
 
 type Store struct {
+	subnet          netip.Prefix
+	reserved        ReservedPorts
+	mutationMu      sync.Mutex // Serializes durable host mutations while network I/O runs without mu.
 	mu              sync.RWMutex
 	closed          bool
 	dataDir         string
@@ -67,6 +77,13 @@ type Store struct {
 }
 
 func Open(dataDir, envEnrollToken string) (*Store, error) {
+	return OpenWithSubnet(dataDir, envEnrollToken, netip.MustParsePrefix(DefaultWGSubnet), ReservedPorts{})
+}
+
+func OpenWithSubnet(dataDir, envEnrollToken string, subnet netip.Prefix, reserved ReservedPorts) (*Store, error) {
+	if !subnet.Addr().Is4() || subnet.Bits() > 29 || subnet != subnet.Masked() {
+		return nil, errors.New("WireGuard subnet must be a canonical IPv4 network with at least eight addresses")
+	}
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
@@ -105,6 +122,8 @@ func Open(dataDir, envEnrollToken string) (*Store, error) {
 	}
 
 	s := &Store{
+		subnet:          subnet,
+		reserved:        ReservedPorts{TCP: slices.Clone(reserved.TCP), UDP: slices.Clone(reserved.UDP)},
 		dataDir:         dataDir,
 		statePath:       filepath.Join(dataDir, "state.json"),
 		lockFile:        lockFile,
@@ -119,10 +138,16 @@ func Open(dataDir, envEnrollToken string) (*Store, error) {
 		releaseDirLock(lockFile)
 		return nil, err
 	}
+	if err := s.validateNetwork(); err != nil {
+		releaseDirLock(lockFile)
+		return nil, err
+	}
 	return s, nil
 }
 
 func (s *Store) Close() {
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
 	s.mu.Lock()
 	s.closed = true
 	lf := s.lockFile
@@ -148,20 +173,32 @@ func (s *Store) VerifyEnrollToken(token string) bool {
 
 // EnrollHost always creates a brand-new host record with a unique host_id.
 // Shared enroll tokens cannot overwrite an existing host's credentials.
-func (s *Store) EnrollHost(name, apolloCertSHA256 string) (*HostRecord, string, error) {
-	cleanName, err := protocol.SanitizeLabel(name, protocol.MaxHostNameLen)
+func (s *Store) EnrollHost(req protocol.EnrollHostRequest, change NetworkChange) (*HostRecord, string, error) {
+	cleanName, err := protocol.SanitizeLabel(req.Name, protocol.MaxHostNameLen)
 	if err != nil {
 		return nil, "", fmt.Errorf("host name: %w", err)
 	}
-	cleanCert, err := protocol.NormalizeFingerprint(apolloCertSHA256)
+	cleanCert, err := protocol.NormalizeFingerprint(req.ApolloCertSHA256)
 	if err != nil {
 		return nil, "", fmt.Errorf("apollo_cert_sha256: %w", err)
 	}
+	if req.ApolloHTTPPort == 0 {
+		req.ApolloHTTPPort = protocol.DefaultApolloHTTPPort
+	}
+	if err := protocol.ValidateWGPublicKey(req.WGPublicKey); err != nil {
+		return nil, "", err
+	}
+	if _, err := protocol.ApolloPorts(req.ApolloHTTPPort); err != nil {
+		return nil, "", err
+	}
+
 	newToken, err := protocol.RandomToken(32)
 	if err != nil {
 		return nil, "", err
 	}
 
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -181,8 +218,10 @@ func (s *Store) EnrollHost(name, apolloCertSHA256 string) (*HostRecord, string, 
 		}
 	}
 
-	candidateHosts := cloneHostMap(s.hosts)
+	candidateHosts := maps.Clone(s.hosts)
 	rec := &HostRecord{
+		WGPublicKey:      req.WGPublicKey,
+		ApolloHTTPPort:   req.ApolloHTTPPort,
 		HostID:           hostID,
 		Name:             cleanName,
 		ApolloCertSHA256: cleanCert,
@@ -191,32 +230,33 @@ func (s *Store) EnrollHost(name, apolloCertSHA256 string) (*HostRecord, string, 
 		LastSeenAt:       now,
 		Clients:          make(map[string]*ClientRecord),
 	}
-	candidateHosts[hostID] = rec
-
-	if err := s.saveHostsLocked(candidateHosts); err != nil {
+	if err := s.allocateNetworkLocked(rec); err != nil {
 		return nil, "", err
 	}
-	s.hosts = candidateHosts
+	candidateHosts[hostID] = rec
+	if err := s.commitNetworkLocked(candidateHosts, nil, rec, change); err != nil {
+		return nil, "", err
+	}
 	return cloneHost(rec), newToken, nil
 }
 
 // RotateHost updates name/cert and rotates host_token only after proving ownership of the current host_token.
-func (s *Store) RotateHost(hostID, currentToken, newName, newApolloCertSHA256 string) (*HostRecord, string, error) {
+func (s *Store) RotateHost(hostID, currentToken string, req protocol.RotateHostRequest, change NetworkChange) (*HostRecord, string, error) {
 	if !protocol.IsHexID(hostID, 16) || currentToken == "" {
-		return nil, "", errors.New("unauthorized host")
+		return nil, "", ErrUnauthorized
 	}
 	var cleanName string
-	if strings.TrimSpace(newName) != "" {
+	if strings.TrimSpace(req.Name) != "" {
 		var err error
-		cleanName, err = protocol.SanitizeLabel(newName, protocol.MaxHostNameLen)
+		cleanName, err = protocol.SanitizeLabel(req.Name, protocol.MaxHostNameLen)
 		if err != nil {
 			return nil, "", fmt.Errorf("host name: %w", err)
 		}
 	}
 	var cleanCert string
-	if strings.TrimSpace(newApolloCertSHA256) != "" {
+	if strings.TrimSpace(req.ApolloCertSHA256) != "" {
 		var err error
-		cleanCert, err = protocol.NormalizeFingerprint(newApolloCertSHA256)
+		cleanCert, err = protocol.NormalizeFingerprint(req.ApolloCertSHA256)
 		if err != nil {
 			return nil, "", fmt.Errorf("apollo_cert_sha256: %w", err)
 		}
@@ -226,6 +266,8 @@ func (s *Store) RotateHost(hostID, currentToken, newName, newApolloCertSHA256 st
 		return nil, "", err
 	}
 
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -234,23 +276,42 @@ func (s *Store) RotateHost(hostID, currentToken, newName, newApolloCertSHA256 st
 
 	existing, ok := s.hosts[hostID]
 	if !ok || !protocol.ConstantTimeSecretMatch(currentToken, existing.TokenSHA256) {
-		return nil, "", errors.New("unauthorized host")
+		return nil, "", ErrUnauthorized
 	}
-	candidateHosts := cloneHostMap(s.hosts)
-	rec := candidateHosts[hostID]
+	candidateHosts := maps.Clone(s.hosts)
+	updated := *existing
+	rec := &updated
+	candidateHosts[hostID] = rec
 	if cleanName != "" {
 		rec.Name = cleanName
 	}
 	if cleanCert != "" {
 		rec.ApolloCertSHA256 = cleanCert
 	}
+	if req.WGPublicKey != "" {
+		if err := protocol.ValidateWGPublicKey(req.WGPublicKey); err != nil {
+			return nil, "", err
+		}
+		rec.WGPublicKey = req.WGPublicKey
+	}
+	if req.ApolloHTTPPort != 0 {
+		if _, err := protocol.ApolloPorts(req.ApolloHTTPPort); err != nil {
+			return nil, "", err
+		}
+		rec.ApolloHTTPPort = req.ApolloHTTPPort
+	}
+	if rec.WGPublicKey != "" {
+		if err := s.allocateNetworkLocked(rec); err != nil {
+			return nil, "", err
+		}
+	}
+
 	rec.TokenSHA256 = protocol.HashSecret(newToken)
 	rec.LastSeenAt = s.nowFunc().Unix()
 
-	if err := s.saveHostsLocked(candidateHosts); err != nil {
+	if err := s.commitNetworkLocked(candidateHosts, existing, rec, change); err != nil {
 		return nil, "", err
 	}
-	s.hosts = candidateHosts
 	return cloneHost(rec), newToken, nil
 }
 
@@ -332,6 +393,8 @@ func (s *Store) CreatePairCode(hostID string, ttl time.Duration) (string, int64,
 // ClaimPairCode transactionally persists client authorization BEFORE consuming
 // the pair code or publishing in-memory state, preventing memory/disk divergence.
 func (s *Store) ClaimPairCode(pairCode, deviceName, clientCertPEM string) (*HostRecord, *ClientRecord, error) {
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
 	if !protocol.IsBase64URL(pairCode, 32, 64) {
 		return nil, nil, errors.New("invalid pair code")
 	}
@@ -478,6 +541,8 @@ func (s *Store) HasAuthorizedClient(hostID, clientCertSHA256 string) bool {
 }
 
 func (s *Store) RevokeClient(hostID, clientCertSHA256 string) (bool, error) {
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
 	cleanFP, err := protocol.NormalizeFingerprint(clientCertSHA256)
 	if err != nil {
 		return false, err
@@ -579,8 +644,21 @@ func (s *Store) saveHostsLocked(hosts map[string]*HostRecord) error {
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(s.statePath, encoded, 0600)
+	err = atomicWriteFile(s.statePath, encoded, 0600)
+	var syncErr *directorySyncError
+	if errors.As(err, &syncErr) {
+		// Rename already published the candidate. Restore the last committed
+		// records before reporting a directory fsync failure to the caller.
+		previous, marshalErr := json.MarshalIndent(diskState{Version: stateFormatVersion, Hosts: s.hosts}, "", "  ")
+		if marshalErr != nil {
+			return errors.Join(err, marshalErr)
+		}
+		return errors.Join(err, atomicWriteFile(s.statePath, previous, 0600))
+	}
+	return err
 }
+
+type directorySyncError struct{ error }
 
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
@@ -614,7 +692,7 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	if err := syncDir(dir); err != nil {
-		return fmt.Errorf("sync parent directory: %w", err)
+		return &directorySyncError{fmt.Errorf("sync parent directory: %w", err)}
 	}
 	cleanup = false
 	return nil

@@ -107,9 +107,9 @@ public class ApolloRouteStoreTest {
         assertFalse(ApolloRouteSelector.appliesTo(cert));
 
         Profile p1 = new Profile("https://vps1.example.com", "0123456789abcdef", "Dorm-PC", fp,
-                3478, 3479, "203.0.113.10", "2001:db8::10", 1700000000L);
-        Profile p2 = new Profile("https://vps2.example.com", "fedcba9876543210", "Office-PC", repeatHex("cd", 32),
-                3478, 3479, "198.51.100.20", "", 1700000100L);
+                47989, 0, "203.0.113.10", "2001:db8::10", 1700000000L);
+        Profile p2 = new Profile("https://vps1.example.com", "fedcba9876543210", "Office-PC", repeatHex("cd", 32),
+                47989, 100, "203.0.113.10", "", 1700000100L);
         ApolloRouteStore.saveProfile(context, p1);
         ApolloRouteStore.saveProfile(context, p2);
 
@@ -122,25 +122,26 @@ public class ApolloRouteStoreTest {
 
         Profile found = ApolloRouteStore.findByCert(cert);
         assertNotNull(found);
-        assertEquals("stun:vps1.example.com:3478", found.getStunUrl());
-        assertEquals("[2001:db8::10]:3479", found.getRelayTarget(true));
-        assertEquals("203.0.113.10:3479", found.getRelayTarget(false));
+        assertEquals(48089, ApolloRouteStore.findByCertSha256(p2.apolloCertSha256).getRelayAddress(false).port);
+        assertEquals("[2001:db8::10]:47989", found.getRelayAddress(true).toString());
+        assertEquals("203.0.113.10:47989", found.getRelayAddress(false).toString());
 
         // Dynamic relay endpoint update persists cleanly AND empty string clears withdrawn IPv6 (#28).
-        ApolloRouteStore.updateRelayEndpoints(fp, 3488, 3489, "203.0.113.99", "2001:db8::99");
+        JSONObject update = new JSONObject().put("apollo_http_port", 47989).put("relay_port_offset", 100)
+                .put("relay_ipv4", "203.0.113.99").put("relay_ipv6", "2001:db8::99");
+        ApolloRouteStore.updateRelayEndpoints(found, update);
         ApolloRouteStore.clearCacheForTest();
         Profile refreshed = ApolloRouteStore.findByCert(cert);
         assertNotNull(refreshed);
-        assertEquals("stun:vps1.example.com:3488", refreshed.getStunUrl());
-        assertEquals("[2001:db8::99]:3489", refreshed.getRelayTarget(true));
-        assertEquals("203.0.113.99:3489", refreshed.getRelayTarget(false));
+        assertEquals(100, refreshed.getRelayPortOffset());
+        assertEquals("[2001:db8::99]:48089", refreshed.getRelayAddress(true).toString());
+        assertEquals("203.0.113.99:48089", refreshed.getRelayAddress(false).toString());
 
-        ApolloRouteStore.updateRelayEndpoints(fp, 3488, 3489, "203.0.113.99", "");
+        ApolloRouteStore.updateRelayEndpoints(refreshed, update.put("relay_ipv6", ""));
         ApolloRouteStore.clearCacheForTest();
         Profile clearedV6 = ApolloRouteStore.findByCert(cert);
         assertNotNull(clearedV6);
-        assertFalse("Withdrawn relay_ipv6 must be cleared (#28)", clearedV6.hasRelay(true));
-        assertNull(clearedV6.getRelayTarget(true));
+        assertNull(clearedV6.getRelayAddress(true));
 
         // Legacy profile JSON missing pending_pc_add & apollo_uuid defaults to pendingPcAdd=true (#13).
         JSONObject legacyJson = new JSONObject();
@@ -159,8 +160,8 @@ public class ApolloRouteStoreTest {
     @Test
     public void audeskV2SignatureMatchesCanonicalPayloadAndVerifiesWithClientCert() throws Exception {
         LimelightCryptoProvider identity = PlatformBinding.getCryptoProvider(context);
-        byte[] body = "{\"mode\":\"relay\"}".getBytes(StandardCharsets.UTF_8);
-        HttpUrl url = HttpUrl.parse("https://audesk.example.com/api/v2/hosts/0123456789abcdef/sessions");
+        byte[] body = "{\"ipv4\":\"192.168.50.2\"}".getBytes(StandardCharsets.UTF_8);
+        HttpUrl url = HttpUrl.parse("https://audesk.example.com/api/v2/hosts/0123456789abcdef/lan");
         assertNotNull(url);
 
         Request req = ApolloRouteStore.buildSignedRequest(url, "POST", body, identity, true);
@@ -174,7 +175,7 @@ public class ApolloRouteStoreTest {
         assertNotNull(sigHeader);
 
         byte[] canonical = ApolloRouteStore.canonicalV2SigningPayload("POST", url.encodedPath(), timeHeader, nonceHeader, body);
-        assertTrue(new String(canonical, StandardCharsets.UTF_8).startsWith("audesk-v2\nPOST\n/api/v2/hosts/0123456789abcdef/sessions\n"));
+        assertTrue(new String(canonical, StandardCharsets.UTF_8).startsWith("audesk-v2\nPOST\n/api/v2/hosts/0123456789abcdef/lan\n"));
 
         Signature verifier = Signature.getInstance("SHA256withRSA");
         verifier.initVerify(identity.getClientCertificate().getPublicKey());
@@ -231,8 +232,8 @@ public class ApolloRouteStoreTest {
                     resp.put("host_name", "Lab-PC");
                     resp.put("apollo_cert_sha256", hostCert);
                     resp.put("client_cert_sha256", ApolloRouteStore.certificateSha256(identity.getClientCertificate()));
-                    resp.put("stun_port", 3478);
-                    resp.put("relay_port", 3479);
+                    resp.put("apollo_http_port", 47989);
+                    resp.put("relay_port_offset", 0);
                     resp.put("relay_ipv4", "203.0.113.55");
                     resp.put("relay_ipv6", "2001:db8::55");
 
@@ -255,8 +256,8 @@ public class ApolloRouteStoreTest {
             assertEquals("/api/v2/pair/claim", receivedPath.get());
             assertNotNull(receivedSig.get());
             assertEquals("Lab-PC", bound.hostName);
-            assertEquals("203.0.113.55:3479", bound.getRelayTarget(false));
-            assertEquals("[2001:db8::55]:3479", bound.getRelayTarget(true));
+            assertEquals("203.0.113.55:47989", bound.getRelayAddress(false).toString());
+            assertEquals("[2001:db8::55]:47989", bound.getRelayAddress(true).toString());
             assertNotNull(ApolloRouteStore.findByCertSha256(hostCert));
             assertTrue("Newly claimed host must be marked pendingPcAdd until registered in Moonlight DB (#13)", bound.pendingPcAdd);
             assertFalse("Newly claimed host must not claim apolloPaired before PIN pairing (#01)", bound.apolloPaired);
@@ -267,7 +268,7 @@ public class ApolloRouteStoreTest {
     public void hostNameRefreshPreservesLifecycleAndIgnoresAbsentOrUnchangedNames() throws Exception {
         String cert = repeatHex("ab", 32);
         Profile original = new Profile("https://audesk.example.com", "0123456789abcdef",
-                "Lab-PC (Sandbox)", cert, 3478, 3479, "", "", 1, "test-uuid", true, true);
+                "Lab-PC (Sandbox)", cert, 47989, 0, "", "", 1, "test-uuid", true, true);
         ApolloRouteStore.saveProfile(context, original);
 
         ApolloRouteStore.updateHostName(original, new JSONObject());
@@ -283,7 +284,7 @@ public class ApolloRouteStoreTest {
         assertEquals("test-uuid", refreshed.apolloUuid);
         assertTrue(refreshed.pendingPcAdd);
         assertTrue(refreshed.apolloPaired);
-        assertEquals(original.relayPort, refreshed.relayPort);
+        assertEquals(original.relayPortOffset, refreshed.relayPortOffset);
 
         ApolloRouteStore.removeProfile(context, cert);
         ApolloRouteStore.updateHostName(original, new JSONObject().put("host_name", "Ignored"));
@@ -297,7 +298,7 @@ public class ApolloRouteStoreTest {
         String origin = "https://audesk.example.com";
         String hostId = "0123456789abcdef";
         Profile original = new Profile(origin, hostId, "Lab-PC (Sandbox)", fingerprint,
-                3478, 3479, "", "", 1, "test-uuid", false, true);
+                47989, 0, "", "", 1, "test-uuid", false, true);
         ApolloRouteStore.saveProfile(context, original);
         String pairUri = "audesk://pair?v=2&server=https%3A%2F%2Faudesk.example.com&host=" + hostId +
                 "&name=Lab-PC+%28Sandbox%29&cert=" + fingerprint + "&code=" + "A".repeat(43);
@@ -323,7 +324,7 @@ public class ApolloRouteStoreTest {
      * Cross-language integration test (#37):
      * Launches the REAL Go audesk-server binary/source in this monorepo, enrolls a host, mints a pair code,
      * has Java ApolloRouteStore.claimPairUri + buildSignedRequest sign real HTTP requests with AndroidCryptoProvider,
-     * and verifies Go's protocol.VerifyRequest accepts valid Java signatures on /pair/claim, /lan, and /sessions
+     * and verifies Go's protocol.VerifyRequest accepts valid Java signatures on /pair/claim and /lan
      * while rejecting a tampered signature with HTTP 401.
      */
     @Test
@@ -334,28 +335,21 @@ public class ApolloRouteStoreTest {
                 repoRoot != null && goExe != null);
 
         int httpPort = findFreeTcpPort();
-        int stunPort = findFreeUdpPort();
-        int relayPort = findFreeUdpPort();
         java.io.File tmpData = java.nio.file.Files.createTempDirectory("audesk-xlang-").toFile();
         java.io.File serverBin = new java.io.File(tmpData, isWindows() ? "audesk-server-test.exe" : "audesk-server-test");
 
         Process buildProc = new ProcessBuilder(
-                goExe.getAbsolutePath(), "build", "-o", serverBin.getAbsolutePath(), "./server/cmd/audesk-server"
+                goExe.getAbsolutePath(), "test", "-c", "-o", serverBin.getAbsolutePath(), "./server/api"
         ).directory(repoRoot).redirectErrorStream(true).start();
         String buildOut = readAllText(buildProc.getInputStream());
         assertEquals("go build audesk-server failed: " + buildOut, 0, buildProc.waitFor());
 
         String enrollToken = "xlang-enroll-token-9876543210";
-        ProcessBuilder pb = new ProcessBuilder(
-                serverBin.getAbsolutePath(),
-                "-http", "127.0.0.1:" + httpPort,
-                "-stun-port", Integer.toString(stunPort),
-                "-relay-port", Integer.toString(relayPort),
-                "-data", tmpData.getAbsolutePath(),
-                "-public-url", "https://audesk.example.com",
-                "-relay-ipv4", "127.0.0.1"
-        );
-        pb.environment().put("AUDESK_ENROLL_TOKEN", enrollToken);
+        ProcessBuilder pb = new ProcessBuilder(serverBin.getAbsolutePath(),
+                "-test.run=^TestAndroidControlPlaneFixture$");
+        pb.environment().put("AUDESK_ANDROID_TEST_PORT", Integer.toString(httpPort));
+        pb.environment().put("AUDESK_ANDROID_TEST_DIR", tmpData.getAbsolutePath());
+        pb.environment().put("AUDESK_ANDROID_TEST_TOKEN", enrollToken);
         pb.redirectErrorStream(true);
         Process serverProc = pb.start();
         try {
@@ -385,6 +379,9 @@ public class ApolloRouteStoreTest {
             JSONObject enrollBody = new JSONObject();
             enrollBody.put("name", "XLang-PC");
             enrollBody.put("apollo_cert_sha256", hostCert);
+            byte[] wgKey = new byte[32];
+            wgKey[0] = 42;
+            enrollBody.put("wg_public_key", Base64.encodeToString(wgKey, Base64.NO_WRAP));
             okhttp3.MediaType jsonType = okhttp3.MediaType.parse("application/json; charset=utf-8");
             String hostId;
             String hostToken;
@@ -424,28 +421,15 @@ public class ApolloRouteStoreTest {
             try (okhttp3.Response r = http.newCall(lanReq).execute()) {
                 assertEquals("Go server rejected Java signed GET /lan", 200, r.code());
                 JSONObject lanJson = new JSONObject(r.body().string());
-                assertEquals(relayPort, lanJson.getInt("relay_port"));
+                assertEquals(0, lanJson.getInt("relay_port_offset"));
+                assertEquals(47989, lanJson.getInt("apollo_http_port"));
             }
 
-            // 5. Java signed POST /sessions (relay) -> verified by REAL Go server & allocates real Relay ticket!
-            JSONObject sessBody = new JSONObject();
-            sessBody.put("mode", "relay");
-            JSONObject offer = new JSONObject();
-            offer.put("fingerprint", repeatHex("9c", 32));
-            offer.put("family", "ipv4");
-            sessBody.put("relay_offer", offer);
-            byte[] sessBytes = sessBody.toString().getBytes(StandardCharsets.UTF_8);
-            HttpUrl sessUrl = HttpUrl.parse(baseUrl + "/api/v2/hosts/" + hostId + "/sessions");
-            assertNotNull(sessUrl);
-            Request sessReq = ApolloRouteStore.buildSignedRequest(sessUrl, "POST", sessBytes, identity, true);
-            try (okhttp3.Response r = http.newCall(sessReq).execute()) {
-                assertEquals("Go server rejected Java signed POST /sessions", 200, r.code());
-                JSONObject created = new JSONObject(r.body().string());
-                assertTrue(created.getString("id").matches("[0-9a-f]{32}"));
-                assertNotNull(created.optJSONObject("relay"));
+            // A byte-for-byte signed request may be used only once.
+            try (okhttp3.Response replay = http.newCall(lanReq).execute()) {
+                assertEquals(401, replay.code());
             }
 
-            // 6. Tampered Java signature MUST be rejected by REAL Go server with HTTP 401!
             Request tampered = lanReq.newBuilder()
                     .header(ApolloRouteStore.HEADER_SIGNATURE, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
                     .build();
@@ -492,12 +476,6 @@ public class ApolloRouteStoreTest {
     private static int findFreeTcpPort() throws IOException {
         try (ServerSocket ss = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             return ss.getLocalPort();
-        }
-    }
-
-    private static int findFreeUdpPort() throws IOException {
-        try (java.net.DatagramSocket ds = new java.net.DatagramSocket(0, InetAddress.getByName("127.0.0.1"))) {
-            return ds.getLocalPort();
         }
     }
 

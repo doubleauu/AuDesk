@@ -21,12 +21,10 @@ import com.limelight.R;
 import com.limelight.ShortcutTrampoline;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.computers.ComputerManagerService;
-import com.limelight.nvstream.ApolloIceRoute;
 import com.limelight.nvstream.ApolloRouteSelector;
 import com.limelight.nvstream.ApolloRouteSelector.RouteMode;
 import com.limelight.nvstream.ApolloRouteSelector.RouteStep;
 import com.limelight.nvstream.ApolloRouteStore;
-import com.limelight.nvstream.AuDeskBridgeManager;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostHttpResponseException;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
@@ -121,12 +119,14 @@ public class ServerHelper {
                                            ComputerManagerService.ComputerManagerBinder managerBinder,
                                            boolean withVDisplay) {
         return createStartIntent(parent, app, computer, managerBinder.getUniqueId(), withVDisplay,
-                computer.activeAddress, computer.httpsPort, null);
+                computer.activeAddress, computer.httpsPort, computer.portOffset,
+                computer.viaAuDeskRelay && computer.activeAddress != null ?
+                        computer.activeAddress.port - computer.portOffset : 0);
     }
 
     private static Intent createStartIntent(Activity parent, NvApp app, ComputerDetails computer,
                                             String uniqueId, boolean withVDisplay,
-                                            ComputerDetails.AddressTuple address, int httpsPort, String iceTicket) {
+                                            ComputerDetails.AddressTuple address, int httpsPort, int portOffset, int apolloHttpPort) {
         Intent gameIntent = null;
         PreferenceConfiguration prefConfig = PreferenceConfiguration.readPreferences(parent);
         // Try to add secondary DisplayContext if supported and connected
@@ -140,7 +140,8 @@ public class ServerHelper {
         }
         if(gameIntent == null) gameIntent = new Intent(parent, Game.class);
         gameIntent.putExtra(Game.EXTRA_HOST, address.address);
-        if (iceTicket != null) gameIntent.putExtra(Game.EXTRA_ICE_TICKET, iceTicket);
+        gameIntent.putExtra(Game.EXTRA_PORT_OFFSET, portOffset);
+        gameIntent.putExtra(Game.EXTRA_APOLLO_HTTP_PORT, apolloHttpPort);
         gameIntent.putExtra(Game.EXTRA_PORT, address.port);
         gameIntent.putExtra(Game.EXTRA_HTTPS_PORT, httpsPort);
         gameIntent.putExtra(Game.EXTRA_APP_NAME, app.getAppName());
@@ -212,12 +213,11 @@ public class ServerHelper {
     ) {
         boolean originalRouteAvailable = computer.state != ComputerDetails.State.OFFLINE &&
                 computer.activeAddress != null &&
-                !computer.viaAuDeskBridge &&
-                !AuDeskBridgeManager.isLoopbackAddress(computer.activeAddress);
+                ApolloRouteStore.findForComputer(computer) == null;
         if (!ApolloRouteSelector.appliesTo(computer.serverCert)) {
             if (originalRouteAvailable) {
                 parent.startActivity(createStartIntent(parent, app, computer, uniqueId, withVDisplay,
-                        computer.activeAddress, computer.httpsPort, null));
+                        computer.activeAddress, computer.httpsPort, 0, 0));
             } else {
                 Toast.makeText(parent, parent.getString(R.string.pair_pc_offline), Toast.LENGTH_SHORT).show();
             }
@@ -283,23 +283,19 @@ public class ServerHelper {
                 selected = null;
             }
             ApolloRouteSelector.Selection route = selected;
-            ApolloIceRoute bridge = route == null ? null : route.bridge;
-            Runnable unregister = bridge == null ? () -> {} : cancelHandle.registerHook(bridge::close);
             parent.runOnUiThread(() -> {
                 boolean current = removePendingRouteLaunch(parent, launch);
                 boolean showing = dialog.isShowing();
                 if (current && showing) dismissDialogSafely(dialog);
-                unregister.run();
                 if (!current || !showing || cancelHandle.isCancelled() ||
                         parent.isFinishing() || parent.isDestroyed() || (parent instanceof LifecycleOwner &&
                         !((LifecycleOwner) parent).getLifecycle().getCurrentState()
                                 .isAtLeast(Lifecycle.State.RESUMED))) {
-                    if (bridge != null) bridge.close();
                     notifyDone.run();
                     return;
                 }
                 if (route == null && !canFallbackToOriginalAddress(routeMode, routeFallback, originalRouteAvailable)) {
-                    String message = routeMode != RouteMode.AUTO && !routeFallback
+                    String message = routeMode != RouteMode.AUTO && (!routeFallback || routeMode == RouteMode.DIRECT)
                             ? parent.getString(R.string.apollo_route_preferred_failed,
                                     parent.getString(routeStepLabel(RouteStep.valueOf(routeMode.name()))))
                             : parent.getString(R.string.pair_pc_offline);
@@ -309,24 +305,14 @@ public class ServerHelper {
                 }
                 ComputerDetails.AddressTuple address = route != null ? route.address : target.activeAddress;
                 int httpsPort = route != null ? route.httpsPort : target.httpsPort;
-                String iceTicket = null;
-                if (bridge != null) {
-                    iceTicket = bridge.park();
-                } else {
-                    String description = parent.getString(route == null
-                            ? R.string.apollo_route_original_address : routeStepLabel(route.step));
-                    Toast.makeText(parent, parent.getString(R.string.apollo_route_connected_toast, description),
-                            Toast.LENGTH_SHORT).show();
-                }
-                try {
-                    parent.startActivity(createStartIntent(parent, app, target, uniqueId, withVDisplay,
-                            address, httpsPort, iceTicket));
-                    notifyDone.run();
-                } catch (RuntimeException error) {
-                    ApolloIceRoute parked = ApolloIceRoute.take(iceTicket);
-                    if (parked != null) parked.close();
-                    throw error;
-                }
+                String description = parent.getString(route == null
+                        ? R.string.apollo_route_original_address : routeStepLabel(route.step));
+                Toast.makeText(parent, parent.getString(R.string.apollo_route_connected_toast, description),
+                        Toast.LENGTH_SHORT).show();
+                int offset = route == null ? 0 : route.portOffset;
+                parent.startActivity(createStartIntent(parent, app, target, uniqueId, withVDisplay,
+                        address, httpsPort, offset, route == null ? 0 : address.port - offset));
+                notifyDone.run();
             });
         }, "Apollo route preparation");
         cancelHandle.attachThread(worker);
@@ -365,12 +351,11 @@ public class ServerHelper {
     }
 
     public static boolean canFallbackToOriginalAddress(RouteMode mode, boolean fallback, boolean originalRouteAvailable) {
-        return originalRouteAvailable && (mode == RouteMode.AUTO || fallback);
+        return originalRouteAvailable && (mode == RouteMode.AUTO || mode != RouteMode.DIRECT && fallback);
     }
 
     private static int routeStepLabel(RouteStep step) {
         switch (step) {
-            case P2P: return R.string.apollo_route_step_p2p;
             case DIRECT: return R.string.apollo_route_step_direct;
             case RELAY_IPV6: return R.string.apollo_route_step_relay_ipv6;
             case RELAY_IPV4: return R.string.apollo_route_step_relay_ipv4;
@@ -486,42 +471,15 @@ public class ServerHelper {
             try {
                 LimelightCryptoProvider crypto = PlatformBinding.getCryptoProvider(appCtx);
                 ApolloRouteStore.Profile auDeskProfile = ApolloRouteStore.findForComputer(computer);
-                boolean quitOk = false;
-                boolean executed = false;
-
-                ComputerDetails.AddressTuple directAddress = computer.activeAddress;
-                boolean hasDirectAddress = directAddress != null && !computer.viaAuDeskBridge &&
-                        !AuDeskBridgeManager.isLoopbackAddress(directAddress);
-                if (hasDirectAddress) {
-                    try {
-                        NvHTTP directHttp = new NvHTTP(directAddress, computer.httpsPort,
-                                uniqueId, computer.serverCert, crypto);
-                        quitOk = directHttp.quitApp();
-                        executed = true;
-                    } catch (IOException directErr) {
-                        if (auDeskProfile == null) {
-                            throw directErr;
-                        }
-                        LimeLog.info("Direct quitApp failed, falling back to AuDesk lease: " + directErr.getMessage());
-                    }
+                NvHTTP http;
+                if (auDeskProfile != null) {
+                    http = ApolloRouteSelector.openControl(auDeskProfile, crypto,
+                            computer.serverCert, uniqueId, computer.uuid);
+                } else {
+                    if (computer.activeAddress == null) throw new IOException("No active address for " + computer.name);
+                    http = new NvHTTP(computer.activeAddress, computer.httpsPort, uniqueId, computer.serverCert, crypto);
                 }
-
-                if (!executed) {
-                    if (auDeskProfile == null) {
-                        throw new IOException("No active address for " + computer.name);
-                    }
-                    // Hold an INTERACTIVE AuDesk lease open across the entire quitApp HTTP exchange (#02).
-                    try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquire(
-                            auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, false, null,
-                            hasDirectAddress ? directAddress : null)) {
-                        if (lease == null) {
-                            throw new IOException("Unable to establish AuDesk tunnel to quit app");
-                        }
-                        NvHTTP tunnelHttp = new NvHTTP(lease.address, lease.httpsPort,
-                                uniqueId, computer.serverCert, crypto);
-                        quitOk = tunnelHttp.quitApp();
-                    }
-                }
+                boolean quitOk = http.quitApp();
 
                 if (quitOk) {
                     message = parent.getResources().getString(R.string.applist_quit_success) + " " + appName;

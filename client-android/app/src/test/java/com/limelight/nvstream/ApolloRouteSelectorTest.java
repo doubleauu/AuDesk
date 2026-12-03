@@ -19,8 +19,6 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
-import org.robolectric.util.ReflectionHelpers;
-import org.robolectric.util.ReflectionHelpers.ClassParameter;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -41,7 +39,6 @@ import okhttp3.Call;
 
 import static org.junit.Assert.*;
 import static com.limelight.nvstream.ApolloRouteSelector.RouteStep.DIRECT;
-import static com.limelight.nvstream.ApolloRouteSelector.RouteStep.P2P;
 import static com.limelight.nvstream.ApolloRouteSelector.RouteStep.RELAY_IPV4;
 import static com.limelight.nvstream.ApolloRouteSelector.RouteStep.RELAY_IPV6;
 
@@ -52,7 +49,7 @@ public class ApolloRouteSelectorTest {
     @Test
     public void storedRouteModesAndUnknownValuesResolveCorrectly() {
         assertEquals(RouteMode.AUTO, RouteMode.fromPreference("auto"));
-        assertEquals(RouteMode.P2P, RouteMode.fromPreference("p2p"));
+        assertEquals(RouteMode.AUTO, RouteMode.fromPreference("p2p"));
         assertEquals(RouteMode.DIRECT, RouteMode.fromPreference("direct"));
         assertEquals(RouteMode.RELAY_IPV6, RouteMode.fromPreference("relay_v6"));
         assertEquals(RouteMode.RELAY_IPV4, RouteMode.fromPreference("relay_v4"));
@@ -80,7 +77,7 @@ public class ApolloRouteSelectorTest {
 
     @Test
     public void autoAlwaysUsesDefaultOrder() {
-        List<RouteStep> expected = Arrays.asList(P2P, DIRECT, RELAY_IPV6, RELAY_IPV4);
+        List<RouteStep> expected = Arrays.asList(DIRECT, RELAY_IPV6, RELAY_IPV4);
         assertEquals(expected, ApolloRouteSelector.planSteps(RouteMode.AUTO, true));
         assertEquals(expected, ApolloRouteSelector.planSteps(RouteMode.AUTO, false));
         assertEquals(expected, ApolloRouteSelector.planSteps(null, true));
@@ -88,24 +85,55 @@ public class ApolloRouteSelectorTest {
     }
 
     @Test
-    public void signalingAndLocalSetupErrorsAreNotIpv6PathFailures() {
-        for (String message : List.of("AuDesk relay session ended: busy", "AuDesk relay session ended: cancelled",
-                "AuDesk relay session ended: expired", "HTTP 403", "HTTP 503", "No relay answer from host",
-                "listen tcp4 127.0.0.1:47984: address already in use",
-                "authenticated QUIC handshake: peer QUIC certificate fingerprint mismatch")) {
-            assertFalse(message, ApolloIceRoute.classifyRelayConnectFailure(new IOException(message)).pathFailed);
-        }
-        assertFalse(ApolloIceRoute.classifyRelayConnectFailure(null).pathFailed);
-        assertTrue(ApolloIceRoute.classifyRelayConnectFailure(new IOException("relay bind failed: context deadline exceeded")).pathFailed);
-        assertTrue(ApolloIceRoute.classifyRelayConnectFailure(new IOException("authenticated QUIC handshake: context deadline exceeded")).pathFailed);
+    public void preferredRouteIsFirstAndRemainingRoutesKeepTheirDefaultOrder() {
+        assertPlan(RouteMode.DIRECT, DIRECT);
+        assertPlan(RouteMode.RELAY_IPV6, RELAY_IPV6, DIRECT, RELAY_IPV4);
+        assertPlan(RouteMode.RELAY_IPV4, RELAY_IPV4, DIRECT, RELAY_IPV6);
     }
 
     @Test
-    public void preferredRouteIsFirstAndRemainingRoutesKeepTheirDefaultOrder() {
-        assertPlan(RouteMode.P2P, P2P, DIRECT, RELAY_IPV6, RELAY_IPV4);
-        assertPlan(RouteMode.DIRECT, DIRECT, P2P, RELAY_IPV6, RELAY_IPV4);
-        assertPlan(RouteMode.RELAY_IPV6, RELAY_IPV6, P2P, DIRECT, RELAY_IPV4);
-        assertPlan(RouteMode.RELAY_IPV4, RELAY_IPV4, P2P, DIRECT, RELAY_IPV6);
+    public void ipv6CooldownRequiresWorkingFallbackAndDoesNotBlockManualRetry() {
+        ApolloRouteStore.Profile profile = new ApolloRouteStore.Profile("", "0123456789abcdef",
+                "Test PC", String.join("", Collections.nCopies(32, "ab")),
+                47989, 0, "192.0.2.1", "2001:db8::1", 0);
+        CallableRoutes routes = new CallableRoutes(profile);
+
+        ApolloRouteSelector.resetIpv6Cooldown();
+        try {
+            assertNull(routes.select(RouteMode.AUTO, null, true));
+            assertEquals(Arrays.asList(RELAY_IPV6, RELAY_IPV4), routes.attempted);
+            assertEquals(RELAY_IPV4, routes.select(RouteMode.AUTO, RELAY_IPV4, true));
+            assertEquals(Arrays.asList(RELAY_IPV6, RELAY_IPV4), routes.attempted);
+            assertEquals(RELAY_IPV4, routes.select(RouteMode.AUTO, RELAY_IPV4, true));
+            assertEquals(Collections.singletonList(RELAY_IPV4), routes.attempted);
+
+            assertEquals(RELAY_IPV6, routes.select(RouteMode.RELAY_IPV6, RELAY_IPV6, false));
+            assertEquals(Collections.singletonList(RELAY_IPV6), routes.attempted);
+            assertEquals(RELAY_IPV6, routes.select(RouteMode.AUTO, RELAY_IPV6, true));
+
+            assertEquals(RELAY_IPV4, routes.select(RouteMode.AUTO, RELAY_IPV4, true));
+            ApolloRouteSelector.resetIpv6Cooldown();
+            assertEquals(RELAY_IPV6, routes.select(RouteMode.AUTO, RELAY_IPV6, true));
+        } finally {
+            ApolloRouteSelector.resetIpv6Cooldown();
+        }
+    }
+
+    private static final class CallableRoutes {
+        final ApolloRouteStore.Profile profile;
+        final List<RouteStep> attempted = new ArrayList<>();
+
+        CallableRoutes(ApolloRouteStore.Profile profile) {
+            this.profile = profile;
+        }
+
+        RouteStep select(RouteMode mode, RouteStep success, boolean globalIpv6) {
+            attempted.clear();
+            return ApolloRouteSelector.tryRoutes(profile, null, mode, true, null, null, route -> {
+                attempted.add(route.step);
+                return route.step == success ? route.step : null;
+            }, () -> globalIpv6);
+        }
     }
 
     private static void assertPlan(RouteMode mode, RouteStep... expected) {
@@ -119,7 +147,7 @@ public class ApolloRouteSelectorTest {
         assertSame(probe.success, ApolloRouteSelector.selectWithExecutor(
                 ApolloRouteSelector.planSteps(RouteMode.DIRECT, true), probe, probe, null));
         assertEquals(Collections.singletonList(DIRECT), probe.attempted);
-        assertEquals(Collections.singletonList("1/4 DIRECT after null"), probe.progress);
+        assertEquals(Collections.singletonList("1/1 DIRECT after null"), probe.progress);
     }
 
     @Test
@@ -127,18 +155,17 @@ public class ApolloRouteSelectorTest {
         ProbeLog probe = new ProbeLog(DIRECT);
         assertSame(probe.success, ApolloRouteSelector.selectWithExecutor(
                 ApolloRouteSelector.planSteps(RouteMode.RELAY_IPV4, true), probe, probe, null));
-        assertEquals(Arrays.asList(RELAY_IPV4, P2P, DIRECT), probe.attempted);
-        assertEquals(Arrays.asList("1/4 RELAY_IPV4 after null", "2/4 P2P after RELAY_IPV4",
-                "3/4 DIRECT after P2P"), probe.progress);
+        assertEquals(Arrays.asList(RELAY_IPV4, DIRECT), probe.attempted);
+        assertEquals(Arrays.asList("1/3 RELAY_IPV4 after null", "2/3 DIRECT after RELAY_IPV4"), probe.progress);
     }
 
     @Test
     public void preferredFailureWithoutFallbackOnlyAttemptsPreferredStep() {
         ProbeLog probe = new ProbeLog(DIRECT);
         assertNull(ApolloRouteSelector.selectWithExecutor(
-                ApolloRouteSelector.planSteps(RouteMode.P2P, false), probe, probe, null));
-        assertEquals(Collections.singletonList(P2P), probe.attempted);
-        assertEquals(Collections.singletonList("1/1 P2P after null"), probe.progress);
+                ApolloRouteSelector.planSteps(RouteMode.RELAY_IPV6, false), probe, probe, null));
+        assertEquals(Collections.singletonList(RELAY_IPV6), probe.attempted);
+        assertEquals(Collections.singletonList("1/1 RELAY_IPV6 after null"), probe.progress);
     }
 
     @Test
@@ -146,22 +173,21 @@ public class ApolloRouteSelectorTest {
         ProbeLog probe = new ProbeLog(RELAY_IPV4);
         List<RouteStep> steps = ApolloRouteSelector.configuredSteps(RouteMode.AUTO, false, false, true);
         assertSame(probe.success, ApolloRouteSelector.selectWithExecutor(steps, probe, probe, null));
-        assertEquals(Arrays.asList(P2P, DIRECT, RELAY_IPV4), probe.attempted);
-        assertEquals(Arrays.asList("1/3 P2P after null", "2/3 DIRECT after P2P",
-                "3/3 RELAY_IPV4 after DIRECT"), probe.progress);
-        assertEquals(Arrays.asList(P2P, DIRECT),
+        assertEquals(Arrays.asList(DIRECT, RELAY_IPV4), probe.attempted);
+        assertEquals(Arrays.asList("1/2 DIRECT after null", "2/2 RELAY_IPV4 after DIRECT"), probe.progress);
+        assertEquals(Collections.singletonList(DIRECT),
                 ApolloRouteSelector.configuredSteps(null, true, false, false));
     }
 
     @Test
     public void explicitlySelectedMissingRelayReportsFailureBeforeConfiguredFallback() {
-        ProbeLog probe = new ProbeLog(P2P);
+        ProbeLog probe = new ProbeLog(DIRECT);
         List<RouteStep> steps = ApolloRouteSelector.configuredSteps(RouteMode.RELAY_IPV6, true, false, false);
-        assertEquals(Arrays.asList(RELAY_IPV6, P2P, DIRECT), steps);
+        assertEquals(Arrays.asList(RELAY_IPV6, DIRECT), steps);
         assertSame(probe.success, ApolloRouteSelector.selectWithExecutor(steps, probe, probe, null));
-        assertEquals(Arrays.asList("1/3 RELAY_IPV6 after null", "2/3 P2P after RELAY_IPV6"), probe.progress);
+        assertEquals(Arrays.asList("1/2 RELAY_IPV6 after null", "2/2 DIRECT after RELAY_IPV6"), probe.progress);
 
-        probe = new ProbeLog(P2P);
+        probe = new ProbeLog(DIRECT);
         steps = ApolloRouteSelector.configuredSteps(RouteMode.RELAY_IPV4, false, true, false);
         assertNull(ApolloRouteSelector.selectWithExecutor(steps, probe, probe, null));
         assertEquals(Collections.singletonList(RELAY_IPV4), probe.attempted);
@@ -175,7 +201,7 @@ public class ApolloRouteSelectorTest {
         cancel.cancel();
         cancel.cancel();
 
-        ProbeLog probe = new ProbeLog(P2P);
+        ProbeLog probe = new ProbeLog(DIRECT);
         assertNull(ApolloRouteSelector.selectWithExecutor(
                 ApolloRouteSelector.planSteps(RouteMode.AUTO, true), probe, probe, cancel));
         assertTrue(probe.attempted.isEmpty());
@@ -186,19 +212,16 @@ public class ApolloRouteSelectorTest {
     @Test
     public void cancellationFromProgressStopsBeforeExecutingStep() {
         CancelHandle cancel = new CancelHandle();
-        ProbeLog probe = new ProbeLog(P2P);
+        ProbeLog probe = new ProbeLog(DIRECT);
         assertNull(ApolloRouteSelector.selectWithExecutor(ApolloRouteSelector.planSteps(RouteMode.AUTO, true),
                 probe, (step, previous, index, total) -> cancel.cancel(), cancel));
         assertTrue(probe.attempted.isEmpty());
     }
 
     @Test
-    public void cancellationDuringProbeInterruptsWorkerAndClosesLateBridgeExactlyOnce() throws Exception {
+    public void cancellationDuringProbeInterruptsWorkerAndDiscardsLateResult() throws Exception {
         CancelHandle cancel = new CancelHandle();
-        FakeIcePeer peer = new FakeIcePeer();
-        ApolloIceRoute bridge = ReflectionHelpers.callConstructor(ApolloIceRoute.class,
-                ClassParameter.from(Object.class, peer));
-        Selection lateResult = new Selection(new ComputerDetails.AddressTuple("127.0.0.1", 47989), P2P, bridge);
+        Selection lateResult = new Selection(new ComputerDetails.AddressTuple("192.0.2.10", 48089), RELAY_IPV4, 100);
         CountDownLatch stepStarted = new CountDownLatch(1);
         AtomicInteger interrupted = new AtomicInteger();
         AtomicInteger hookRuns = new AtomicInteger();
@@ -227,13 +250,11 @@ public class ApolloRouteSelectorTest {
             worker.interrupt();
             worker.join(5000);
         }
-        assertEquals(Collections.singletonList(P2P), attempted);
+        assertEquals(Collections.singletonList(DIRECT), attempted);
         assertEquals(1, interrupted.get());
         assertEquals(1, hookRuns.get());
-        assertEquals(1, peer.closeCount.get());
-        bridge.close();
-        assertEquals(1, peer.closeCount.get());
-        assertEquals("P2P直连", lateResult.description);
+        assertEquals(100, lateResult.portOffset);
+        assertEquals(48084, lateResult.httpsPort);
     }
 
     @Test
@@ -295,7 +316,7 @@ public class ApolloRouteSelectorTest {
         final Selection success;
 
         ProbeLog(RouteStep successfulStep) {
-            success = new Selection(new ComputerDetails.AddressTuple("127.0.0.1", 47989), successfulStep, null);
+            success = new Selection(new ComputerDetails.AddressTuple("127.0.0.1", 47989), successfulStep, 0);
         }
 
         @Override
@@ -307,14 +328,6 @@ public class ApolloRouteSelectorTest {
         @Override
         public void onStepStarted(RouteStep step, RouteStep failedPrevious, int stepIndex, int totalSteps) {
             progress.add(stepIndex + "/" + totalSteps + " " + step + " after " + failedPrevious);
-        }
-    }
-
-    public static final class FakeIcePeer {
-        final AtomicInteger closeCount = new AtomicInteger();
-
-        public void close() {
-            closeCount.incrementAndGet();
         }
     }
 

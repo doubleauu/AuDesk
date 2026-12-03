@@ -74,7 +74,8 @@ public class ComputerDetails {
     public State state;
     public int permission = -1;
     public AddressTuple activeAddress;
-    public boolean viaAuDeskBridge;
+    public boolean viaAuDeskRelay;
+    public int portOffset;
     public int httpsPort;
     public int externalPort;
     public PairingManager.PairState pairState;
@@ -128,32 +129,29 @@ public class ComputerDetails {
         this.name = details.name;
         this.uuid = details.uuid;
         this.permission = details.permission;
-        if (details.viaAuDeskBridge) {
-            this.viaAuDeskBridge = true;
-            this.activeAddress = null;
-        }
-        else if (details.activeAddress != null) {
-            this.viaAuDeskBridge = false;
+        if (details.activeAddress != null) {
             this.activeAddress = details.activeAddress;
+            this.viaAuDeskRelay = details.viaAuDeskRelay;
+            this.portOffset = details.portOffset;
         }
         // We can get IPv4 loopback addresses with GS IPv6 Forwarder
         if (details.localAddress != null && !details.localAddress.address.startsWith("127.")) {
             this.localAddress = details.localAddress;
         }
-        if (details.viaAuDeskBridge) {
-            // Legacy WAN/manual addresses do not belong to an AuDesk tunnel.
+        if (details.viaAuDeskRelay) {
+            // The authenticated directory supplies native relay addresses at runtime.
             this.remoteAddress = null;
             this.manualAddress = null;
         } else if (details.remoteAddress != null) {
             this.remoteAddress = details.remoteAddress;
         }
         else if (this.remoteAddress != null && details.externalPort != 0) {
-            // If we have a remote address already (perhaps via STUN) but our updated details
+            // If we have a remote address already but our updated details
             // don't have a new one (because GFE doesn't send one), propagate the external
             // port to the current remote address. We may have tried to guess it previously.
             this.remoteAddress = new AddressTuple(this.remoteAddress.address, details.externalPort);
         }
-        if (!details.viaAuDeskBridge && details.manualAddress != null && !isLoopback(details.manualAddress)) {
+        if (!details.viaAuDeskRelay && details.manualAddress != null && !isLoopback(details.manualAddress)) {
             this.manualAddress = details.manualAddress;
         } else if (isLoopback(this.manualAddress)) {
             this.manualAddress = null;

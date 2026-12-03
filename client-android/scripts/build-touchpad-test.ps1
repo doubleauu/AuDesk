@@ -8,8 +8,6 @@ param(
     [string]$ApolloRouteHostCertSha256,
     [string]$ApolloRouteRelayIpv4,
     [string]$ApolloRouteRelayIpv6,
-    [string]$ApolloRouteStunUrl,
-    [string]$ApolloIceAar,
     [int]$VersionCode = 70,
     [string]$VersionSuffix = '.1',
     [string]$PackageFileName,
@@ -60,10 +58,6 @@ try {
         }
         if ($ApolloRouteRelayIpv4) { $taskArgs += "-PapolloRouteRelayIpv4=$ApolloRouteRelayIpv4" }
         if ($ApolloRouteRelayIpv6) { $taskArgs += "-PapolloRouteRelayIpv6=$ApolloRouteRelayIpv6" }
-        if ($ApolloRouteStunUrl) { $taskArgs += "-PapolloRouteStunUrl=$ApolloRouteStunUrl" }
-        if ($ApolloIceAar) {
-            $taskArgs += "-PapolloIceAar=$((Resolve-Path -LiteralPath $ApolloIceAar).Path)"
-        }
         & .\gradlew.bat @taskArgs
         if ($LASTEXITCODE -ne 0) { throw 'Build or tests failed' }
         $taskApk = $null

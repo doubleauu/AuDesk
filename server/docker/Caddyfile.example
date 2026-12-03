@@ -1,7 +1,0 @@
-# Copy to Caddyfile and replace with your real domain when running:
-#   docker compose --profile caddy up -d
-audesk.example.com {
-    reverse_proxy audesk-server:8080 {
-        header_up X-Real-IP {remote_host}
-    }
-}

@@ -5,7 +5,7 @@ import android.os.SystemClock;
 
 import com.limelight.binding.PlatformBinding;
 import com.limelight.nvstream.ApolloRouteStore;
-import com.limelight.nvstream.AuDeskBridgeManager;
+import com.limelight.nvstream.ApolloRouteSelector;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.NvApp;
@@ -17,13 +17,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.List;
-import java.util.concurrent.locks.ReentrantLock;
 
 public class NetworkAssetLoader {
     private static final int MAX_BATCH_REQUESTS = 8;
     private static final long MAX_BATCH_TIME_MS = 3000;
     private static final long ASSET_TIMEOUT_MS = 1500;
-    private static final ReentrantLock BRIDGE_LOAD_LOCK = new ReentrantLock();
 
     private final Context context;
     private final String uniqueId;
@@ -38,72 +36,49 @@ public class NetworkAssetLoader {
     public InputStream getBitmapStream(CachedAppAssetLoader.LoaderTuple tuple) {
         ComputerDetails computer = tuple.computer;
         LimelightCryptoProvider crypto = PlatformBinding.getCryptoProvider(context);
-        ComputerDetails.AddressTuple direct = computer.viaAuDeskBridge ? null : computer.activeAddress;
-        if (direct != null) {
+        ComputerDetails.AddressTuple address = computer.activeAddress;
+        if (address != null && computer.state == ComputerDetails.State.ONLINE) {
             try {
-                return new NvHTTP(direct, computer.httpsPort, uniqueId, computer.serverCert, crypto)
-                        .getBoxArt(tuple.app);
+                NvHTTP http = new NvHTTP(address, computer.httpsPort, uniqueId, computer.serverCert,
+                        crypto, computer.portOffset);
+                return http.getBoxArt(tuple.app, ASSET_TIMEOUT_MS);
             } catch (IOException ignored) {
-                // A bound host may still be reachable over AuDesk.
+                // A bound host may have moved to a different route.
             }
         }
 
         try {
-            BRIDGE_LOAD_LOCK.lockInterruptibly();
-            try {
-                if (diskLoader.checkCacheExists(tuple)) {
-                    return diskLoader.openCachedStream(tuple);
-                }
-                ApolloRouteStore.Profile profile = ApolloRouteStore.findForComputer(computer);
-                if (profile == null) return null;
-
-                byte[] bytes;
-                try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquire(
-                        profile, crypto, AuDeskBridgeManager.Priority.BACKGROUND, false, null, direct)) {
-                    if (!canFetch(lease)) return null;
-                    NvHTTP http = new NvHTTP(lease.address, lease.httpsPort, uniqueId, computer.serverCert, crypto);
-                    bytes = readBoxArt(http, tuple.app, ASSET_TIMEOUT_MS);
-                    if (!canFetch(lease)) return null;
-                }
-                // Publish the cache entry before another loader can acquire a lease for this app.
-                diskLoader.populateCacheWithStream(tuple, new ByteArrayInputStream(bytes));
-                return new ByteArrayInputStream(bytes);
-            } finally {
-                BRIDGE_LOAD_LOCK.unlock();
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+            if (diskLoader.checkCacheExists(tuple)) return diskLoader.openCachedStream(tuple);
+            ApolloRouteStore.Profile profile = ApolloRouteStore.findForComputer(computer);
+            if (profile == null) return null;
+            NvHTTP http = ApolloRouteSelector.openControl(profile, crypto, computer.serverCert, uniqueId, computer.uuid);
+            return http == null ? null : http.getBoxArt(tuple.app, ASSET_TIMEOUT_MS);
         } catch (IOException ignored) {
-            // The next load can retry or use a cover populated by the app-list poller.
+            return null;
         }
-        return null;
     }
 
     public static boolean prefetchBoxArt(DiskAssetLoader diskLoader, ComputerDetails computer,
-                                         List<NvApp> apps, NvHTTP http, AuDeskBridgeManager.Lease lease) {
+                                         List<NvApp> apps, NvHTTP http) {
         long deadline = SystemClock.elapsedRealtime() + MAX_BATCH_TIME_MS;
         int requests = 0;
         boolean cached = false;
         for (NvApp app : apps) {
             long remaining = deadline - SystemClock.elapsedRealtime();
-            if (!canFetch(lease) || requests == MAX_BATCH_REQUESTS || remaining <= 0) break;
+            if (Thread.currentThread().isInterrupted() || requests == MAX_BATCH_REQUESTS || remaining <= 0) break;
             CachedAppAssetLoader.LoaderTuple tuple = new CachedAppAssetLoader.LoaderTuple(computer, app);
             if (diskLoader.checkCacheExists(tuple)) continue;
 
             requests++;
             try {
                 byte[] bytes = readBoxArt(http, app, Math.min(remaining, ASSET_TIMEOUT_MS));
-                if (!canFetch(lease)) break;
+                if (Thread.currentThread().isInterrupted()) break;
                 cached |= diskLoader.populateCacheWithStream(tuple, new ByteArrayInputStream(bytes));
             } catch (IOException ignored) {
                 // A missing or oversized cover should not prevent the app list from loading.
             }
         }
         return cached;
-    }
-
-    private static boolean canFetch(AuDeskBridgeManager.Lease lease) {
-        return lease != null && lease.isValid() && !Thread.currentThread().isInterrupted();
     }
 
     private static byte[] readBoxArt(NvHTTP http, NvApp app, long timeoutMs) throws IOException {

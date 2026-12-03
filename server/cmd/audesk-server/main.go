@@ -4,10 +4,14 @@ import (
 	"context"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -16,9 +20,9 @@ import (
 
 	"audesk/protocol"
 	"audesk/server/api"
-	"audesk/server/relay"
+	"audesk/server/gost"
 	"audesk/server/store"
-	"audesk/server/stun"
+	"audesk/server/wg"
 )
 
 var buildRev string // Set via -ldflags when the build context omits VCS metadata.
@@ -72,15 +76,23 @@ func parseCIDRs(raw string) []netip.Prefix {
 }
 
 func main() {
-	httpAddr := flag.String("http", envOr("AUDESK_HTTP_ADDR", ":8080"), "HTTP control-plane listen address (put behind HTTPS proxy)")
-	stunPort := flag.Int("stun-port", envIntOr("AUDESK_STUN_PORT", protocol.DefaultSTUNPort), "UDP STUN listen port")
-	relayPort := flag.Int("relay-port", envIntOr("AUDESK_RELAY_PORT", protocol.DefaultRelayPort), "UDP relay listen port")
-	publicSTUNPort := flag.Int("public-stun-port", envIntOr("AUDESK_PUBLIC_STUN_PORT", 0), "external advertised STUN port (defaults to stun-port)")
-	publicRelayPort := flag.Int("public-relay-port", envIntOr("AUDESK_PUBLIC_RELAY_PORT", 0), "external advertised relay port (defaults to relay-port)")
-	dataDir := flag.String("data", envOr("AUDESK_DATA_DIR", "/data"), "persistent state directory")
+	httpAddr := flag.String("http", envOr("AUDESK_HTTP_ADDR", "127.0.0.1:8080"), "HTTP control-plane listen address (put behind HTTPS proxy)")
+	wgPort := flag.Int("wg-port", envIntOr("AUDESK_WG_PORT", protocol.DefaultWGPort), "public WireGuard UDP port")
+	wgIface := flag.String("wg-interface", envOr("AUDESK_WG_INTERFACE", "wg-audesk"), "dedicated WireGuard interface")
+	wgSubnet := flag.String("wg-subnet", envOr("AUDESK_WG_SUBNET", store.DefaultWGSubnet), "WireGuard IPv4 network")
+	adminDefault, adminSet := os.LookupEnv("AUDESK_GOST_API")
+	if !adminSet && strings.TrimSpace(os.Getenv("AUDESK_GOST_RELOAD")) == "" {
+		adminDefault = "http://127.0.0.1:18080"
+	}
+	adminURL := flag.String("gost-api", strings.TrimSpace(adminDefault), "local GOST Admin API (empty with --gost-reload)")
+	reloadCmd := flag.String("gost-reload", os.Getenv("AUDESK_GOST_RELOAD"), "optional trusted shell command for a GOST reload")
+	bind4 := flag.String("gost-bind-ipv4", envOr("AUDESK_GOST_BIND_IPV4", "0.0.0.0"), "local GOST IPv4 bind address")
+	bind6 := flag.String("gost-bind-ipv6", os.Getenv("AUDESK_GOST_BIND_IPV6"), "local GOST IPv6 bind address (defaults to advertised IPv6)")
+
+	dataDir := flag.String("data", envOr("AUDESK_DATA_DIR", "/var/lib/audesk"), "persistent state directory")
 	publicURL := flag.String("public-url", envOr("AUDESK_PUBLIC_URL", ""), "external HTTPS base URL for pair URIs")
-	relayIPv4 := flag.String("relay-ipv4", envOr("AUDESK_RELAY_IPV4", ""), "optional public IPv4 advertised for UDP relay")
-	relayIPv6 := flag.String("relay-ipv6", envOr("AUDESK_RELAY_IPV6", ""), "optional public IPv6 advertised for UDP relay")
+	relayIPv4 := flag.String("relay-ipv4", envOr("AUDESK_RELAY_IPV4", ""), "public IPv4 advertised for forwarding and WireGuard")
+	relayIPv6 := flag.String("relay-ipv6", envOr("AUDESK_RELAY_IPV6", ""), "public IPv6 advertised for forwarding and WireGuard")
 	trustedProxies := flag.String("trusted-proxies", envOr("AUDESK_TRUSTED_PROXIES", "127.0.0.1/32,::1/128"), "comma-separated trusted reverse-proxy CIDRs for X-Real-IP")
 	healthCheck := flag.Bool("healthcheck", false, "probe local HTTP /healthz and exit 0 if healthy")
 	flag.Parse()
@@ -92,7 +104,11 @@ func main() {
 		}
 		client := &http.Client{Timeout: 2 * time.Second}
 		resp, err := client.Get("http://" + target + "/healthz")
-		if err != nil || resp.StatusCode != http.StatusOK {
+		if err != nil {
+			os.Exit(1)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -122,55 +138,114 @@ func main() {
 		cleanV6 = addr.String()
 	}
 
-	st, err := store.Open(*dataDir, os.Getenv("AUDESK_ENROLL_TOKEN"))
+	if cleanV4 == "" && cleanV6 == "" {
+		log.Fatal("configure at least one public relay address")
+	}
+	if *wgPort < 1 || *wgPort > 65535 {
+		log.Fatal("invalid WireGuard port")
+	}
+	subnet, err := netip.ParsePrefix(*wgSubnet)
+	if err != nil {
+		log.Fatal("invalid WireGuard subnet")
+	}
+	reserved := store.ReservedPorts{TCP: []int{80, 443}, UDP: []int{443, *wgPort}}
+	if _, rawPort, err := net.SplitHostPort(*httpAddr); err == nil {
+		port, err := strconv.Atoi(rawPort)
+		if err != nil {
+			port, err = net.LookupPort("tcp", rawPort)
+		}
+		if err == nil {
+			reserved.TCP = append(reserved.TCP, port)
+		}
+	}
+	if *adminURL != "" {
+		u, err := url.Parse(*adminURL)
+		if err != nil {
+			log.Fatal("invalid GOST admin URL")
+		}
+		if port, err := strconv.Atoi(u.Port()); err == nil {
+			reserved.TCP = append(reserved.TCP, port)
+		}
+	}
+	st, err := store.OpenWithSubnet(*dataDir, os.Getenv("AUDESK_ENROLL_TOKEN"), subnet, reserved)
 	if err != nil {
 		log.Fatalf("open state store: %v", err)
 	}
 	defer st.Close()
 	if st.GeneratedEnrollToken() {
-		log.Printf("Generated initial enroll token in %s (kept out of logs for safety)", st.EnrollTokenFilePath())
+		log.Print("Generated initial enrollment token file")
 	}
 
-	stunSrv, err := stun.Start(*stunPort)
+	controller, err := wg.NewCLI(*wgIface)
 	if err != nil {
-		log.Fatalf("start STUN server: %v", err)
+		log.Fatal(err)
 	}
-	defer stunSrv.Close()
-	log.Printf("STUN server listening on UDP :%d (ipv6=%v)", stunSrv.Addr4().Port, stunSrv.Addr6() != nil)
-
-	relaySrv, err := relay.Start(*relayPort, relay.DefaultMaxSessions)
+	publicKey, err := controller.PublicKey()
 	if err != nil {
-		log.Fatalf("start UDP relay server: %v", err)
+		log.Fatalf("read WireGuard public key: %v", err)
 	}
-	defer relaySrv.Close()
-	log.Printf("UDP relay server listening on UDP :%d (ipv6=%v)", relaySrv.Addr4().Port, relaySrv.Addr6() != nil)
-
-	if cleanV6 != "" && relaySrv.Addr6() == nil {
-		log.Printf("Warning: AUDESK_RELAY_IPV6 configured, but udp6 listener is unavailable; suppressing IPv6 relay advertisement")
-		cleanV6 = ""
+	if cleanV4 == "" {
+		*bind4 = ""
 	}
-
-	advSTUN := stunSrv.Addr4().Port
-	if *publicSTUNPort > 0 {
-		advSTUN = *publicSTUNPort
+	if cleanV6 == "" {
+		*bind6 = ""
+	} else if *bind6 == "" {
+		*bind6 = cleanV6
 	}
-	advRelay := relaySrv.Addr4().Port
-	if *publicRelayPort > 0 {
-		advRelay = *publicRelayPort
+	var reload func() error
+	if *adminURL == "" {
+		if *reloadCmd == "" {
+			log.Fatal("configure GOST Admin API or a reload command")
+		}
+		reload = func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			return exec.CommandContext(ctx, "/bin/sh", "-c", *reloadCmd).Run()
+		}
 	}
-
+	forwarder, err := gost.New(gost.Config{
+		Path: filepath.Join(*dataDir, "gost.json"), AdminURL: *adminURL, BindIPv4: *bind4, BindIPv6: *bind6,
+		Username: os.Getenv("AUDESK_GOST_API_USER"), Password: os.Getenv("AUDESK_GOST_API_PASSWORD"),
+		Reload: reload, ReservedUDPPorts: reserved.UDP, ReservedTCPPorts: reserved.TCP,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
 	buildInfo, _ := debug.ReadBuildInfo()
 	revision := resolveRevision(buildRev, buildInfo)
 	handler := api.NewServer(api.Config{
-		PublicURL:         *publicURL,
-		Revision:          revision,
-		STUNPort:          advSTUN,
-		RelayPort:         advRelay,
-		RelayIPv4:         cleanV4,
-		RelayIPv6:         cleanV6,
+		PublicURL: *publicURL, Revision: revision, WGInterface: *wgIface, WGPort: *wgPort,
+		WGServerPublicKey: publicKey, WGSubnet: subnet, RelayIPv4: cleanV4, RelayIPv6: cleanV6,
 		TrustedProxyCIDRs: parseCIDRs(*trustedProxies),
-	}, st, relaySrv)
-	defer handler.Close()
+	}, st, controller, forwarder)
+	deadline := time.Now().Add(15 * time.Second)
+	for delay := 200 * time.Millisecond; ; delay = min(2*time.Second, 2*delay) {
+		if err := handler.SyncNetwork(); err != nil {
+			if time.Until(deadline) <= delay {
+				log.Fatalf("reconcile host network: %v", err)
+			}
+		} else {
+			break
+		}
+		time.Sleep(delay)
+	}
+
+	reconcileCtx, stopReconcile := context.WithCancel(context.Background())
+	defer stopReconcile()
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-reconcileCtx.Done():
+				return
+			case <-ticker.C:
+				if err := handler.SyncNetwork(); err != nil {
+					log.Printf("reconcile host network: %v", err)
+				}
+			}
+		}
+	}()
 
 	httpSrv := &http.Server{
 		Addr:              *httpAddr,
@@ -183,7 +258,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("AuDesk server v%s revision=%s HTTP API listening on %s (adv stun=%d relay=%d)", protocol.Version, revision, *httpAddr, advSTUN, advRelay)
+		log.Printf("AuDesk server v%s revision=%s HTTP API listening on %s (WireGuard UDP %d)", protocol.Version, revision, *httpAddr, *wgPort)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}

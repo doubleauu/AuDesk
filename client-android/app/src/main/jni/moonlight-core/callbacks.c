@@ -454,7 +454,8 @@ hasFastAes() {
 JNIEXPORT jint JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_startConnection(JNIEnv *env, jclass clazz,
                                                            jstring address, jstring appVersion, jstring gfeVersion,
-                                                           jstring rtspSessionUrl, jint serverCodecModeSupport,
+                                                           jstring rtspSessionUrl, jint portOffset, jint apolloHttpPort,
+                                                           jint serverCodecModeSupport,
                                                            jint width, jint height, jint fps,
                                                            jint bitrate, jint packetSize, jint streamingRemotely,
                                                            jint audioConfiguration, jint supportedVideoFormats,
@@ -468,6 +469,8 @@ Java_com_limelight_nvstream_jni_MoonBridge_startConnection(JNIEnv *env, jclass c
             .serverInfoGfeVersion = gfeVersion ? (*env)->GetStringUTFChars(env, gfeVersion, 0) : NULL,
             .rtspSessionUrl = rtspSessionUrl ? (*env)->GetStringUTFChars(env, rtspSessionUrl, 0) : NULL,
             .serverCodecModeSupport = serverCodecModeSupport,
+            .portOffset = portOffset,
+            .apolloHttpPort = apolloHttpPort,
     };
     STREAM_CONFIGURATION streamConfig = {
             .width = width,

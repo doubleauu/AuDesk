@@ -50,7 +50,6 @@ import com.limelight.utils.MouseModeOption;
 import com.limelight.utils.PanZoomHandler;
 import com.limelight.utils.PerformanceDataTracker;
 import com.limelight.utils.ServerHelper;
-import com.limelight.nvstream.ApolloIceRoute;
 import com.limelight.utils.ShortcutHelper;
 import com.limelight.utils.SpinnerDialog;
 import com.limelight.utils.UiHelper;
@@ -260,9 +259,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     };
 
     public static final String EXTRA_HOST = "Host";
-    public static final String EXTRA_ICE_TICKET = "ApolloIceTicket";
-    private ApolloIceRoute iceRoute;
-    private boolean iceRouteClosing;
+    public static final String EXTRA_PORT_OFFSET = "ApolloPortOffset";
+    public static final String EXTRA_APOLLO_HTTP_PORT = "ApolloHttpPort";
     public static final String EXTRA_PORT = "Port";
     public static final String EXTRA_HTTPS_PORT = "HttpsPort";
     public static final String EXTRA_APP_NAME = "AppName";
@@ -553,13 +551,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         pcName = Game.this.getIntent().getStringExtra(EXTRA_PC_NAME);
 
         host = Game.this.getIntent().getStringExtra(EXTRA_HOST);
-        String iceTicket = getIntent().getStringExtra(EXTRA_ICE_TICKET);
-        iceRoute = ApolloIceRoute.take(iceTicket);
-        if (iceTicket != null && iceRoute == null) {
-            Toast.makeText(this, "P2P 路线已失效，请重新打开 Desktop", Toast.LENGTH_LONG).show();
-            finish();
-            return;
-        }
+        int portOffset = getIntent().getIntExtra(EXTRA_PORT_OFFSET, 0);
+        int apolloHttpPort = getIntent().getIntExtra(EXTRA_APOLLO_HTTP_PORT, 0);
         port = Game.this.getIntent().getIntExtra(EXTRA_PORT, NvHTTP.DEFAULT_HTTP_PORT);
         httpsPort = Game.this.getIntent().getIntExtra(EXTRA_HTTPS_PORT, 0); // 0 is treated as unknown
         appUUID = Game.this.getIntent().getStringExtra(EXTRA_APP_UUID);
@@ -577,7 +570,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 serverCert = (X509Certificate) CertificateFactory.getInstance("X.509")
                         .generateCertificate(new ByteArrayInputStream(derCertData));
 
-                httpConn = new NvHTTP(new ComputerDetails.AddressTuple(host, port), httpsPort, uniqueId, serverCert, PlatformBinding.getCryptoProvider(this));
+                httpConn = new NvHTTP(new ComputerDetails.AddressTuple(host, port), httpsPort, uniqueId, serverCert, PlatformBinding.getCryptoProvider(this), portOffset);
             }
         } catch (Exception e) {
             e.printStackTrace();
@@ -662,8 +655,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 willStreamHdr,
                 shouldInvertDecoderResolution,
                 glPrefs.glRenderer,
-                this,
-                iceRoute);
+                this);
 
         // Don't stream HDR if the decoder can't support it
         if (willStreamHdr && !decoderRenderer.isHevcMain10Hdr10Supported() && !decoderRenderer.isAv1Main10Supported()) {
@@ -752,9 +744,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 .setBitrate(isMetered ? prefConfig.meteredBitrate : prefConfig.bitrate)
                 .setEnableSops(prefConfig.enableSops)
                 .enableLocalAudioPlayback(prefConfig.playHostAudio)
-                .setMaxPacketSize(iceRoute == null ? 1392 : 1024)
-                .setRemoteConfiguration(iceRoute == null
-                        ? StreamConfiguration.STREAM_CFG_AUTO : StreamConfiguration.STREAM_CFG_REMOTE)
+                .setMaxPacketSize(1392)
+                .setRemoteConfiguration(StreamConfiguration.STREAM_CFG_AUTO)
                 .setSupportedVideoFormats(supportedVideoFormats)
                 .setAttachedGamepadMask(gamepadMask)
                 .setClientRefreshRateX100((int)(displayRefreshRate * 100))
@@ -768,7 +759,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         conn = new NvConnection(getApplicationContext(),
                 new ComputerDetails.AddressTuple(host, port),
                 httpsPort, uniqueId, streamConfig,
-                PlatformBinding.getCryptoProvider(this), serverCert);
+                PlatformBinding.getCryptoProvider(this), serverCert, portOffset, apolloHttpPort);
         controllerHandler = new ControllerHandler(this, conn, this, prefConfig);
         keyboardTranslator = new KeyboardTranslator(prefConfig);
         physicalKeyboardHandler = new PhysicalKeyboardHandler(conn, keyboardTranslator, prefConfig);
@@ -1615,7 +1606,6 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     protected void onDestroy() {
         cancelLocalTouchpad("destroy");
         releaseAllRemoteKeys("destroy");
-        if (iceRoute != null && !iceRouteClosing) iceRoute.close();
         super.onDestroy();
 
         instance = null;
@@ -3463,7 +3453,6 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         cancelLocalTouchpad("disconnect");
         releaseAllRemoteKeys("disconnect");
         if (connecting || connected) {
-            iceRouteClosing = true;
             connecting = connected = false;
             updatePipAutoEnter();
 
@@ -3479,19 +3468,15 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             // during the process of stopping this one.
             new Thread() {
                 public void run() {
-                    try {
-                        conn.stop();
-                        if (httpConn != null && quitOnStop) {
-                            try {
-                                sleep(1000);
-                                httpConn.quitApp();
-                                Game.this.runOnUiThread(() -> Toast.makeText(Game.this, Game.this.getResources().getString(R.string.applist_quit_success) + " " + appName, Toast.LENGTH_LONG).show());
-                            } catch (Exception e) {
-                                Game.this.runOnUiThread(() -> Toast.makeText(Game.this, e.getMessage(), Toast.LENGTH_LONG).show());
-                            }
+                    conn.stop();
+                    if (httpConn != null && quitOnStop) {
+                        try {
+                            sleep(1000);
+                            httpConn.quitApp();
+                            Game.this.runOnUiThread(() -> Toast.makeText(Game.this, Game.this.getResources().getString(R.string.applist_quit_success) + " " + appName, Toast.LENGTH_LONG).show());
+                        } catch (Exception e) {
+                            Game.this.runOnUiThread(() -> Toast.makeText(Game.this, e.getMessage(), Toast.LENGTH_LONG).show());
                         }
-                    } finally {
-                        if (iceRoute != null) iceRoute.close();
                     }
                 }
             }.start();
@@ -3691,9 +3676,6 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (iceRoute != null) {
-                    Toast.makeText(Game.this, "连接线路：" + iceRoute.getLabel(), Toast.LENGTH_LONG).show();
-                }
                 if (spinner != null) {
                     spinner.dismiss();
                     spinner = null;

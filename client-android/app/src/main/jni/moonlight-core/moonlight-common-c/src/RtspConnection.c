@@ -391,7 +391,7 @@ static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response
     // returns HTTP 200 OK for the /launch request before the RTSP handshake port
     // is listening.
     do {
-        sock = connectTcpSocket(&RemoteAddr, AddrLen, RtspPortNumber, RTSP_CONNECT_TIMEOUT_SEC);
+        sock = connectTcpSocket(&RemoteAddr, AddrLen, RtspConnectPortNumber, RTSP_CONNECT_TIMEOUT_SEC);
         if (sock == INVALID_SOCKET) {
             *error = LastSocketError();
             if (*error == ECONNREFUSED) {
@@ -999,7 +999,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         ENetEvent event;
         
         enet_address_set_address(&address, (struct sockaddr *)&RemoteAddr, AddrLen);
-        enet_address_set_port(&address, RtspPortNumber);
+        enet_address_set_port(&address, RtspConnectPortNumber);
         
         // Create a client that can use 1 outgoing connection and 1 channel
         client = enet_host_create(RemoteAddr.ss_family, NULL, 1, 1, 0, 0);
@@ -1018,7 +1018,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         // Wait for the connect to complete
         if (serviceEnetHost(client, &event, RTSP_CONNECT_TIMEOUT_SEC * 1000) <= 0 ||
             event.type != ENET_EVENT_TYPE_CONNECT) {
-            Limelog("RTSP: Failed to connect to UDP port %u: error %d\n", RtspPortNumber, LastSocketFail());
+            Limelog("RTSP: Failed to connect to UDP port %u: error %d\n", RtspConnectPortNumber, LastSocketFail());
             enet_peer_reset(peer);
             peer = NULL;
             enet_host_destroy(client);
@@ -1174,15 +1174,18 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
 
         // Parse the audio port out of the RTSP SETUP response
         LC_ASSERT(AudioPortNumber == 0);
-        if (!parseServerPortFromTransport(&response, &AudioPortNumber)) {
-            // Use the well known port if parsing fails
-            AudioPortNumber = 48000;
-
-            Limelog("Audio port: %u (RTSP parsing failed)\n", AudioPortNumber);
+        uint16_t logicalAudioPort;
+        if (!parseServerPortFromTransport(&response, &logicalAudioPort)) {
+            int httpPort = serverInfo->apolloHttpPort != 0 ? serverInfo->apolloHttpPort : 47989;
+            logicalAudioPort = httpPort + 11;
         }
-        else {
-            Limelog("Audio port: %u\n", AudioPortNumber);
+        AudioPortNumber = mapApolloPort(logicalAudioPort, serverInfo->portOffset);
+        if (!AudioPortNumber) {
+            Limelog("Invalid mapped Apollo audio port\n");
+            ret = -1;
+            goto Exit;
         }
+        Limelog("Audio socket port: %u\n", AudioPortNumber);
 
         // Parse the Sunshine ping payload protocol extension if present
         memset(&AudioPingPayload, 0, sizeof(AudioPingPayload));
@@ -1250,15 +1253,18 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
 
         // Parse the video port out of the RTSP SETUP response
         LC_ASSERT(VideoPortNumber == 0);
-        if (!parseServerPortFromTransport(&response, &VideoPortNumber)) {
-            // Use the well known port if parsing fails
-            VideoPortNumber = 47998;
-
-            Limelog("Video port: %u (RTSP parsing failed)\n", VideoPortNumber);
+        uint16_t logicalVideoPort;
+        if (!parseServerPortFromTransport(&response, &logicalVideoPort)) {
+            int httpPort = serverInfo->apolloHttpPort != 0 ? serverInfo->apolloHttpPort : 47989;
+            logicalVideoPort = httpPort + 9;
         }
-        else {
-            Limelog("Video port: %u\n", VideoPortNumber);
+        VideoPortNumber = mapApolloPort(logicalVideoPort, serverInfo->portOffset);
+        if (!VideoPortNumber) {
+            Limelog("Invalid mapped Apollo video port\n");
+            ret = -1;
+            goto Exit;
         }
+        Limelog("Video socket port: %u\n", VideoPortNumber);
 
         freeMessage(&response);
     }
@@ -1294,15 +1300,18 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
 
         // Parse the control port out of the RTSP SETUP response
         LC_ASSERT(ControlPortNumber == 0);
-        if (!parseServerPortFromTransport(&response, &ControlPortNumber)) {
-            // Use the well known port if parsing fails
-            ControlPortNumber = 47999;
-
-            Limelog("Control port: %u (RTSP parsing failed)\n", ControlPortNumber);
+        uint16_t logicalControlPort;
+        if (!parseServerPortFromTransport(&response, &logicalControlPort)) {
+            int httpPort = serverInfo->apolloHttpPort != 0 ? serverInfo->apolloHttpPort : 47989;
+            logicalControlPort = httpPort + 10;
         }
-        else {
-            Limelog("Control port: %u\n", ControlPortNumber);
+        ControlPortNumber = mapApolloPort(logicalControlPort, serverInfo->portOffset);
+        if (!ControlPortNumber) {
+            Limelog("Invalid mapped Apollo control port\n");
+            ret = -1;
+            goto Exit;
         }
+        Limelog("Control socket port: %u\n", ControlPortNumber);
 
         freeMessage(&response);
     }

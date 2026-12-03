@@ -26,6 +26,14 @@ int AudioPacketDuration;
 bool AudioEncryptionEnabled;
 bool ReferenceFrameInvalidationSupported;
 uint16_t RtspPortNumber;
+uint16_t RtspConnectPortNumber;
+
+uint16_t mapApolloPort(int logicalPort, int offset) {
+    if (logicalPort < 1 || logicalPort > UINT16_MAX || offset < 0 || offset > UINT16_MAX - logicalPort) {
+        return 0;
+    }
+    return (uint16_t)(logicalPort + offset);
+}
 uint16_t ControlPortNumber;
 uint16_t AudioPortNumber;
 uint16_t VideoPortNumber;
@@ -268,16 +276,24 @@ int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION stre
     ControlPortNumber = 0;
     AudioPortNumber = 0;
 
-    // Parse RTSP port number from RTSP session URL
+    // Keep the logical port for RTSP URIs, and use the mapped port only for sockets.
+    int apolloHttpPort = serverInfo->apolloHttpPort != 0 ? serverInfo->apolloHttpPort : 47989;
+    if (apolloHttpPort < 6 || apolloHttpPort > UINT16_MAX - 21) {
+        err = -1;
+        goto Cleanup;
+    }
     if (!parseRtspPortNumberFromUrl(serverInfo->rtspSessionUrl, &RtspPortNumber)) {
-        // Use the well known port if parsing fails
-        RtspPortNumber = 48010;
-
-        Limelog("RTSP port: %u (RTSP URL parsing failed)\n", RtspPortNumber);
+        RtspPortNumber = apolloHttpPort + 21;
     }
-    else {
-        Limelog("RTSP port: %u\n", RtspPortNumber);
+    RtspConnectPortNumber = mapApolloPort(RtspPortNumber, serverInfo->portOffset);
+    uint16_t httpsPort = mapApolloPort(apolloHttpPort - 5, serverInfo->portOffset);
+    uint16_t httpPort = mapApolloPort(apolloHttpPort, serverInfo->portOffset);
+    if (!RtspConnectPortNumber || !httpsPort || !httpPort) {
+        Limelog("Invalid mapped Apollo TCP port\n");
+        err = -1;
+        goto Cleanup;
     }
+    Limelog("RTSP socket port: %u\n", RtspConnectPortNumber);
 
     alreadyTerminated = false;
     ConnectionInterrupted = false;
@@ -348,13 +364,13 @@ int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION stre
     if (RtspPortNumber != 48010) {
         // If we have an alternate RTSP port, use that as our test port. The host probably
         // isn't listening on 47989 or 47984 anyway, since they're using alternate ports.
-        err = resolveHostName(serverInfo->address, AF_UNSPEC, RtspPortNumber, &RemoteAddr, &AddrLen);
+        err = resolveHostName(serverInfo->address, AF_UNSPEC, RtspConnectPortNumber, &RemoteAddr, &AddrLen);
         if (err != 0) {
             // Sleep for a second and try again. It's possible that we've attempt to connect
             // before the host has gotten around to listening on the RTSP port. Give it some
             // time before retrying.
             PltSleepMs(1000);
-            err = resolveHostName(serverInfo->address, AF_UNSPEC, RtspPortNumber, &RemoteAddr, &AddrLen);
+            err = resolveHostName(serverInfo->address, AF_UNSPEC, RtspConnectPortNumber, &RemoteAddr, &AddrLen);
         }
     }
     else {
@@ -364,12 +380,12 @@ int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION stre
         // TCP 48010 is a last resort because:
         // a) it's not always listening and there's a race between listen() on the host and our connect()
         // b) it's not used at all by certain host versions which perform RTSP over ENet
-        err = resolveHostName(serverInfo->address, AF_UNSPEC, 47984, &RemoteAddr, &AddrLen);
+        err = resolveHostName(serverInfo->address, AF_UNSPEC, httpsPort, &RemoteAddr, &AddrLen);
         if (err != 0) {
-            err = resolveHostName(serverInfo->address, AF_UNSPEC, 47989, &RemoteAddr, &AddrLen);
+            err = resolveHostName(serverInfo->address, AF_UNSPEC, httpPort, &RemoteAddr, &AddrLen);
         }
         if (err != 0) {
-            err = resolveHostName(serverInfo->address, AF_UNSPEC, 48010, &RemoteAddr, &AddrLen);
+            err = resolveHostName(serverInfo->address, AF_UNSPEC, RtspConnectPortNumber, &RemoteAddr, &AddrLen);
         }
     }
     if (err != 0) {

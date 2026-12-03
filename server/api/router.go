@@ -9,73 +9,62 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"audesk/protocol"
-	"audesk/server/relay"
+	"audesk/server/gost"
 	"audesk/server/store"
+	"audesk/server/wg"
 )
 
 type Config struct {
 	PublicURL         string
 	Revision          string
-	STUNPort          int
-	RelayPort         int
+	WGPort            int
+	WGInterface       string
+	WGServerPublicKey string
+	WGSubnet          netip.Prefix
 	RelayIPv4         string
 	RelayIPv6         string
 	TrustedProxyCIDRs []netip.Prefix
-	HostPollWait      time.Duration
-	ClientAnswerWait  time.Duration
 }
 
 type Server struct {
-	cfg         Config
-	store       *store.Store
-	relay       *relay.Server
-	rendezvous  *Rendezvous
-	replay      *protocol.ReplayCache
-	pairLimit   *ipRateLimiter
-	sessionGate sync.RWMutex // Serializes session creation against concurrent client revocation (#07)
-	mux         *http.ServeMux
-	nowFunc     func() time.Time
+	cfg        Config
+	store      *store.Store
+	wg         wg.Controller
+	forwarder  gost.Forwarder
+	replay     *protocol.ReplayCache
+	pairReplay *protocol.ReplayCache
+	pairLimit  *ipRateLimiter
+	hostMu     sync.RWMutex
+	lanMu      sync.RWMutex
+	lan        map[string]lanEntry
+	mux        *http.ServeMux
+	nowFunc    func() time.Time
 }
 
-func NewServer(cfg Config, st *store.Store, rel *relay.Server) *Server {
-	if cfg.STUNPort == 0 {
-		cfg.STUNPort = protocol.DefaultSTUNPort
+func NewServer(cfg Config, st *store.Store, wgController wg.Controller, forwarder gost.Forwarder) *Server {
+	if cfg.WGPort == 0 {
+		cfg.WGPort = protocol.DefaultWGPort
 	}
-	if cfg.RelayPort == 0 {
-		cfg.RelayPort = protocol.DefaultRelayPort
+	if cfg.WGInterface == "" {
+		cfg.WGInterface = "wg-audesk"
 	}
-	if cfg.HostPollWait <= 0 {
-		cfg.HostPollWait = 18 * time.Second
-	}
-	if cfg.ClientAnswerWait <= 0 {
-		cfg.ClientAnswerWait = 3 * time.Second
-	}
-	var releaseFn func(string)
-	if rel != nil {
-		releaseFn = rel.Release
+	if !cfg.WGSubnet.IsValid() {
+		cfg.WGSubnet = netip.MustParsePrefix(store.DefaultWGSubnet)
 	}
 	s := &Server{
-		cfg:        cfg,
-		store:      st,
-		relay:      rel,
-		rendezvous: NewRendezvous(releaseFn),
+		cfg: cfg, store: st, wg: wgController, forwarder: forwarder,
 		replay:     protocol.NewReplayCache(protocol.MaxReplayEntries, 2*protocol.TimeWindowSeconds+1),
+		pairReplay: protocol.NewReplayCache(protocol.MaxReplayEntries, 2*protocol.TimeWindowSeconds+1),
 		pairLimit:  newIPRateLimiter(12, time.Minute, 4096),
-		mux:        http.NewServeMux(),
-		nowFunc:    time.Now,
+		lan:        make(map[string]lanEntry), mux: http.NewServeMux(), nowFunc: time.Now,
 	}
 	s.registerRoutes()
 	return s
-}
-
-func (s *Server) Close() {
-	s.rendezvous.Close()
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -86,6 +75,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+	s.mux.HandleFunc("DELETE /api/v2/hosts/{hostId}", s.handleDeleteHost)
+	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/status", s.handleHostStatus)
 	s.mux.HandleFunc("POST /api/v2/hosts/enroll", s.handleEnrollHost)
 	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/rotate", s.handleRotateHost)
 	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/pair-codes", s.handleCreatePairCode)
@@ -95,21 +86,15 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v2/hosts/{hostId}/clients/self", s.handleRevokeSelf)
 	s.mux.HandleFunc("PUT /api/v2/hosts/{hostId}/lan", s.handlePublishLAN)
 	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/lan", s.handleGetLAN)
-	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/sessions", s.handleCreateSession)
-	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/sessions/pending", s.handleWaitPending)
-	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/sessions/{sessionId}/answer", s.handleSubmitAnswer)
-	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/sessions/{sessionId}/reject", s.handleRejectSession)
-	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/sessions/{sessionId}", s.handleGetSession)
-	s.mux.HandleFunc("DELETE /api/v2/hosts/{hostId}/sessions/{sessionId}", s.handleCancelSession)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, protocol.HealthResponse{
-		Status:    "ok",
-		Version:   protocol.Version,
-		Revision:  s.cfg.Revision,
-		STUNPort:  s.cfg.STUNPort,
-		RelayPort: s.cfg.RelayPort,
+		Status:      "ok",
+		Version:     protocol.Version,
+		Revision:    s.cfg.Revision,
+		WGPort:      s.cfg.WGPort,
+		WGInterface: s.cfg.WGInterface,
 	})
 }
 
@@ -124,19 +109,15 @@ func (s *Server) handleEnrollHost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	host, hostToken, err := s.store.EnrollHost(req.Name, req.ApolloCertSHA256)
+	s.hostMu.Lock()
+	defer s.hostMu.Unlock()
+	host, hostToken, err := s.store.EnrollHost(req, s.changeNetwork)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		s.writeHostMutationError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, protocol.EnrollHostResponse{
-		HostID:    host.HostID,
-		HostToken: hostToken,
-		STUNPort:  s.cfg.STUNPort,
-		RelayPort: s.cfg.RelayPort,
-		RelayIPv4: s.cfg.RelayIPv4,
-		RelayIPv6: s.cfg.RelayIPv6,
-	})
+	writeJSON(w, http.StatusOK, s.enrollResponse(host, hostToken))
+
 }
 
 func (s *Server) handleRotateHost(w http.ResponseWriter, r *http.Request) {
@@ -147,26 +128,20 @@ func (s *Server) handleRotateHost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	host, newToken, err := s.store.RotateHost(hostID, curToken, req.Name, req.ApolloCertSHA256)
+	s.hostMu.Lock()
+	defer s.hostMu.Unlock()
+	host, newToken, err := s.store.RotateHost(hostID, curToken, req, s.changeNetwork)
 	if err != nil {
-		code := http.StatusBadRequest
-		if strings.Contains(err.Error(), "unauthorized") {
-			code = http.StatusUnauthorized
-		}
-		writeError(w, code, err.Error())
+		s.writeHostMutationError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, protocol.EnrollHostResponse{
-		HostID:    host.HostID,
-		HostToken: newToken,
-		STUNPort:  s.cfg.STUNPort,
-		RelayPort: s.cfg.RelayPort,
-		RelayIPv4: s.cfg.RelayIPv4,
-		RelayIPv6: s.cfg.RelayIPv6,
-	})
+	writeJSON(w, http.StatusOK, s.enrollResponse(host, newToken))
+
 }
 
 func (s *Server) handleCreatePairCode(w http.ResponseWriter, r *http.Request) {
+	s.hostMu.RLock()
+	defer s.hostMu.RUnlock()
 	host, ok := s.authHost(w, r)
 	if !ok {
 		return
@@ -206,6 +181,8 @@ func (s *Server) handleCreatePairCode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClaimPair(w http.ResponseWriter, r *http.Request) {
+	s.hostMu.RLock()
+	defer s.hostMu.RUnlock()
 	if !s.pairLimit.Allow(s.clientIP(r), s.nowFunc()) {
 		writeError(w, http.StatusTooManyRequests, "too many pairing attempts")
 		return
@@ -232,7 +209,7 @@ func (s *Server) handleClaimPair(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "client certificate proof-of-possession failed")
 		return
 	}
-	switch s.replay.CheckAndMarkForOwner("pair:"+certFP, "pair:"+certFP+":"+nonce, s.nowFunc()) {
+	switch s.pairReplay.CheckAndMarkForOwner("pair:"+certFP, "pair:"+certFP+":"+nonce, s.nowFunc()) {
 	case protocol.ReplayDuplicate:
 		writeError(w, http.StatusUnauthorized, "replayed request nonce")
 		return
@@ -251,14 +228,16 @@ func (s *Server) handleClaimPair(w http.ResponseWriter, r *http.Request) {
 		HostName:         host.Name,
 		ApolloCertSHA256: host.ApolloCertSHA256,
 		ClientCertSHA256: client.CertSHA256,
-		STUNPort:         s.cfg.STUNPort,
-		RelayPort:        s.cfg.RelayPort,
-		RelayIPv4:        s.cfg.RelayIPv4,
-		RelayIPv6:        s.cfg.RelayIPv6,
+		ApolloHTTPPort:   host.ApolloHTTPPort,
+		RelayPortOffset:  host.PortSlot * protocol.PortSlotStride,
+		RelayIPv4:        s.enrollResponse(host, "").RelayIPv4,
+		RelayIPv6:        s.enrollResponse(host, "").RelayIPv6,
 	})
 }
 
 func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
+	s.hostMu.RLock()
+	defer s.hostMu.RUnlock()
 	host, ok := s.authHost(w, r)
 	if !ok {
 		return
@@ -275,6 +254,8 @@ func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRevokeClient(w http.ResponseWriter, r *http.Request) {
+	s.hostMu.Lock()
+	defer s.hostMu.Unlock()
 	host, ok := s.authHost(w, r)
 	if !ok {
 		return
@@ -290,6 +271,8 @@ func (s *Server) handleRevokeClient(w http.ResponseWriter, r *http.Request) {
 // Self-revoke requires an authorized signature. A missing authorization
 // (including after a successful removal) returns 404.
 func (s *Server) handleRevokeSelf(w http.ResponseWriter, r *http.Request) {
+	s.hostMu.Lock()
+	defer s.hostMu.Unlock()
 	host, clientFP, _, ok := s.authClientWithMissingStatus(w, r, http.StatusNotFound)
 	if ok {
 		s.revokeClient(w, host.HostID, clientFP)
@@ -297,9 +280,6 @@ func (s *Server) handleRevokeSelf(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) revokeClient(w http.ResponseWriter, hostID, clientID string) {
-	// Exclude concurrent allocation and enqueue for this client.
-	s.sessionGate.Lock()
-	defer s.sessionGate.Unlock()
 	removed, err := s.store.RevokeClient(hostID, clientID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -309,25 +289,25 @@ func (s *Server) revokeClient(w http.ResponseWriter, hostID, clientID string) {
 		writeError(w, http.StatusNotFound, "client not found")
 		return
 	}
-	// Immediately terminate active relay tunnels, cancel pending signaling, and alert Host to close ICE tunnels.
-	if s.relay != nil {
-		s.relay.RevokeClient(hostID, clientID)
-	}
-	s.rendezvous.RevokeClient(hostID, clientID)
 	writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
 }
 
 func (s *Server) handlePublishLAN(w http.ResponseWriter, r *http.Request) {
-	host, ok := s.authHost(w, r)
-	if !ok {
-		return
-	}
 	var req protocol.LanRoutePublish
 	if _, err := readJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.rendezvous.PublishLAN(host.HostID, req); err != nil {
+
+	s.lanMu.Lock()
+	host, ok := s.authHost(w, r)
+	if !ok {
+		s.lanMu.Unlock()
+		return
+	}
+	err := s.publishLAN(host.HostID, req)
+	s.lanMu.Unlock()
+	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -340,227 +320,24 @@ func (s *Server) handleGetLAN(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	network := s.enrollResponse(host, "")
 	resp := protocol.LanRouteResponse{
-		Available: false,
-		STUNPort:  s.cfg.STUNPort,
-		RelayPort: s.cfg.RelayPort,
-		RelayIPv4: s.cfg.RelayIPv4,
-		RelayIPv6: s.cfg.RelayIPv6,
+		HostName: host.Name, ApolloHTTPPort: network.ApolloHTTPPort,
+		RelayPortOffset: network.RelayPortOffset, RelayIPv4: network.RelayIPv4, RelayIPv6: network.RelayIPv6,
 	}
-	if entry, found := s.rendezvous.GetLAN(host.HostID); found {
-		remaining := int(math.Ceil(time.Until(entry.expiresAt).Seconds()))
-		if remaining < 1 {
-			remaining = 1
+	s.lanMu.RLock()
+	entry, ok := s.lan[host.HostID]
+	s.lanMu.RUnlock()
+	if ok {
+		remaining := entry.expiresAt.Sub(s.nowFunc())
+		if remaining > 0 {
+			resp.Available = true
+			resp.IPv4, resp.IPv6 = entry.IPv4, entry.IPv6
+			resp.Prefix, resp.UDPPort, resp.ProbeKey = entry.Prefix, entry.UDPPort, entry.ProbeKey
+			resp.ExpiresIn = int(math.Ceil(remaining.Seconds()))
 		}
-		resp.Available = true
-		resp.IPv4 = entry.ipv4
-		resp.Prefix = entry.prefix
-		resp.UDPPort = entry.udpPort
-		resp.ProbeKey = entry.probeKey
-		resp.IPv6 = entry.ipv6
-		resp.ExpiresIn = remaining
 	}
 	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
-	host, clientFP, body, ok := s.authClient(w, r)
-	if !ok {
-		return
-	}
-	var req protocol.CreateSessionRequest
-	if err := decodeStrictJSON(body, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	switch req.Mode {
-	case protocol.SessionModeICE:
-		if err := validateICEDescription(req.ICEOffer); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		s.sessionGate.RLock()
-		if !s.store.HasAuthorizedClient(host.HostID, clientFP) {
-			s.sessionGate.RUnlock()
-			writeError(w, http.StatusForbidden, "client revoked")
-			return
-		}
-		id, err := s.rendezvous.EnqueueSession(host.HostID, clientFP, protocol.SessionModeICE, req.ICEOffer, nil)
-		s.sessionGate.RUnlock()
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to create ICE session")
-			return
-		}
-		writeJSON(w, http.StatusOK, protocol.CreateSessionResponse{ID: id, Mode: protocol.SessionModeICE})
-
-	case protocol.SessionModeRelay:
-		if s.relay == nil {
-			writeError(w, http.StatusServiceUnavailable, "relay server disabled")
-			return
-		}
-		if req.RelayOffer == nil {
-			writeError(w, http.StatusBadRequest, "missing relay_offer")
-			return
-		}
-		clientQuicFP, err := protocol.NormalizeFingerprint(req.RelayOffer.Fingerprint)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid relay_offer fingerprint")
-			return
-		}
-		s.sessionGate.RLock()
-		if !s.store.HasAuthorizedClient(host.HostID, clientFP) {
-			s.sessionGate.RUnlock()
-			writeError(w, http.StatusForbidden, "client revoked")
-			return
-		}
-		sessionIDHex, hostTok, clientTok, err := s.relay.AllocateFor(host.HostID, clientFP, relay.DefaultIdleTimeout)
-		if err != nil {
-			s.sessionGate.RUnlock()
-			writeError(w, http.StatusTooManyRequests, err.Error())
-			return
-		}
-		hostTicket := &protocol.RelayTicket{
-			SessionID:       sessionIDHex,
-			Token:           hostTok,
-			Port:            s.cfg.RelayPort,
-			IPv4:            s.cfg.RelayIPv4,
-			IPv6:            s.cfg.RelayIPv6,
-			PeerFingerprint: clientQuicFP,
-		}
-		clientTicket := &protocol.RelayTicket{
-			SessionID: sessionIDHex,
-			Token:     clientTok,
-			Port:      s.cfg.RelayPort,
-			IPv4:      s.cfg.RelayIPv4,
-			IPv6:      s.cfg.RelayIPv6,
-		}
-		id, err := s.rendezvous.EnqueueSession(host.HostID, clientFP, protocol.SessionModeRelay, nil, hostTicket)
-		s.sessionGate.RUnlock()
-		if err != nil {
-			s.relay.Release(sessionIDHex)
-			writeError(w, http.StatusInternalServerError, "failed to create relay session")
-			return
-		}
-		writeJSON(w, http.StatusOK, protocol.CreateSessionResponse{
-			ID:    id,
-			Mode:  protocol.SessionModeRelay,
-			Relay: clientTicket,
-		})
-
-	default:
-		writeError(w, http.StatusBadRequest, "mode must be 'ice' or 'relay'")
-	}
-}
-
-func (s *Server) handleWaitPending(w http.ResponseWriter, r *http.Request) {
-	host, ok := s.authHost(w, r)
-	if !ok {
-		return
-	}
-	s.store.TouchHost(host.HostID)
-	var ackSeq uint64
-	if rawAck := strings.TrimSpace(r.URL.Query().Get("ack_revoked")); rawAck != "" {
-		if parsed, err := strconv.ParseUint(rawAck, 10, 64); err == nil {
-			ackSeq = parsed
-		}
-	}
-	writeJSON(w, http.StatusOK, s.rendezvous.WaitPending(r.Context(), host.HostID, s.cfg.HostPollWait, ackSeq))
-}
-
-func (s *Server) handleSubmitAnswer(w http.ResponseWriter, r *http.Request) {
-	host, ok := s.authHost(w, r)
-	if !ok {
-		return
-	}
-	sessionID := r.PathValue("sessionId")
-	if !protocol.IsHexID(sessionID, 32) {
-		writeError(w, http.StatusBadRequest, "invalid session_id")
-		return
-	}
-	var req protocol.SessionAnswerRequest
-	if _, err := readJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if req.ICEAnswer != nil {
-		if err := validateICEDescription(req.ICEAnswer); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	if req.RelayAnswer != nil {
-		cleanFP, err := protocol.NormalizeFingerprint(req.RelayAnswer.Fingerprint)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid relay_answer fingerprint")
-			return
-		}
-		req.RelayAnswer.Fingerprint = cleanFP
-	}
-	if err := s.rendezvous.SubmitAnswer(host.HostID, sessionID, req); err != nil {
-		writeError(w, http.StatusConflict, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (s *Server) handleRejectSession(w http.ResponseWriter, r *http.Request) {
-	host, ok := s.authHost(w, r)
-	if !ok {
-		return
-	}
-	sessionID := r.PathValue("sessionId")
-	if !protocol.IsHexID(sessionID, 32) {
-		writeError(w, http.StatusBadRequest, "invalid session_id")
-		return
-	}
-	var req protocol.SessionRejectRequest
-	body, err := readBody(w, r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if len(bytes.TrimSpace(body)) > 0 {
-		if err := decodeStrictJSON(body, &req); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	if err := s.rendezvous.RejectSession(host.HostID, sessionID, req.Reason); err != nil {
-		writeError(w, http.StatusConflict, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
-	host, clientFP, _, ok := s.authClient(w, r)
-	if !ok {
-		return
-	}
-	sessionID := r.PathValue("sessionId")
-	if !protocol.IsHexID(sessionID, 32) {
-		writeError(w, http.StatusBadRequest, "invalid session_id")
-		return
-	}
-	resp := s.rendezvous.WaitAnswer(r.Context(), host.HostID, clientFP, sessionID, s.cfg.ClientAnswerWait)
-	if resp.Status == "expired" {
-		writeJSON(w, http.StatusGone, resp)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleCancelSession(w http.ResponseWriter, r *http.Request) {
-	host, clientFP, _, ok := s.authClient(w, r)
-	if !ok {
-		return
-	}
-	if !s.rendezvous.CancelSession(host.HostID, clientFP, r.PathValue("sessionId")) {
-		writeError(w, http.StatusNotFound, "session not found")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"cancelled": true})
 }
 
 func (s *Server) authHost(w http.ResponseWriter, r *http.Request) (*store.HostRecord, bool) {
@@ -646,32 +423,6 @@ func (s *Server) isTrustedProxy(addr netip.Addr) bool {
 	return false
 }
 
-func validateICEDescription(d *protocol.ICEDescription) error {
-	if d == nil {
-		return errors.New("missing ICE description")
-	}
-	if len(d.Username) < 4 || len(d.Username) > 256 || len(d.Password) < 22 || len(d.Password) > 256 {
-		return errors.New("invalid ICE credentials")
-	}
-	if _, err := protocol.NormalizeFingerprint(d.Fingerprint); err != nil {
-		return errors.New("invalid ICE certificate fingerprint")
-	}
-	if len(d.Candidates) == 0 || len(d.Candidates) > 64 {
-		return errors.New("invalid ICE candidate count")
-	}
-	for _, c := range d.Candidates {
-		if len(c) == 0 || len(c) > 470 {
-			return errors.New("invalid ICE candidate length")
-		}
-		for _, ch := range c {
-			if ch < 32 {
-				return errors.New("ICE candidate contains control characters")
-			}
-		}
-	}
-	return nil
-}
-
 func bearerToken(r *http.Request) string {
 	auth := r.Header.Get("Authorization")
 	if !strings.HasPrefix(auth, "Bearer ") {
@@ -709,7 +460,7 @@ func decodeStrictJSON(body []byte, dst any) error {
 	if err := dec.Decode(dst); err != nil {
 		return errors.New("invalid JSON payload")
 	}
-	if dec.More() {
+	if err := dec.Decode(new(any)); err != io.EOF {
 		return errors.New("unexpected trailing JSON data")
 	}
 	return nil

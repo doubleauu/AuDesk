@@ -1,58 +1,60 @@
-# AuDesk Protocol & Architecture (v2)
+# AuDesk v2 控制面与原生转发
 
-## Overview
+AuDesk 使用 HTTPS 控制面下发配对与路由信息。媒体路径使用 Apollo 原生协议。直连地址通过 LAN HMAC 探测确认。公网地址通向 VPS 上的 GOST，GOST 将 Apollo TCP/UDP 流量送入独立 WireGuard 隧道。
 
-AuDesk connects a controlling client (Android `Artemis AU`) to one or more controlled Windows hosts (`Audesk Host`) through a single unprivileged Docker server (`audesk-server`), without requiring WireGuard.
+## 配对与签名
 
-## Ports
+配对链接格式为 `audesk://pair?v=2&server=…&host=…&name=…&cert=…&code=…`。其中 `server` 是无路径前缀的 HTTPS origin，`host` 是 16 位小写十六进制主机 ID，`cert` 是 Apollo 证书 SHA-256，`code` 是一次性 base64url 配对码。二维码使用前应核对控制面地址与主机证书指纹。配对码默认 300 秒，允许 60–600 秒，每台主机最多保留 5 个有效码。
 
-| Service | Transport | Default Port | Exposure |
-| :--- | :--- | :--- | :--- |
-| Control API (`/healthz`, `/api/v2/*`) | TCP HTTP | `8080` | Loopback only behind HTTPS proxy (443) or Caddy |
-| STUN (RFC 5389 Binding) | UDP (v4/v6) | `3478` | Public |
-| Single-Port UDP Relay | UDP (v4/v6) | `3479` | Public |
-| LAN Direct Probe (Host only) | UDP (v4) | `49017` | Local LAN subnet only |
+注册使用 VPS enroll bearer。主机管理 API 使用 host bearer。客户端以证书私钥签名请求，头字段为 `X-Audesk-Time`、`X-Audesk-Nonce` 和 `X-Audesk-Signature`。已注册客户端另外发送 `X-Audesk-Client` 证书指纹。签名输入为以下 UTF-8 字段以 LF 拼接，最后一行无尾随 LF。
 
-## Authentication Model
+```text
+audesk-v2
+METHOD
+PATH
+UNIX_SECONDS
+NONCE
+BODY_SHA256_HEX
+```
 
-1. **Host Enrollment (`POST /api/v2/hosts/enroll`)**: Authenticated via `Authorization: Bearer <AUDESK_ENROLL_TOKEN>`. Issues a unique 16-hex `host_id` and per-host `host_token` (stored hashed via SHA-256).
-2. **One-Time QR Pairing (`POST /api/v2/hosts/{hostId}/pair-codes` → `POST /api/v2/pair/claim`)**:
-   - Host requests a short-lived 256-bit `pair_code` (60–600s) and displays `audesk://pair?v=2&server=...&host=...&name=...&cert=...&code=...`.
-   - Client submits its X.509 certificate PEM (`RSA >= 2048` or `ECDSA >= P-256`) and signs the claim request with its private key (Proof-of-Possession). Server atomically consumes `pair_code` and authorizes the client certificate SHA-256 for that host.
-3. **Client Signed Requests**:
-   - Headers: `X-Audesk-Client`, `X-Audesk-Time` (±45s window), `X-Audesk-Nonce` (replay-checked), `X-Audesk-Signature` (raw base64url).
-   - Canonical payload:
-     ```text
-     audesk-v2
-     <METHOD>
-     <PATH>
-     <UNIX_SECONDS>
-     <NONCE>
-     <LOWERCASE_HEX_SHA256_OF_BODY>
-     ```
-4. **End-to-End Media Security**:
-   - Both ICE P2P and Single-Port UDP Relay use TLS 1.3 QUIC with ephemeral ECDSA P-256 certificates mutually pinned by SHA-256 fingerprints exchanged through authenticated signaling. QUIC handles the session lifecycle and forwards TCP.
-   - Peers prefer ALPN `audesk-bridge-v2` for direct UDP media. Peers that negotiate `apollo-ice-bridge-v1` carry UDP in QUIC DATAGRAM frames.
-   - `transport.ServeHost` strictly allows only Apollo's 6 local streaming ports (`TCP 47984, 47989, 48010`; `UDP 47998, 47999, 48000`) and blocks management port `47990`.
+Android 使用 RSA PKCS#1 v1.5 与 SHA-256，签名编码为无填充 base64url。控制面接受时钟偏差 ±45 秒，拒绝重放的随机数。首次 Apollo PIN 配对通过二维码 SHA-256 验证实际主机证书，后续 HTTPS 连接钉扎该证书。VPS 的 AuDesk 授权和 Apollo 本身的设备配对分别生效。
 
-## Client revocation and session cancellation
+## HTTP 接口
 
-- `DELETE /api/v2/hosts/{hostId}/clients/self` uses the signed v2 headers with an empty body. It returns `200` after revoking the caller's certificate for this host, releasing that client's relay allocations and notifying the host to close its tunnels. Missing authorization, including a repeat after revocation, returns `404`. Invalid signatures for authorized clients and replayed nonces return `401`.
-- `DELETE /api/v2/hosts/{hostId}/sessions/{sessionId}` uses the same signed headers with an empty body. A client may cancel only its own session before the signaling offer expires. Successful cancellation returns `200`, releases the relay allocation, and notifies the host if it has already picked up the offer. A missing, expired, or other client's session returns `404`.
+| 方法和路径 | 鉴权 | 用途 |
+| --- | --- | --- |
+| `GET /healthz` | 无 | `status`、`version`、`revision`、`wg_port`、`wg_interface` |
+| `POST /api/v2/hosts/enroll` | Enroll bearer | 注册主机，返回主机凭据、隧道参数和中转分配 |
+| `POST /api/v2/hosts/{hostId}/rotate` | Host bearer | 轮换 token，可更新名称、Apollo 指纹、WireGuard 公钥和 Apollo HTTP 端口 |
+| `DELETE /api/v2/hosts/{hostId}` | Host bearer | 注销主机、回收隧道地址和端口槽位 |
+| `GET /api/v2/hosts/{hostId}/status` | Host bearer | `wg_latest_handshake` 秒级时间戳与 `wg_connected` |
+| `POST /api/v2/hosts/{hostId}/pair-codes` | Host bearer | 生成一次性配对码和配对链接 |
+| `POST /api/v2/pair/claim` | 请求体客户端证书 + 签名 | 原子消费配对码，签发控制面授权 |
+| `GET /api/v2/hosts/{hostId}/clients` | Host bearer | 列出已授权客户端 |
+| `DELETE /api/v2/hosts/{hostId}/clients/{clientId}` | Host bearer | 吊销客户端控制面授权 |
+| `DELETE /api/v2/hosts/{hostId}/clients/self` | Client signature | 客户端自行撤销控制面授权 |
+| `PUT /api/v2/hosts/{hostId}/lan` | Host bearer | 公布 LAN 探测地址、前缀和密钥 |
+| `GET /api/v2/hosts/{hostId}/lan` | Client signature | 读取有效 LAN 候选及最新公网路由参数 |
 
-## Direct UDP Media (Bridge v2)
+注册请求含 `name`、`apollo_cert_sha256`、`wg_public_key`，并可传 `apollo_http_port`。WireGuard 公钥为标准 Base64 编码的非全零 32 字节 Curve25519 公钥。注册地址从配置的 IPv4 池依次分配，保留网关与保留地址。已分配主机轮换时保留自己的 IP 和槽位。空闲的 IP 与槽位可被后续主机复用。
 
-- The same packet connection carries QUIC and direct media. The relay wraps either payload in `ADRD`. ICE carries either payload on the nominated candidate pair.
-- Each media frame contains type byte `0x0D`, an unsigned 64-bit big-endian counter, and ChaCha20-Poly1305 ciphertext with a 16-byte tag. The 9-byte header is authenticated as associated data. The plaintext contains a 2-byte big-endian destination port followed by 1–1160 bytes. Port 0 carries a 16-byte echo probe.
-- The 64-byte TLS exporter value for label `audesk-media-aead-v1` supplies the client-to-host key first and host-to-client key second. Each direction prefixes the counter with the 4-byte nonce salt `ADMC` or `ADMH`, respectively.
-- Counters start at 1 and advance below `2^62`. The sender skips counters that would put Pion's STUN magic cookie at frame bytes 4–7. The receiver commits counters to a 2048-packet replay window after authentication succeeds.
-- A maximum-size frame is 1187 bytes, or 1207 bytes inside `ADRD`. The outer IPv6 and UDP headers bring it to 1255 bytes.
+注册和轮换的成功响应含 `host_id`、`host_token`、`wg_server_public_key`、`wg_endpoint_ipv4`、`wg_endpoint_ipv6`、`wg_assigned_ip`、`wg_server_ip`、`wg_subnet_cidr`、`wg_mtu`，以及 `relay_ipv4`、`relay_ipv6`、`relay_port_offset`、`apollo_http_port`。WireGuard 默认 UDP 51820、MTU 1380。Windows 端只将 VPS 网关 `/32` 加入 AllowedIPs，并保持 25 秒 keepalive。
 
-## Single-Port UDP Relay Wire Format
+配对响应包括 `host_id`、`host_name`、`apollo_cert_sha256`、`client_cert_sha256` 与上述四个中转字段。LAN 响应包括这些中转字段和 `host_name`，并在 LAN 候选有效时携带 `available`、`ipv4`、`prefix`、`udp_port`、`probe_key`、`ipv6`（如主机提供）与 `expires_in`。候选 TTL 为 75 秒，IPv4 候选必须是 RFC 1918 地址。客户端发送由 4 字节 `APQ1`、16 字节随机数、32 字节 HMAC-SHA256 组成的 UDP 49017 探测包，并验证同一随机数、`APR1` 与对应 HMAC。探测确认后直接连接 LAN Apollo 端口。
 
-- Bind, rebind, and close use a 61-byte frame `[4B "ADR2" or "ADCL"][1B role (0=host,1=client)][16B session_id][8B sequence][32B HMAC-SHA256]`. The role token keys the HMAC.
-- Bind acknowledgment is `[4B "ADK2"][16B session_id][8B sequence]`.
-- Rebind hint is `[4B "ADRN"][16B session_id]`.
-- Data uses `[4B "ADRD"][16B session_id][N bytes of QUIC packet or direct AEAD frame]`.
+## 中转端口
 
-Total header overhead is 20 bytes, allowing QUIC's 1200-byte initial packets to fit within IPv6's 1280-byte minimum MTU without fragmentation. The server listens on both `udp4` and `udp6` and bridges cross-family (IPv6 ↔ IPv4) peers transparently.
+| 协议 | 用途 | 主机端口（以 H 为 HTTP 基准） | 默认端口 |
+| --- | --- | --- | ---: |
+| TCP | HTTPS | H − 5 | 47984 |
+| TCP | HTTP | H | 47989 |
+| TCP | RTSP | H + 21 | 48010 |
+| UDP | 视频 | H + 9 | 47998 |
+| UDP | 控制 | H + 10 | 47999 |
+| UDP | 音频 | H + 11 | 48000 |
+
+VPS 入口端口为表内主机端口加 `slot * 100`，映射端口不得超过 65000。固定端口 47990 与每个主机的管理端口 `H + 1` 均被阻断。TCP/UDP 转发的目标始终是已注册主机的 WireGuard IPv4 和原始 Apollo 端口。Android 按公网 IPv6、IPv4 分别使用同一端口偏移，保持 RTSP 请求 URL 的逻辑端口，给实际连接的 RTSP 和基于 SETUP 的 UDP 套接字应用偏移。LAN、默认槽位与普通手动直连的偏移为 0。客户端根据本地公网 IPv6 可用性选择 IPv6 候选，IPv6 路径失败后冷却 5 分钟，网络变更可清除旧网络的冷却。
+
+GOST 为每个地址族生成独立监听。UDP 使用 `keepAlive: true`、`ttl: "120s"`、`readBufferSize: 65535`、`readQueueSize: 1024`、`backlog: 128`。服务端持久化 `gost.json`，Admin API 增删改仅操作受影响的 listener。注册、轮换、注销失败时补偿已应用的 WireGuard 与 GOST 变更。服务端启动时及运行期间根据存储完成对账。可显式选择命令式 reload 回退，整进程 reload 的串流影响由该命令决定。
+
+参考：[GOST 动态配置 API](https://v3.gost.run/tutorials/api/config/)、[GOST 端口转发](https://v3.gost.run/tutorials/port-forwarding/)。

@@ -13,7 +13,7 @@
         <div class="brand-icon">Au</div>
         <div>
           <div class="brand-title">AuDesk Host</div>
-          <div class="brand-sub">无 WireGuard 远控被控端</div>
+          <div class="brand-sub">WireGuard + GOST 中转被控端</div>
         </div>
       </div>
 
@@ -79,7 +79,7 @@
             <div class="kv-list">
               <div class="kv"><span>服务地址</span><code id="valServerURL">未接入</code></div>
               <div class="kv"><span>主机 ID</span><code id="valHostID">--</code></div>
-              <div class="kv"><span>STUN / 中继端口</span><strong id="valServerPorts">--</strong></div>
+              <div class="kv"><span>中转方式</span><strong id="valServerPorts">--</strong></div>
               <div class="kv"><span>信令 RTT</span><strong id="valServerRTT">--</strong></div>
             </div>
           </div>
@@ -99,12 +99,26 @@
 
           <div class="card">
             <div class="card-head">
-              <h3>活跃加密隧道（ICE / UDP 中继）</h3>
-              <span class="badge" id="badgeTunnels">0 活跃</span>
+              <h3>WireGuard 隧道</h3>
+              <span class="badge" id="badgeWG">--</span>
             </div>
-            <div id="tunnelsList" class="empty-state">当前无活跃 ICE / 中继会话</div>
-            <div class="kv-list compact">
-              <div class="kv"><span>最近连接路径</span><code id="valLastRoute">--</code></div>
+            <div class="kv-list">
+              <div class="kv"><span>内网隧道 IP</span><code id="valWGIP">--</code></div>
+              <div class="kv"><span>当前端点</span><code id="valWGEndpoint">--</code></div>
+              <div class="kv"><span>最近握手</span><strong id="valWGHandshake">--</strong></div>
+              <div class="kv"><span>接收 / 发送</span><strong id="valWGTraffic">--</strong></div>
+              <div class="kv"><span>公网 IPv6</span><code id="valRelayV6">--</code></div>
+              <div class="kv"><span>公网 IPv4</span><code id="valRelayV4">--</code></div>
+              <div class="kv"><span>端口槽位偏移</span><strong id="valRelayOffset">--</strong></div>
+            </div>
+            <div id="valWGError" class="muted"></div>
+            <div class="card-actions">
+              <select id="selWGFamily" aria-label="WireGuard 端点协议">
+                <option value="auto">自动</option>
+                <option value="ipv6">IPv6</option>
+                <option value="ipv4">IPv4</option>
+              </select>
+              <button class="btn secondary" id="btnWGReconnect">重连 / 切换端点</button>
             </div>
           </div>
         </div>
@@ -115,7 +129,7 @@
         <div class="panel-header">
           <div>
             <h1>VPS 接入与手机扫码绑定</h1>
-            <p class="muted">将本机注册到自建 VPS Docker，并生成一次性二维码供通用版 Artemis AU 扫码绑定</p>
+            <p class="muted">将本机注册到自建 VPS，并生成一次性二维码供通用版 Artemis AU 扫码绑定</p>
           </div>
         </div>
 
@@ -131,8 +145,8 @@
                 <input type="url" id="inServerURL" placeholder="https://audesk.example.com" required />
               </label>
               <label>
-                <span>服务器注册密钥（enroll-token.txt）</span>
-                <input type="password" id="inEnrollToken" placeholder="粘贴 VPS 生成的 ENROLL_TOKEN" required />
+                <span>服务器注册密钥（首次接入）</span>
+                <input type="password" id="inEnrollToken" placeholder="粘贴 VPS 生成的 ENROLL_TOKEN" />
               </label>
               <label>
                 <span>本机显示名称</span>
@@ -142,7 +156,12 @@
                 <span>Apollo 主机证书 SHA-256（已自动读取）</span>
                 <input type="text" id="inApolloCert" placeholder="64 位十六进制指纹" required />
               </label>
-              <button type="submit" class="btn primary">保存并注册到 VPS</button>
+              <label>
+                <span>Apollo HTTP 端口</span>
+                <input type="number" id="inApolloHTTPPort" value="47989" min="1029" max="64979" required />
+              </label>
+              <button id="btnEnroll" type="submit" class="btn primary">保存并注册到 VPS</button>
+              <button type="button" class="btn secondary" id="btnUnenroll">注销此主机</button>
             </form>
           </div>
 
@@ -281,13 +300,16 @@
         <div class="panel-header">
           <div>
             <h1>实时脱敏日志</h1>
-            <p class="muted">聚合信令、ICE/中继桥接、局域网发现、钩子与排障事件（严格不含任何私钥或 Token）</p>
+            <p class="muted">查看注册、WireGuard、局域网探测、钩子与排障事件。</p>
           </div>
           <div class="header-actions">
             <select id="logFilter">
               <option value="all">全部组件</option>
-              <option value="signal">signal</option>
-              <option value="bridge">bridge</option>
+              <option value="service">service</option>
+              <option value="ipc">ipc</option>
+              <option value="enroll">enroll</option>
+              <option value="config">config</option>
+              <option value="pair">pair</option>
               <option value="lan">lan</option>
               <option value="hook">hook</option>
               <option value="apollo">apollo</option>

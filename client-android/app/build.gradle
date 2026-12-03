@@ -8,7 +8,7 @@ android {
     namespace 'com.limelight'
 
     defaultConfig {
-        // Unified minSdk 24 across all variants to match ZXing 4.3.0 & gomobile AAR (#44).
+        // Unified minSdk 24 across all variants to match ZXing.
         minSdk 24
         targetSdk 34
 
@@ -19,7 +19,6 @@ android {
         buildConfigField 'String', 'APOLLO_ROUTE_HOST_CERT_SHA256', '""'
         buildConfigField 'String', 'APOLLO_ROUTE_RELAY_IPV4', '""'
         buildConfigField 'String', 'APOLLO_ROUTE_RELAY_IPV6', '""'
-        buildConfigField 'String', 'APOLLO_ROUTE_STUN_URL', '""'
 
         // Generate native debug symbols to allow Google Play to symbolicate our native crashes
         ndk.debugSymbolLevel = 'FULL'
@@ -175,15 +174,10 @@ android {
             applicationIdSuffix ""
             versionNameSuffix(project.findProperty('touchpadVersionSuffix') ?: '.1')
             def isGenericBuild = (project.findProperty('genericBuild') ?: 'false').toString().equalsIgnoreCase('true')
-            def routePropNames = [
-                    'apolloRouteDiscoveryUrl',
-                    'apolloRouteHostCertSha256',
-                    'apolloRouteRelayIpv4',
-                    'apolloRouteRelayIpv6',
-                    'apolloRouteStunUrl'
-            ]
             if (isGenericBuild) {
-                def leaked = routePropNames.findAll { !(project.findProperty(it) ?: '').toString().trim().isEmpty() }
+                def leaked = project.properties.findAll { name, value ->
+                    name.startsWith('apolloRoute') && !(value ?: '').toString().trim().isEmpty()
+                }.keySet()
                 if (!leaked.isEmpty()) {
                     throw new GradleException("Generic AuDesk build (-PgenericBuild=true) forbids non-empty route Gradle properties: ${leaked.join(', ')}")
                 }
@@ -191,13 +185,11 @@ android {
                 buildConfigField 'String', 'APOLLO_ROUTE_HOST_CERT_SHA256', '""'
                 buildConfigField 'String', 'APOLLO_ROUTE_RELAY_IPV4', '""'
                 buildConfigField 'String', 'APOLLO_ROUTE_RELAY_IPV6', '""'
-                buildConfigField 'String', 'APOLLO_ROUTE_STUN_URL', '""'
             } else {
                 buildConfigField 'String', 'APOLLO_ROUTE_DISCOVERY_URL', groovy.json.JsonOutput.toJson(project.findProperty('apolloRouteDiscoveryUrl') ?: '')
                 buildConfigField 'String', 'APOLLO_ROUTE_HOST_CERT_SHA256', groovy.json.JsonOutput.toJson(project.findProperty('apolloRouteHostCertSha256') ?: '')
                 buildConfigField 'String', 'APOLLO_ROUTE_RELAY_IPV4', groovy.json.JsonOutput.toJson(project.findProperty('apolloRouteRelayIpv4') ?: '')
                 buildConfigField 'String', 'APOLLO_ROUTE_RELAY_IPV6', groovy.json.JsonOutput.toJson(project.findProperty('apolloRouteRelayIpv6') ?: '')
-                buildConfigField 'String', 'APOLLO_ROUTE_STUN_URL', groovy.json.JsonOutput.toJson(project.findProperty('apolloRouteStunUrl') ?: '')
             }
             resValue "string", "app_label", "Artemis AU"
             resValue "string", "app_label_root", "Artemis AU (Root)"
@@ -214,8 +206,6 @@ android {
 }
 
 dependencies {
-    def apolloIceAar = project.findProperty('apolloIceAar')
-    if (apolloIceAar) implementation files(apolloIceAar)
     implementation 'org.bouncycastle:bcprov-jdk18on:1.81'
     implementation 'org.bouncycastle:bcpkix-jdk18on:1.81'
     implementation 'org.jcodec:jcodec:0.2.5'

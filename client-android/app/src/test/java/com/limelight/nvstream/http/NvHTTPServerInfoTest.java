@@ -19,10 +19,13 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.TrustManagerFactory;
 
 import static org.junit.Assert.*;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.spy;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 33)
@@ -33,6 +36,42 @@ public class NvHTTPServerInfoTest {
     private static final String PAIRED = "<PairStatus>1</PairStatus></root>";
     private static final String VDISPLAY = "<VirtualDisplayCapable>true</VirtualDisplayCapable>" +
             "<VirtualDisplayDriverReady>true</VirtualDisplayDriverReady>";
+
+    @Test
+    public void advertisedHttpsPortMapsExactlyOnceAndRejectsOverflow() throws Exception {
+        LimelightCryptoProvider identity = PlatformBinding.getCryptoProvider(ApplicationProvider.getApplicationContext());
+        NvHTTP standard = new NvHTTP(new ComputerDetails.AddressTuple("192.0.2.10", 47989),
+                47984, "client", null, identity);
+        NvHTTP slotOne = new NvHTTP(new ComputerDetails.AddressTuple("192.0.2.10", 48089),
+                48084, "client", null, identity, 100);
+        String serverInfo = INFO + "<HttpsPort>47984</HttpsPort>" + PAIRED;
+        assertEquals(47984, standard.getHttpsPort(serverInfo));
+        assertEquals(48084, slotOne.getHttpsPort(serverInfo));
+        assertEquals(48084, slotOne.getHttpsPort(INFO + PAIRED));
+        assertEquals(48084, slotOne.getHttpsUrl(false).port());
+        try {
+            slotOne.getHttpsPort(INFO + "<HttpsPort>65500</HttpsPort>" + PAIRED);
+            fail("Port above 65535 must fail rather than wrap");
+        } catch (java.io.IOException expected) {
+            assertTrue(expected.getMessage().contains("HTTPS port"));
+        }
+    }
+
+    @Test
+    public void rejectedClientCertificateFallsBackWithoutTrustingPlaintextPairStatus() throws Exception {
+        LimelightCryptoProvider identity = PlatformBinding.getCryptoProvider(ApplicationProvider.getApplicationContext());
+        try (LoopbackHttpServer http = new LoopbackHttpServer(
+                new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")), () -> INFO + PAIRED)) {
+            ComputerDetails.AddressTuple address = new ComputerDetails.AddressTuple("127.0.0.1", http.port());
+            NvHTTP pinned = spy(new NvHTTP(address, 47984, "test-client", identity.getClientCertificate(), identity));
+            doThrow(new SSLHandshakeException("Received fatal alert: bad_certificate"))
+                    .when(pinned).getPairedRouteDetails();
+            ComputerDetails details = pinned.getPollingRouteDetails();
+            assertEquals(ComputerDetails.State.ONLINE, details.state);
+            assertEquals(PairingManager.PairState.NOT_PAIRED, details.pairState);
+            assertFalse(details.httpsServerInfoSynced);
+        }
+    }
 
     @Test
     public void onlyPinnedPairedHttpsMarksServerInfoSynced() throws Exception {
@@ -75,8 +114,19 @@ public class NvHTTPServerInfoTest {
             assertFalse(fallback.httpsServerInfoSynced);
             assertFalse(fallback.vDisplaySupported);
 
+            ComputerDetails unpaired = pinned.getPollingRouteDetails();
+            assertEquals(ComputerDetails.State.ONLINE, unpaired.state);
+            assertEquals(PairingManager.PairState.NOT_PAIRED, unpaired.pairState);
+            assertFalse(unpaired.httpsServerInfoSynced);
+
             NvHTTP unpinned = new NvHTTP(address, tlsPort, "test-client", null, identity);
+            assertEquals("test-pc", unpinned.getUnpairedRouteDetails().uuid);
+            assertEquals(PairingManager.PairState.NOT_PAIRED, unpinned.getPollingRouteDetails().pairState);
             assertFalse(unpinned.getComputerDetails(true).httpsServerInfoSynced);
+
+            // Once Apollo accepts the device again, the same pin authenticates the new pairing.
+            httpsInfo.set(INFO + PAIRED);
+            assertTrue(pinned.getPollingRouteDetails().httpsServerInfoSynced);
         }
     }
 }

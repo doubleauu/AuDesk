@@ -26,6 +26,7 @@ import (
 
 const (
 	DefaultPipeName = `\\.\pipe\audesk-host-ipc`
+	SandboxPipeName = `\\.\pipe\audesk-host-sandbox-ipc`
 	// Default elevated SDDL grants access strictly to SYSTEM + Built-in Administrators (#05).
 	// Never grants broad Interactive Users (IU); an optional single verified user SID may be appended.
 	adminOnlyPipeSDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
@@ -50,14 +51,15 @@ func BuildPipeSDDL(operatorSID string) string {
 }
 
 type StatusPayload struct {
-	Agent         core.AgentStatus     `json:"agent"`
-	Apollo        syswin.ApolloStatus  `json:"apollo"`
-	LANInterfaces []string             `json:"lan_interfaces"`
-	ServicePID    int                  `json:"service_pid"`
-	PipeName      string               `json:"pipe_name"`
+	Agent         core.AgentStatus    `json:"agent"`
+	Apollo        syswin.ApolloStatus `json:"apollo"`
+	LANInterfaces []string            `json:"lan_interfaces"`
+	ServicePID    int                 `json:"service_pid"`
+	PipeName      string              `json:"pipe_name"`
 }
 
 type EnrollPayload struct {
+	ApolloHTTPPort   int    `json:"apollo_http_port,omitempty"`
 	ServerURL        string `json:"server_url"`
 	EnrollToken      string `json:"enroll_token"`
 	HostName         string `json:"host_name"`
@@ -93,15 +95,28 @@ func StartServer(pipeName string, agent *core.Agent) (*Server, error) {
 }
 
 func StartServerWithOperator(pipeName, operatorSID string, agent *core.Agent) (*Server, error) {
+	sandbox := agent.Snapshot().SandboxMode
 	if pipeName == "" {
 		pipeName = DefaultPipeName
+		if sandbox {
+			pipeName = SandboxPipeName
+		}
+	}
+	if sandbox && strings.EqualFold(pipeName, DefaultPipeName) {
+		return nil, errors.New("sandbox mode cannot use the production IPC pipe")
 	}
 	pipeCfg := &winio.PipeConfig{
 		InputBufferSize:  65536,
 		OutputBufferSize: 65536,
 		MessageMode:      false,
 	}
-	if syswin.IsElevated() {
+	if sandbox || !syswin.IsElevated() {
+		user, err := windows.GetCurrentProcessToken().GetTokenUser()
+		if err != nil {
+			return nil, fmt.Errorf("identify IPC user: %w", err)
+		}
+		pipeCfg.SecurityDescriptor = "D:P(A;;GA;;;" + user.User.Sid.String() + ")"
+	} else {
 		pipeCfg.SecurityDescriptor = BuildPipeSDDL(operatorSID)
 	}
 	ln, err := winio.ListenPipe(pipeName, pipeCfg)
@@ -118,6 +133,8 @@ func StartServerWithOperator(pipeName, operatorSID string, agent *core.Agent) (*
 	mux.HandleFunc("GET /status", s.handleStatus)
 	mux.HandleFunc("GET /logs", s.handleLogs)
 	mux.HandleFunc("POST /enroll", s.handleEnroll)
+	mux.HandleFunc("POST /wireguard/reconnect", s.handleReconnect)
+	mux.HandleFunc("DELETE /enroll", s.handleUnenroll)
 	mux.HandleFunc("POST /settings", s.handleSettings)
 	mux.HandleFunc("POST /pair-code", s.handlePairCode)
 	mux.HandleFunc("GET /clients", s.handleClients)
@@ -179,12 +196,41 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 			req.ApolloCertSHA256 = fp
 		}
 	}
-	pub, err := s.agent.Enroll(r.Context(), req.ServerURL, req.EnrollToken, req.HostName, req.ApolloCertSHA256)
+	if req.ApolloHTTPPort == 0 {
+		req.ApolloHTTPPort = syswin.ApolloHTTPPort(syswin.ApolloInstallDir())
+	}
+	pub, err := s.agent.Enroll(r.Context(), req.ServerURL, req.EnrollToken, req.HostName, req.ApolloCertSHA256, req.ApolloHTTPPort)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, pub)
+}
+
+type ReconnectPayload struct {
+	Family string `json:"family"`
+}
+
+func (s *Server) handleReconnect(w http.ResponseWriter, r *http.Request) {
+	var payload ReconnectPayload
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&payload); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid reconnect JSON")
+		return
+	}
+	out, err := s.agent.Reconnect(payload.Family)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleUnenroll(w http.ResponseWriter, r *http.Request) {
+	if err := s.agent.Unenroll(r.Context(), r.URL.Query().Get("force") == "1"); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
@@ -239,6 +285,10 @@ func (s *Server) handleProbeServer(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRestartApollo(w http.ResponseWriter, r *http.Request) {
+	if s.agent.Snapshot().SandboxMode {
+		writeErr(w, http.StatusForbidden, "Apollo and display actions are disabled in sandbox mode")
+		return
+	}
 	var opt ActionOptions
 	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&opt)
 	if opt.WaitIdle {
@@ -268,6 +318,10 @@ func (s *Server) handleRestartApollo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResetVDD(w http.ResponseWriter, r *http.Request) {
+	if s.agent.Snapshot().SandboxMode {
+		writeErr(w, http.StatusForbidden, "Apollo and display actions are disabled in sandbox mode")
+		return
+	}
 	var opt ActionOptions
 	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&opt)
 	if err := syswin.ResetVirtualDisplay(r.Context(), opt.Force); err != nil {
@@ -283,6 +337,10 @@ func (s *Server) handleResetVDD(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRecoverDisplay(w http.ResponseWriter, _ *http.Request) {
+	if s.agent.Snapshot().SandboxMode {
+		writeErr(w, http.StatusForbidden, "Apollo and display actions are disabled in sandbox mode")
+		return
+	}
 	if err := syswin.SwitchToInternalDisplay(); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -328,7 +386,7 @@ func NewClient(pipeName string) *Client {
 	}
 	return &Client{
 		pipeName: pipeName,
-		http:     &http.Client{Transport: transport, Timeout: 15 * time.Second},
+		http:     &http.Client{Transport: transport, Timeout: 45 * time.Second},
 	}
 }
 
@@ -384,6 +442,18 @@ func (c *Client) GetLogs(ctx context.Context) ([]core.LogEntry, error) {
 	}
 	err := c.Do(ctx, "GET", "/logs", nil, &out)
 	return out.Entries, err
+}
+
+func (c *Client) ReconnectWireGuard(ctx context.Context, family string) error {
+	return c.Do(ctx, "POST", "/wireguard/reconnect", ReconnectPayload{Family: family}, nil)
+}
+
+func (c *Client) Unenroll(ctx context.Context, forceLocal bool) error {
+	path := "/enroll"
+	if forceLocal {
+		path += "?force=1"
+	}
+	return c.Do(ctx, "DELETE", path, nil, nil)
 }
 
 func (c *Client) Enroll(ctx context.Context, req EnrollPayload) (core.PublicConfig, error) {

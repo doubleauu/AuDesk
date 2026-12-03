@@ -21,9 +21,9 @@ import (
 )
 
 type DashboardState struct {
-	ServiceConnected bool                `json:"service_connected"`
-	ServiceError     string              `json:"service_error,omitempty"`
-	Status           ipc.StatusPayload   `json:"status"`
+	ServiceConnected bool                   `json:"service_connected"`
+	ServiceError     string                 `json:"service_error,omitempty"`
+	Status           ipc.StatusPayload      `json:"status"`
 	LockInfo         syswin.SessionLockInfo `json:"lock_info"`
 }
 
@@ -150,12 +150,13 @@ func (a *App) GetLogs() ([]core.LogEntry, error) {
 	return a.ipcClient.GetLogs(ctx)
 }
 
-func (a *App) EnrollHost(serverURL, enrollToken, hostName, apolloCertSHA256 string) (core.PublicConfig, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+func (a *App) EnrollHost(serverURL, enrollToken, hostName, apolloCertSHA256 string, apolloHTTPPort int) (core.PublicConfig, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	return a.ipcClient.Enroll(ctx, ipc.EnrollPayload{
 		ServerURL:        strings.TrimSpace(serverURL),
 		EnrollToken:      strings.TrimSpace(enrollToken),
+		ApolloHTTPPort:   apolloHTTPPort,
 		HostName:         strings.TrimSpace(hostName),
 		ApolloCertSHA256: strings.TrimSpace(apolloCertSHA256),
 	})
@@ -204,6 +205,18 @@ func (a *App) ListClients() ([]protocol.ClientSummary, error) {
 	return a.ipcClient.ListClients(ctx)
 }
 
+func (a *App) ReconnectWireGuard(family string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	return a.ipcClient.ReconnectWireGuard(ctx, family)
+}
+
+func (a *App) UnenrollHost(forceLocal bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	return a.ipcClient.Unenroll(ctx, forceLocal)
+}
+
 func (a *App) RevokeClient(certSHA256 string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
@@ -229,6 +242,9 @@ func (a *App) ResetVirtualDisplay(force bool) error {
 }
 
 func (a *App) RecoverDisplay() error {
+	if !strings.EqualFold(a.pipeName, ipc.DefaultPipeName) {
+		return errors.New("local display recovery requires the production AuDesk service")
+	}
 	if err := syswin.SwitchToInternalDisplay(); err != nil {
 		return err
 	}
@@ -262,6 +278,6 @@ func (a *App) OpenApolloWebUI() error {
 	if a.ctx == nil {
 		return errors.New("UI runtime not initialized")
 	}
-	wailsruntime.BrowserOpenURL(a.ctx, syswin.ApolloWebUIURL)
+	wailsruntime.BrowserOpenURL(a.ctx, syswin.ApolloWebUIURL(syswin.ApolloHTTPPort(syswin.ApolloInstallDir())))
 	return nil
 }

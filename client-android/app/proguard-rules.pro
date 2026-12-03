@@ -18,8 +18,6 @@
 
 # Moonlight common
 -keep class com.limelight.nvstream.jni.* {*;}
--keep class com.limelight.ice.mobile.** { *; }
--keep class go.** { *; }
 
 # Okio
 -keep class sun.misc.Unsafe {*;}
@@ -40,3 +38,6 @@
 # jMDNS
 -dontwarn javax.jmdns.impl.DNSCache
 -dontwarn org.slf4j.**
+
+-keep class com.limelight.nvstream.ApolloRouteStore
+-keep class com.limelight.nvstream.ApolloRouteSelector

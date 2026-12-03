@@ -1011,7 +1011,8 @@ public class PreferenceConfiguration {
         config.smartClipboardSync = prefs.getBoolean(CHECKBOX_SMART_CLIPBOARD_SYNC, DEFAULT_SMART_CLIPBOARD_SYNC);
         config.smartClipboardSyncToast = prefs.getBoolean(CHECKBOX_SMART_CLIPBOARD_SYNC_TOAST, DEFAULT_SMART_CLIPBOARD_SYNC_TOAST);
         config.hideClipboardContent = prefs.getBoolean(CHECKBOX_HIDE_CLIPBOARD_CONTENT, DEFAULT_HIDE_CLIPBOARD_CONTENT);
-        config.apolloRouteMode = prefs.getString(APOLLO_ROUTE_MODE_PREF_STRING, DEFAULT_APOLLO_ROUTE_MODE);
+        config.apolloRouteMode = ApolloRouteSelector.RouteMode.fromPreference(
+                prefs.getString(APOLLO_ROUTE_MODE_PREF_STRING, DEFAULT_APOLLO_ROUTE_MODE)).prefValue;
         config.apolloRouteFallback = prefs.getBoolean(APOLLO_ROUTE_FALLBACK_PREF_STRING, DEFAULT_APOLLO_ROUTE_FALLBACK);
         config.stickyModifierKey = prefs.getBoolean(CHECKBOX_ENABLE_STICKY_MODIFIER_KEY_VIRTUAL_KEYBOARD, DEFAULT_ENABLE_STICKY_MODIFIER_KEY_VIRTUAL_KEYBOARD);
         config.enableAudioFx = prefs.getBoolean(ENABLE_AUDIO_FX_PREF_STRING, DEFAULT_ENABLE_AUDIO_FX);

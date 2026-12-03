@@ -16,10 +16,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
+
+	"audesk/protocol"
 
 	"golang.org/x/sys/windows"
 )
@@ -27,7 +31,6 @@ import (
 const (
 	ApolloServiceName = "ApolloService"
 	DefaultApolloDir  = `C:\Program Files\Apollo`
-	ApolloWebUIURL    = "https://localhost:47990"
 )
 
 type StreamActivity string
@@ -56,6 +59,7 @@ type ApolloStatus struct {
 	ActiveUDPPorts []uint16       `json:"active_udp_ports,omitempty"`
 	CertSHA256     string         `json:"cert_sha256,omitempty"`
 	WebUIURL       string         `json:"web_ui_url"`
+	HTTPPort       int            `json:"http_port"`
 	Elevated       bool           `json:"elevated"`
 }
 
@@ -66,6 +70,26 @@ func ApolloInstallDir() string {
 	return DefaultApolloDir
 }
 
+func ApolloHTTPPort(installDir string) int {
+	raw, _ := os.ReadFile(filepath.Join(installDir, "config", "sunshine.conf"))
+	port := protocol.DefaultApolloHTTPPort
+	for _, line := range strings.Split(string(raw), "\n") {
+		key, value, found := strings.Cut(line, "=")
+		if !found || strings.TrimSpace(key) != "port" {
+			continue
+		}
+		value, _, _ = strings.Cut(value, "#")
+		if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && n >= 6 && n <= 65535-21 {
+			port = n
+		}
+	}
+	return port
+}
+
+func ApolloWebUIURL(httpPort int) string {
+	return fmt.Sprintf("https://localhost:%d", httpPort+1)
+}
+
 func IsElevated() bool {
 	return windows.GetCurrentProcessToken().IsElevated()
 }
@@ -73,8 +97,11 @@ func IsElevated() bool {
 func DetectApolloStatus(allowLoopbackFallback bool) ApolloStatus {
 	dir := ApolloInstallDir()
 	_, exeErr := os.Stat(filepath.Join(dir, "sunshine.exe"))
-	state, ports, _ := ProbeStreamActivity()
-	certFP, _ := ReadApolloCertFingerprint(dir, allowLoopbackFallback)
+	httpPort := ApolloHTTPPort(dir)
+	state, ports, _ := probeStreamActivity(httpPort)
+	certFP, _ := readApolloCertFingerprint(dir, allowLoopbackFallback, os.ReadFile, func() (string, error) {
+		return cachedLoopbackApolloCert(uint16(httpPort - 5))
+	})
 
 	return ApolloStatus{
 		Installed:      exeErr == nil,
@@ -84,7 +111,8 @@ func DetectApolloStatus(allowLoopbackFallback bool) ApolloStatus {
 		StreamActive:   state == StreamActive,
 		ActiveUDPPorts: ports,
 		CertSHA256:     certFP,
-		WebUIURL:       ApolloWebUIURL,
+		WebUIURL:       ApolloWebUIURL(httpPort),
+		HTTPPort:       httpPort,
 		Elevated:       IsElevated(),
 	}
 }
@@ -143,8 +171,13 @@ func queryServiceProcess(serviceName string) (windows.SERVICE_STATUS_PROCESS, er
 }
 
 // ProbeStreamActivity returns a tri-state result (StreamActive / StreamIdle / StreamUnknown)
-// by inspecting both IPv4 and IPv6 Windows UDP tables for Apollo ports 47998-48000 (#19).
+// by inspecting both IPv4 and IPv6 Windows UDP tables for Apollo media ports.
 func ProbeStreamActivity() (StreamActivity, []uint16, error) {
+	return probeStreamActivity(ApolloHTTPPort(ApolloInstallDir()))
+}
+
+func probeStreamActivity(httpPort int) (StreamActivity, []uint16, error) {
+	first, last := uint16(httpPort+9), uint16(httpPort+11)
 	found := make(map[uint16]bool)
 	type familySpec struct {
 		family     uint32
@@ -190,13 +223,13 @@ func ProbeStreamActivity() (StreamActivity, []uint16, error) {
 		for i := 0; i < count; i++ {
 			off := 4 + i*spec.rowSize + spec.portOffset
 			port := binary.BigEndian.Uint16(buf[off : off+2])
-			if port == 47998 || port == 47999 || port == 48000 {
+			if port >= first && port <= last {
 				found[port] = true
 			}
 		}
 	}
 	var out []uint16
-	for _, p := range []uint16{47998, 47999, 48000} {
+	for p := first; p <= last; p++ {
 		if found[p] {
 			out = append(out, p)
 		}
@@ -216,7 +249,9 @@ func ReadApolloCertFingerprint(installDir string, allowLoopbackFallback bool) (s
 	if installDir == "" {
 		installDir = ApolloInstallDir()
 	}
-	return readApolloCertFingerprint(installDir, allowLoopbackFallback, os.ReadFile, verifiedLoopbackApolloCert)
+	return readApolloCertFingerprint(installDir, allowLoopbackFallback, os.ReadFile, func() (string, error) {
+		return verifiedLoopbackApolloCert(uint16(ApolloHTTPPort(installDir) - 5))
+	})
 }
 
 func readApolloCertFingerprint(installDir string, allowLoopbackFallback bool,
@@ -271,22 +306,51 @@ func readApolloCertFingerprint(installDir string, allowLoopbackFallback bool,
 	return "", errors.New("Apollo public certificate not found")
 }
 
-func verifiedLoopbackApolloCert() (string, error) {
-	owner, err := apolloLoopbackListenerPID()
+var loopbackCertCache struct {
+	sync.Mutex
+	port        uint16
+	expires     time.Time
+	fingerprint string
+	err         error
+}
+
+func cachedLoopbackApolloCert(port uint16) (string, error) {
+	loopbackCertCache.Lock()
+	defer loopbackCertCache.Unlock()
+	if loopbackCertCache.port == port && time.Now().Before(loopbackCertCache.expires) {
+		return loopbackCertCache.fingerprint, loopbackCertCache.err
+	}
+	pending := errors.New("Apollo loopback certificate probe pending")
+	loopbackCertCache.port, loopbackCertCache.expires = port, time.Now().Add(3*time.Second)
+	loopbackCertCache.fingerprint, loopbackCertCache.err = "", pending
+	go func() {
+		fingerprint, err := verifiedLoopbackApolloCert(port)
+		loopbackCertCache.Lock()
+		defer loopbackCertCache.Unlock()
+		if loopbackCertCache.port == port {
+			loopbackCertCache.fingerprint, loopbackCertCache.err = fingerprint, err
+			loopbackCertCache.expires = time.Now().Add(10 * time.Second)
+		}
+	}()
+	return "", pending
+}
+
+func verifiedLoopbackApolloCert(port uint16) (string, error) {
+	owner, err := apolloLoopbackListenerPID(port)
 	if err != nil {
 		return "", err
 	}
-	fingerprint, err := probeLoopbackApolloCert("127.0.0.1:47984")
+	fingerprint, err := probeLoopbackApolloCert(net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))))
 	if err != nil {
 		return "", err
 	}
-	if current, err := apolloLoopbackListenerPID(); err != nil || current != owner {
+	if current, err := apolloLoopbackListenerPID(port); err != nil || current != owner {
 		return "", errors.New("Apollo loopback listener changed during certificate probe")
 	}
 	return fingerprint, nil
 }
 
-func apolloLoopbackListenerPID() (uint32, error) {
+func apolloLoopbackListenerPID(port uint16) (uint32, error) {
 	status, err := queryServiceProcess(ApolloServiceName)
 	if err != nil {
 		return 0, fmt.Errorf("query Apollo service process: %w", err)
@@ -307,7 +371,7 @@ func apolloLoopbackListenerPID() (uint32, error) {
 			if uint64(size) > uint64(len(table)) {
 				return 0, errors.New("GetExtendedTcpTable returned invalid size")
 			}
-			return status.ProcessId, verifyApolloLoopbackListener(table[:size], status.ProcessId)
+			return status.ProcessId, verifyApolloLoopbackListener(table[:size], status.ProcessId, port)
 		case uintptr(windows.ERROR_INSUFFICIENT_BUFFER):
 			table = make([]byte, size)
 		default:
@@ -317,7 +381,7 @@ func apolloLoopbackListenerPID() (uint32, error) {
 	return 0, errors.New("TCP listener table changed during lookup")
 }
 
-func verifyApolloLoopbackListener(table []byte, servicePID uint32) error {
+func verifyApolloLoopbackListener(table []byte, servicePID uint32, port uint16) error {
 	const rowSize = 24 // MIB_TCPROW_OWNER_PID
 	if len(table) < 4 || uint64(binary.LittleEndian.Uint32(table[:4])) > uint64((len(table)-4)/rowSize) {
 		return errors.New("GetExtendedTcpTable returned a truncated table")
@@ -326,7 +390,7 @@ func verifyApolloLoopbackListener(table []byte, servicePID uint32) error {
 	for i := range int(binary.LittleEndian.Uint32(table[:4])) {
 		row := table[4+i*rowSize:][:rowSize]
 		address := [4]byte(row[4:8])
-		if binary.BigEndian.Uint16(row[8:10]) != 47984 ||
+		if binary.BigEndian.Uint16(row[8:10]) != port ||
 			(address != [4]byte{127, 0, 0, 1} && address != [4]byte{}) {
 			continue
 		}
@@ -439,7 +503,11 @@ func WaitIdleAndRestartApollo(ctx context.Context) error {
 func SwitchToInternalDisplay() error {
 	cmd := exec.Command("DisplaySwitch.exe", "/internal")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // ResetVirtualDisplay restarts strictly SudoMaker VDD devices via pnputil (#19).

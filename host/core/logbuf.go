@@ -11,14 +11,14 @@ import (
 )
 
 const (
-	maxLogLineChars   = 512
-	maxDiskLogBytes   = 5 * 1024 * 1024 // 5 MiB per file, rotates to .prev
+	maxLogLineChars = 512
+	maxDiskLogBytes = 5 * 1024 * 1024 // 5 MiB per file, rotates to .prev
 )
 
 var (
 	reBearerRedact     = regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}`)
-	reJSONSecretRedact = regexp.MustCompile(`(?i)("(?:host_token|enroll_token|token|password|secret|pair_code|probe_key)"\s*:\s*)"[^"]*"`)
-	reSecretRedact     = regexp.MustCompile(`(?i)(token|code|secret|password)\s*[:=]\s*[^\s,;]+`)
+	reJSONSecretRedact = regexp.MustCompile(`(?i)("(?:host_token|enroll_token|token|password|secret|pair_code|probe_key|wg_private_key)"\s*:\s*)"[^"]*"`)
+	reSecretRedact     = regexp.MustCompile(`(?i)(token|code|secret|password|private_?key)\s*[:=]\s*[^\s,;]+`)
 )
 
 type LogEntry struct {
@@ -126,9 +126,15 @@ func (l *LogBuffer) Log(level, component, format string, args ...any) {
 	l.mu.Unlock()
 }
 
-func (l *LogBuffer) Info(component, format string, args ...any)  { l.Log("INFO", component, format, args...) }
-func (l *LogBuffer) Warn(component, format string, args ...any)  { l.Log("WARN", component, format, args...) }
-func (l *LogBuffer) Error(component, format string, args ...any) { l.Log("ERROR", component, format, args...) }
+func (l *LogBuffer) Info(component, format string, args ...any) {
+	l.Log("INFO", component, format, args...)
+}
+func (l *LogBuffer) Warn(component, format string, args ...any) {
+	l.Log("WARN", component, format, args...)
+}
+func (l *LogBuffer) Error(component, format string, args ...any) {
+	l.Log("ERROR", component, format, args...)
+}
 
 func (l *LogBuffer) Entries() []LogEntry {
 	l.mu.Lock()

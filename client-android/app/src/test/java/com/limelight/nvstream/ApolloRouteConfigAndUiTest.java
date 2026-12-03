@@ -82,7 +82,7 @@ public class ApolloRouteConfigAndUiTest {
         options.put(APOLLO_ROUTE_MODE_PREF_STRING, "p2p");
         options.put(APOLLO_ROUTE_FALLBACK_PREF_STRING, false);
         activateProfile(options);
-        assertEquals("p2p", PreferenceConfiguration.readPreferences(context).apolloRouteMode);
+        assertEquals("auto", PreferenceConfiguration.readPreferences(context).apolloRouteMode);
 
         AtomicInteger profileUpdates = new AtomicInteger();
         ProfilesManager.ProfileChangeListener listener = profileUpdates::incrementAndGet;
@@ -124,8 +124,9 @@ public class ApolloRouteConfigAndUiTest {
         assertTrue(ServerHelper.canFallbackToOriginalAddress(RouteMode.AUTO, false, true));
         assertFalse(ServerHelper.canFallbackToOriginalAddress(RouteMode.AUTO, false, false));
         assertFalse(ServerHelper.canFallbackToOriginalAddress(RouteMode.AUTO, true, false));
+        assertFalse(ServerHelper.canFallbackToOriginalAddress(RouteMode.DIRECT, true, true));
         for (RouteMode preferred : new RouteMode[]{
-                RouteMode.P2P, RouteMode.DIRECT, RouteMode.RELAY_IPV6, RouteMode.RELAY_IPV4}) {
+                RouteMode.RELAY_IPV6, RouteMode.RELAY_IPV4}) {
             assertTrue(ServerHelper.canFallbackToOriginalAddress(preferred, true, true));
             assertFalse(ServerHelper.canFallbackToOriginalAddress(preferred, false, true));
             assertFalse(ServerHelper.canFallbackToOriginalAddress(preferred, true, false));
@@ -143,7 +144,7 @@ public class ApolloRouteConfigAndUiTest {
         assertEquals(themed.getString(R.string.title_apollo_route_mode), button.getContentDescription());
 
         String[] values = themed.getResources().getStringArray(R.array.apollo_route_mode_values);
-        assertArrayEquals(new String[]{"auto", "p2p", "direct", "relay_v6", "relay_v4"}, values);
+        assertArrayEquals(new String[]{"auto", "direct", "relay_v6", "relay_v4"}, values);
         assertEquals(values.length, themed.getResources().getStringArray(R.array.apollo_route_mode_names).length);
         assertEquals(values.length, themed.getResources().getStringArray(R.array.apollo_route_button_labels).length);
     }

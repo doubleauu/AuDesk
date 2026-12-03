@@ -1,11 +1,14 @@
 package store
 
 import (
+	"audesk/protocol"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"math/big"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,7 +61,7 @@ func TestStoreLifecycleRotateLockRollbackAndCorruption(t *testing.T) {
 	}
 
 	apolloFP := strings.Repeat("ab", 32)
-	host, hostTok, err := st.EnrollHost("Main-PC", apolloFP)
+	host, hostTok, err := st.EnrollHost(protocol.EnrollHostRequest{Name: "Main-PC", ApolloCertSHA256: apolloFP, WGPublicKey: testKey("a")}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,10 +69,10 @@ func TestStoreLifecycleRotateLockRollbackAndCorruption(t *testing.T) {
 		t.Fatal("host auth failed")
 	}
 	// Rotate requires proving current host_token (#06).
-	if _, _, err := st.RotateHost(host.HostID, "wrong-token", "Hijack", apolloFP); err == nil {
+	if _, _, err := st.RotateHost(host.HostID, "wrong-token", protocol.RotateHostRequest{Name: "Hijack"}, nil); err == nil {
 		t.Fatal("RotateHost accepted invalid current token")
 	}
-	rotatedHost, newTok, err := st.RotateHost(host.HostID, hostTok, "Main-PC-Renamed", apolloFP)
+	rotatedHost, newTok, err := st.RotateHost(host.HostID, hostTok, protocol.RotateHostRequest{Name: "Main-PC-Renamed", WGPublicKey: testKey("b")}, nil)
 	if err != nil || rotatedHost.Name != "Main-PC-Renamed" || newTok == hostTok {
 		t.Fatalf("RotateHost failed: err=%v host=%+v", err, rotatedHost)
 	}
@@ -138,7 +141,71 @@ func TestStoreLifecycleRotateLockRollbackAndCorruption(t *testing.T) {
 
 	// Closed store MUST reject writes after releasing its file lock (#39).
 	st2.Close()
-	if _, _, err := st2.EnrollHost("AfterClose", strings.Repeat("cc", 32)); err == nil {
+	if _, _, err := st2.EnrollHost(protocol.EnrollHostRequest{Name: "AfterClose", ApolloCertSHA256: strings.Repeat("cc", 32), WGPublicKey: testKey("c")}, nil); err == nil {
 		t.Fatal("closed store allowed EnrollHost mutation")
+	}
+}
+
+func testKey(char string) string {
+	return base64.StdEncoding.EncodeToString([]byte(strings.Repeat(char, 32)))
+}
+
+func TestSlotAllocationSkipsReservedPorts(t *testing.T) {
+	st, err := OpenWithSubnet(t.TempDir(), "test-only-enroll-token", netip.MustParsePrefix(DefaultWGSubnet),
+		ReservedPorts{TCP: []int{47984}, UDP: []int{48098}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	req := protocol.EnrollHostRequest{Name: "PC", ApolloCertSHA256: strings.Repeat("ab", 32), WGPublicKey: testKey("a")}
+	host, _, err := st.EnrollHost(req, nil)
+	if err != nil || host.PortSlot != 2 {
+		t.Fatalf("want slot 2 after skipping TCP and UDP conflicts: %v %v", host, err)
+	}
+}
+
+func TestSlotAllocationReuseAndDiskRollback(t *testing.T) {
+	st, err := Open(t.TempDir(), "test-only-enroll-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	req := protocol.EnrollHostRequest{Name: "PC", ApolloCertSHA256: strings.Repeat("ab", 32), WGPublicKey: testKey("a")}
+	first, token, err := st.EnrollHost(req, nil)
+	if err != nil || first.PortSlot != 0 || first.WGIP != "10.78.0.2" {
+		t.Fatalf("enroll 1: %+v %v", first, err)
+	}
+	if _, _, err := st.EnrollHost(req, nil); err == nil {
+		t.Fatal("duplicate key accepted")
+	}
+	req.WGPublicKey = testKey("b")
+	second, _, err := st.EnrollHost(req, nil)
+	if err != nil || second.WGIP != "10.78.0.3" || second.PortSlot != 1 {
+		t.Fatalf("enroll 2: %+v %v", second, err)
+	}
+	before := st.statePath
+	st.statePath = filepath.Join(t.TempDir(), "nonexistent", "state.json")
+	var nextKeys []string
+	_, _, err = st.RotateHost(first.HostID, token, protocol.RotateHostRequest{WGPublicKey: testKey("c")}, func(previous, next *HostRecord) (func() error, error) {
+		nextKeys = append(nextKeys, next.WGPublicKey)
+		return func() error {
+			nextKeys = append(nextKeys, previous.WGPublicKey)
+			return nil
+		}, nil
+	})
+	if err == nil || len(nextKeys) != 2 || nextKeys[0] != testKey("c") || nextKeys[1] != testKey("a") {
+		t.Fatal("store did not compensate failed write")
+	}
+	if _, ok := st.AuthenticateHost(first.HostID, token); !ok {
+		t.Fatal("failed rotation invalidated token")
+	}
+	st.statePath = before
+	if err := st.DeleteHost(first.HostID, token, nil); err != nil {
+		t.Fatal(err)
+	}
+	req.WGPublicKey = testKey("c")
+	reused, _, err := st.EnrollHost(req, nil)
+	if err != nil || reused.WGIP != first.WGIP || reused.PortSlot != first.PortSlot {
+		t.Fatalf("slot was not reused: %+v %v", reused, err)
 	}
 }

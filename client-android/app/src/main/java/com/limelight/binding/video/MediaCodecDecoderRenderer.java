@@ -20,7 +20,6 @@ import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.utils.TrafficStatsHelper;
-import com.limelight.nvstream.ApolloIceRoute;
 
 import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
@@ -126,7 +125,6 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     private static final Object UID_TRAFFIC = new Object();
     private final BandwidthSampler bandwidthSampler = new BandwidthSampler();
-    private final ApolloIceRoute streamBridge;
     private LinkedBlockingQueue<Integer> outputBufferQueue = new LinkedBlockingQueue<>();
     private static final int OUTPUT_BUFFER_QUEUE_LIMIT = 2;
     private long lastRenderedFrameTimeNanos;
@@ -302,9 +300,6 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     }
 
     private double sampleBandwidth(long nowMs) {
-        if (streamBridge != null) {
-            return bandwidthSampler.sample(streamBridge, streamBridge.getOuterTotalBytes(), nowMs);
-        }
         int uid = Process.myUid();
         long rx = TrafficStatsHelper.getPackageRxBytes(uid);
         long tx = TrafficStatsHelper.getPackageTxBytes(uid);
@@ -326,8 +321,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     public MediaCodecDecoderRenderer(Activity activity, PreferenceConfiguration prefs,
                                      CrashListener crashListener, int consecutiveCrashCount,
                                      boolean meteredData, boolean requestedHdr, boolean invertResolution,
-                                     String glRenderer, PerfOverlayListener perfListener,
-                                     ApolloIceRoute streamBridge) {
+                                     String glRenderer, PerfOverlayListener perfListener) {
         //dumpDecoders();
 
         this.context = activity;
@@ -337,7 +331,6 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         this.consecutiveCrashCount = consecutiveCrashCount;
         this.glRenderer = glRenderer;
         this.perfListener = perfListener;
-        this.streamBridge = streamBridge;
         this.invertResolution = invertResolution;
 
         this.activeWindowVideoStats = new VideoStats();

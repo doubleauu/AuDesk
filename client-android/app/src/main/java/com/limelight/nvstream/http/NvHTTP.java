@@ -137,23 +137,11 @@ public class NvHTTP {
                 throw new IllegalStateException("Should never be called");
             }
             public void checkServerTrusted(X509Certificate[] certs, String authType) throws CertificateException {
-                try {
-                    // Try the default trust manager first to allow pairing with certificates
-                    // that chain up to a trusted root CA. This will raise CertificateException
-                    // if the certificate is not trusted (expected for GFE's self-signed certs).
+                X509Certificate pinned = NvHTTP.this.serverCert;
+                if (pinned == null) {
                     defaultTrustManager.checkServerTrusted(certs, authType);
-                } catch (CertificateException e) {
-                    // Check the server certificate if we've paired to this host
-                    if (certs.length == 1 && NvHTTP.this.serverCert != null) {
-                        if (!certs[0].equals(NvHTTP.this.serverCert)) {
-                            throw new CertificateException("Certificate mismatch");
-                        }
-                    }
-                    else {
-                        // The cert chain doesn't look like a self-signed cert or we don't have
-                        // a certificate pinned, so re-throw the original validation error.
-                        throw e;
-                    }
+                } else if (certs.length == 0 || !pinned.equals(certs[0])) {
+                    throw new CertificateException("Certificate mismatch");
                 }
             }
         };
@@ -162,9 +150,8 @@ public class NvHTTP {
             public boolean verify(String hostname, SSLSession session) {
                 try {
                     Certificate[] certificates = session.getPeerCertificates();
-                    if (certificates.length == 1 && certificates[0].equals(NvHTTP.this.serverCert)) {
-                        // Allow any hostname if it's our pinned cert
-                        return true;
+                    if (NvHTTP.this.serverCert != null) {
+                        return certificates.length > 0 && certificates[0].equals(NvHTTP.this.serverCert);
                     }
                 } catch (SSLPeerUnverifiedException e) {
                     e.printStackTrace();
@@ -202,7 +189,19 @@ public class NvHTTP {
         return new HttpUrl.Builder().scheme("https").host(baseUrlHttp.host()).port(httpsPort).build();
     }
     
+    private final int portOffset;
+
     public NvHTTP(ComputerDetails.AddressTuple address, int httpsPort, String uniqueId, X509Certificate serverCert, LimelightCryptoProvider cryptoProvider) throws IOException {
+        this(address, httpsPort, uniqueId, serverCert, cryptoProvider, 0);
+    }
+
+    public NvHTTP(ComputerDetails.AddressTuple address, int httpsPort, String uniqueId,
+                  X509Certificate serverCert, LimelightCryptoProvider cryptoProvider, int portOffset) throws IOException {
+        if (portOffset < 0 || portOffset >= address.port || httpsPort < 0 || httpsPort > 65535) {
+            throw new IOException("Invalid Apollo port");
+        }
+        this.portOffset = portOffset;
+
         this.uniqueId = uniqueId;
 
         this.deviceName = DeviceUtils.getModel();
@@ -483,6 +482,38 @@ public class NvHTTP {
         return details;
     }
 
+    public ComputerDetails getUnpairedRouteDetails() throws IOException, XmlPullParserException {
+        ComputerDetails details = parseServerInfo(openHttpConnectionToString(
+                httpClientShortConnectTimeout, baseUrlHttp, "serverinfo"), false);
+        details.pairState = PairState.NOT_PAIRED;
+        details.httpsServerInfoSynced = false;
+        return details;
+    }
+
+    public ComputerDetails getPollingRouteDetails() throws IOException, XmlPullParserException {
+        if (serverCert != null) {
+            try {
+                return getPairedRouteDetails();
+            } catch (HostHttpResponseException rejected) {
+                if (rejected.getErrorCode() != 401) throw rejected;
+            } catch (javax.net.ssl.SSLException rejected) {
+                if (!isClientCertificateRejection(rejected)) throw rejected;
+            }
+        }
+        return getUnpairedRouteDetails();
+    }
+
+    private static boolean isClientCertificateRejection(javax.net.ssl.SSLException error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof CertificateException || cause instanceof SSLPeerUnverifiedException) return false;
+        }
+        String message = String.valueOf(error.getMessage()).toLowerCase(java.util.Locale.ROOT)
+                .replace(' ', '_');
+        return message.contains("certificate_required") || message.contains("bad_certificate") ||
+                message.contains("unknown_ca") || message.contains("certificate_unknown") ||
+                message.contains("handshake_failure") || message.contains("access_denied");
+    }
+
     public ComputerDetails getPairedRouteDetails() throws IOException, XmlPullParserException {
         return getPairedRouteDetails(null);
     }
@@ -724,16 +755,25 @@ public class NvHTTP {
         }
     }
 
-    public int getHttpsPort(String serverInfo) {
+    public int getHttpsPort(String serverInfo) throws IOException {
+        int logicalPort;
         try {
-            return Integer.parseInt(getXmlString(serverInfo, "HttpsPort", true));
-        } catch (XmlPullParserException e) {
-            e.printStackTrace();
-            return DEFAULT_HTTPS_PORT;
-        } catch (IOException e) {
-            e.printStackTrace();
-            return DEFAULT_HTTPS_PORT;
+            logicalPort = Integer.parseInt(getXmlString(serverInfo, "HttpsPort", true));
+        } catch (XmlPullParserException | IOException missing) {
+            logicalPort = httpsPort != 0 ? httpsPort - portOffset
+                    : portOffset == 0 ? DEFAULT_HTTPS_PORT : baseUrlHttp.port() - portOffset - 5;
+        } catch (NumberFormatException invalid) {
+            throw new IOException("Invalid Apollo HTTPS port", invalid);
         }
+        long mappedPort = (long) logicalPort + portOffset;
+        if (logicalPort < 1 || mappedPort < 1 || mappedPort > 65535) {
+            throw new IOException("Invalid Apollo HTTPS port");
+        }
+        return (int) mappedPort;
+    }
+
+    public int getPortOffset() {
+        return portOffset;
     }
 
     public int getExternalPort(String serverInfo) {

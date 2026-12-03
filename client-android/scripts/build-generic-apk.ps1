@@ -1,22 +1,21 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$JdkPath = (Join-Path $env:LOCALAPPDATA 'Programs\Android Studio\jbr'),
     [string]$SdkPath = (Join-Path $env:LOCALAPPDATA 'Android\Sdk'),
     [string]$NdkVersion = '28.2.13676358',
     [string]$SigningDirectory = (Join-Path $env:LOCALAPPDATA 'ArtemisAUReleaseSigning'),
-    [string]$TransportAar = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'dist\audesk-transport-0.2.0-arm64.aar'),
-    [string]$OutputDirectory = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'dist'),
-    [int]$VersionCode = 76,
-    [string]$VersionSuffix = '.7',
+    [string]$OutputDirectory,
+    [int]$VersionCode = 84,
+    [string]$VersionSuffix = '.15',
     [string]$PackageFileName
 )
 
 $ErrorActionPreference = 'Stop'
 $androidRoot = Split-Path -Parent $PSScriptRoot
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path (Split-Path -Parent $androidRoot) 'dist' }
 
 if (-not (Test-Path -LiteralPath (Join-Path $JdkPath 'bin\java.exe'))) { throw "JDK missing: $JdkPath" }
 if (-not (Test-Path -LiteralPath (Join-Path $SdkPath ('ndk\' + $NdkVersion)))) { throw "NDK missing: $NdkVersion" }
-if (-not (Test-Path -LiteralPath $TransportAar -PathType Leaf)) { throw "Transport AAR missing: $TransportAar" }
 
 $keystore = Join-Path $SigningDirectory 'touchpad-test.p12'
 $passwordFile = Join-Path $SigningDirectory 'signing-password.txt'
@@ -44,17 +43,14 @@ try {
     $env:JAVA_HOME = $JdkPath
     $env:ARTEMIS_TOUCHPAD_KEYSTORE = $keystore
     $env:ARTEMIS_TOUCHPAD_KEYSTORE_PASSWORD = [IO.File]::ReadAllText($passwordFile)
-    if (-not $hadLocalProps) {
-        [IO.File]::WriteAllText(
-            $localPropsPath,
-            'sdk.dir=' + $SdkPath.Replace('\', '/') + [Environment]::NewLine,
-            [Text.UTF8Encoding]::new($false)
-        )
-    }
+    [IO.File]::WriteAllText(
+        $localPropsPath,
+        'sdk.dir=' + $SdkPath.Replace('\', '/') + [Environment]::NewLine,
+        [Text.UTF8Encoding]::new($false)
+    )
 
     Push-Location $androidRoot
     try {
-        $resolvedAar = (Resolve-Path -LiteralPath $TransportAar).Path
         # Generic APK: -PgenericBuild=true enforces empty BuildConfig route fields and fails if any external apolloRoute* property is injected (#36).
         $gradleArgs = @(
             '-PgenericBuild=true',
@@ -62,7 +58,6 @@ try {
             '-Pandroid.injected.testOnly=false',
             "-PtouchpadVersionCode=$VersionCode",
             "-PtouchpadVersionSuffix=$VersionSuffix",
-            "-PapolloIceAar=$resolvedAar",
             '--no-daemon', '--console=plain', '--max-workers=2',
             ':app:testNonRoot_gameTouchpadTestUnitTest',
             ':app:assembleNonRoot_gameTouchpadTest'
@@ -110,22 +105,13 @@ try {
         $zip = [IO.Compression.ZipFile]::OpenRead($stagedApk)
         try {
             $entryNames = @($zip.Entries | ForEach-Object { $_.FullName })
-            foreach ($reqLib in @('lib/arm64-v8a/libgojni.so', 'lib/arm64-v8a/libmoonlight-core.so')) {
+            foreach ($reqLib in @('lib/arm64-v8a/libmoonlight-core.so')) {
                 if ($entryNames -notcontains $reqLib) {
                     throw "Missing required native library inside APK: $reqLib"
                 }
             }
 
-            # Confirm the native Go library inside the APK was built with audesk-relay-v2 (ADR2/ADK2/ADCL), rejecting stale 0.1.0 AARs.
-            $goJniEntry = $zip.GetEntry('lib/arm64-v8a/libgojni.so')
-            $jniMs = New-Object System.IO.MemoryStream
-            $jniStream = $goJniEntry.Open()
-            try { $jniStream.CopyTo($jniMs) } finally { $jniStream.Dispose() }
-            $jniText = [Text.Encoding]::GetEncoding('ISO-8859-1').GetString($jniMs.ToArray())
-            $jniMs.Dispose()
-            if (-not $jniText.Contains('audesk-relay-v2')) {
-                throw 'libgojni.so inside APK does not contain audesk-relay-v2 wire marker (stale AAR?)'
-            }
+            if ($entryNames -match '(^|/)libgojni[.]so$') { throw 'Obsolete Go JNI library found in generic APK' }
 
             $dexEntries = @($zip.Entries | Where-Object { $_.FullName -match '^classes\d*\.dex$' })
             if ($dexEntries.Count -eq 0) {
@@ -133,12 +119,8 @@ try {
             }
             $missingMarkers = New-Object System.Collections.Generic.HashSet[string]
             foreach ($reqMarker in @(
-                'Lcom/limelight/ice/mobile/Mobile;',
-                'Lcom/limelight/ice/mobile/RelayClient;',
                 'Lcom/limelight/nvstream/ApolloRouteStore;',
-                'Lcom/limelight/nvstream/AuDeskBridgeManager;',
-                'protocolVersion',
-                'audesk-relay-v2'
+                'Lcom/limelight/nvstream/ApolloRouteSelector;'
             )) {
                 [void]$missingMarkers.Add($reqMarker)
             }

@@ -1,365 +1,171 @@
 package core
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
-	"encoding/json"
-	"encoding/pem"
-	"errors"
-	"fmt"
-	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"audesk/protocol"
+	hostwg "audesk/host/wg"
 	"audesk/server/api"
-	"audesk/server/relay"
+	"audesk/server/gost"
 	"audesk/server/store"
-	"audesk/server/stun"
-	"audesk/transport"
-
-	"github.com/quic-go/quic-go"
+	serverwg "audesk/server/wg"
 )
 
-func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
-	st, err := store.Open(t.TempDir(), "host-agent-test-enroll-token-1234")
-	if err != nil {
-		t.Fatal(err)
-	}
-	stunSrv, err := stun.Start(0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stunSrv.Close()
-	relSrv, err := relay.Start(0, 16)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer relSrv.Close()
+type forbiddenManager struct{}
 
+func (forbiddenManager) EnsureTunnel(hostwg.TunnelConfig) error {
+	panic("sandbox invoked service install")
+}
+func (forbiddenManager) RemoveTunnel() error              { panic("sandbox invoked service removal") }
+func (forbiddenManager) Status() hostwg.TunnelStatus      { panic("sandbox queried service") }
+func (forbiddenManager) EnsureFirewall(string, int) error { panic("sandbox invoked firewall") }
+func (forbiddenManager) RemoveFirewall() error            { panic("sandbox removed firewall") }
+
+func TestSandboxRejectsServiceDataPath(t *testing.T) {
+	path := filepath.Join(DefaultDataDir, DefaultConfigFileName)
+	if agent, err := NewAgent(AgentOptions{ConfigPath: path, SandboxMode: true}); err == nil {
+		agent.Stop()
+		t.Fatal("sandbox accepted the service data directory")
+	}
+}
+
+func TestHostAgentEnrollReconnectAndUnenrollInSandbox(t *testing.T) {
+	dir := t.TempDir()
+	const token = "test-only-local-enroll-token"
+	st, err := store.Open(dir, token)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer st.Close()
-	apiSrv := api.NewServer(api.Config{
-		PublicURL:        "https://audesk.example.com",
-		STUNPort:         stunSrv.Addr4().Port,
-		RelayPort:        relSrv.Addr4().Port,
-		RelayIPv4:        "127.0.0.1",
-		HostPollWait:     1 * time.Second,
-		ClientAnswerWait: 2 * time.Second,
-	}, st, relSrv)
-	defer apiSrv.Close()
-	httpSrv := httptest.NewServer(apiSrv)
-	defer httpSrv.Close()
-
-	tmpDir := t.TempDir()
-	settingsPath := filepath.Join(tmpDir, "settings.json")
-	var overrideCalls atomic.Int32
-	agent, err := NewAgent(AgentOptions{
-		ConfigPath:       settingsPath,
-		LogPath:          filepath.Join(tmpDir, "host.log"),
-		LANProbePort:     0,
-		AllowHTTPForTest: true,
-		AllowLoopbackICE: true,
-		ServeConnOverride: func(conn *quic.Conn) error {
-			overrideCalls.Add(1)
-			return transport.ServeHost(conn)
-		},
-	})
+	_, pubkey, err := hostwg.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peers := new(serverwg.Memory)
+	fwd, err := gost.New(gost.Config{Path: filepath.Join(dir, "gost.json"), BindIPv4: "127.0.0.1", BindIPv6: "::1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := api.NewServer(api.Config{WGServerPublicKey: pubkey, RelayIPv4: "203.0.113.2", RelayIPv6: "2001:db8::2"}, st, peers, fwd)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	// Never bind the host machine's production discovery port during a test.
+	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probePort := probe.LocalAddr().(*net.UDPAddr).Port
+	probe.Close()
+	config := filepath.Join(dir, "host", "settings.json")
+	agent, err := NewAgent(AgentOptions{ConfigPath: config, AllowHTTPForTest: true, SandboxMode: true,
+		TunnelManager: forbiddenManager{}, LANProbePort: probePort})
 	if err != nil {
 		t.Fatal(err)
 	}
 	agent.Start()
 	defer agent.Stop()
-
-	ctx := context.Background()
-	apolloFP := strings.Repeat("cd", 32)
-	pubCfg, err := agent.Enroll(ctx, httpSrv.URL, "host-agent-test-enroll-token-1234", "Desk-PC", apolloFP)
-	if err != nil {
-		t.Fatalf("Enroll failed: %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cfg, err := agent.Enroll(ctx, server.URL, token, "Test-PC", strings.Repeat("ab", 32), 0)
+	if err != nil || !cfg.Enrolled || cfg.WGAssignedIP != "10.78.0.2/32" {
+		t.Fatalf("enrollment failed: %v", err)
 	}
-	if !pubCfg.Enrolled || pubCfg.HostID == "" {
-		t.Fatalf("unexpected enrolled config: %+v", pubCfg)
-	}
-
-	// Generate QR pair code via agent.
-	pairResp, err := agent.CreatePairCode(ctx, 180)
-	if err != nil {
-		t.Fatalf("CreatePairCode failed: %v", err)
-	}
-
-	// Simulated Android client claims pair code.
-	clientKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
-	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &clientKey.PublicKey, clientKey)
-	clientPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
-	_, clientFP, _ := protocol.ParseCertificatePEM(clientPEM)
-
-	signedRequest := func(method, path, fpHeader string, body any, out any) {
-		t.Helper()
-		var raw []byte
-		if body != nil {
-			raw, _ = json.Marshal(body)
-		}
-		ts := strconv.FormatInt(time.Now().Unix(), 10)
-		nonce, _ := protocol.RandomToken(16)
-		sig, _ := protocol.SignRequest(clientKey, method, path, ts, nonce, raw)
-		req, _ := http.NewRequest(method, httpSrv.URL+path, bytes.NewReader(raw))
-		if fpHeader != "" {
-			req.Header.Set(protocol.HeaderClient, fpHeader)
-		}
-		req.Header.Set(protocol.HeaderTime, ts)
-		req.Header.Set(protocol.HeaderNonce, nonce)
-		req.Header.Set(protocol.HeaderSignature, sig)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("%s request failed: %v", method, err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("%s request returned %d", method, resp.StatusCode)
-		}
-		if out != nil {
-			_ = json.NewDecoder(resp.Body).Decode(out)
-		}
-	}
-
-	signedRequest("POST", "/api/v2/pair/claim", "", protocol.ClaimPairRequest{
-		PairCode:      pairResp.PairCode,
-		DeviceName:    "Test-Tablet",
-		ClientCertPEM: clientPEM,
-	}, nil)
-
-	// Verify agent sees the paired device.
-	clients, err := agent.ListClients(ctx)
-	if err != nil || len(clients) != 1 || clients[0].DeviceName != "Test-Tablet" {
-		t.Fatalf("ListClients mismatch: err=%v clients=%+v", err, clients)
-	}
-
-	// Client initiates a Relay session and streams datagrams through Host Agent automatically!
-	clientRelay, err := transport.NewRelaySession()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer clientRelay.Close()
-
-	var created protocol.CreateSessionResponse
-	sessionsPath := "/api/v2/hosts/" + pubCfg.HostID + "/sessions"
-	signedRequest("POST", sessionsPath, clientFP, protocol.CreateSessionRequest{
-		Mode:       protocol.SessionModeRelay,
-		RelayOffer: &protocol.RelayOffer{Fingerprint: clientRelay.Fingerprint(), Family: "ipv4"},
-	}, &created)
-
-	// Poll answer.
-	var status protocol.SessionStatusResponse
-	signedRequest("GET", sessionsPath+"/"+created.ID, clientFP, nil, &status)
-	if status.Status != "answered" || status.RelayAnswer == nil {
-		t.Fatalf("expected answered relay session, got %+v", status)
-	}
-
-	conn, err := clientRelay.Connect(
-		fmt.Sprintf("%s:%d", created.Relay.IPv4, created.Relay.Port),
-		created.Relay.SessionID,
-		created.Relay.Token,
-		status.RelayAnswer.Fingerprint,
-		protocol.RelayRoleClient,
-		5*time.Second,
-	)
-	if err != nil {
-		t.Fatalf("client relay connect failed: %v", err)
-	}
-	if err := transport.WaitDatagram(conn); err != nil {
-		t.Fatalf("WaitDatagram over agent relay failed: %v", err)
-	}
-
-	// Verify live telemetry sees the active tunnel!
-	snap := agent.Snapshot()
-	if !snap.ServerOnline || len(snap.ActiveTunnels) == 0 {
-		t.Fatalf("expected online agent with active tunnel, got %+v", snap)
-	}
-
-	// An abandoned, answered offer must stop its host handshake without waiting
-	// for the QUIC timeout or disturbing a working stream from the same client.
-	var abandoned protocol.CreateSessionResponse
-	signedRequest("POST", sessionsPath, clientFP, protocol.CreateSessionRequest{
-		Mode: protocol.SessionModeRelay, RelayOffer: &protocol.RelayOffer{Fingerprint: clientRelay.Fingerprint()},
-	}, &abandoned)
-	var abandonedStatus protocol.SessionStatusResponse
-	signedRequest("GET", sessionsPath+"/"+abandoned.ID, clientFP, nil, &abandonedStatus)
-	if abandonedStatus.Status != "answered" {
-		t.Fatal("host did not answer the abandoned offer")
-	}
-	signedRequest("DELETE", sessionsPath+"/"+abandoned.ID, clientFP, nil, nil)
-	signedRequest("GET", sessionsPath+"/"+abandoned.ID, clientFP, nil, &abandonedStatus)
-	if abandonedStatus.Status != "cancelled" || relSrv.Stats().ActiveSessions != 1 {
-		t.Fatal("abandoned offer did not release its relay ticket")
-	}
-	cancelDeadline := time.Now().Add(1200 * time.Millisecond)
-	for len(agent.Snapshot().ActiveTunnels) > 1 && time.Now().Before(cancelDeadline) {
+	path := filepath.Join(filepath.Dir(CredentialsPathFor(config)), "wg-audesk.conf")
+	deadline := time.Now().Add(2 * time.Second)
+	for !agent.Snapshot().WireGuard.Running && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if active := agent.Snapshot().ActiveTunnels; len(active) != 1 || active[0].SessionID != created.ID {
-		t.Fatal("abandoned handshake was not promptly removed")
+	if !agent.Snapshot().WireGuard.Running {
+		t.Fatal("sandbox worker did not render tunnel")
 	}
-	if err := transport.WaitDatagram(conn); err != nil {
-		t.Fatal("cancelling a handshake interrupted the active stream:", err)
+	settings, err := os.ReadFile(config)
+	if err != nil || strings.Contains(string(settings), "wg_private_key") || strings.Contains(string(settings), "host_token") {
+		t.Fatal("private credential in settings")
 	}
-
-	// Verify secret separation (#35): settings.json must NOT contain host_token; credentials.json holds it.
-	settingsRaw, err := os.ReadFile(settingsPath)
-	if err != nil {
+	creds, err := os.ReadFile(CredentialsPathFor(config))
+	if err != nil || !strings.Contains(string(creds), "wg_private_key") {
+		t.Fatal("private key is missing from credential file")
+	}
+	if _, err := agent.Reconnect("ipv6"); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(settingsRaw), "host_token") || strings.Contains(string(settingsRaw), agent.Config().HostToken) {
-		t.Fatal("settings.json leaked host_token")
+	rendered, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(rendered), "Endpoint = [2001:db8::2]:51820") ||
+		!strings.Contains(string(rendered), "AllowedIPs = 10.78.0.1/32") {
+		t.Fatal("reconnect did not set the scoped IPv6 route")
 	}
-	if _, err := os.Stat(CredentialsPathFor(settingsPath)); err != nil {
-		t.Fatalf("credentials.json missing: %v", err)
+	if _, err := agent.CreatePairCode(ctx, 60); err != nil {
+		t.Fatal(err)
 	}
-
-	// Server-side revocation (without calling local agent.RevokeClient!) must push revoked_clients
-	// over pending poll and terminate Host active tunnels AND Relay forwarding (#07)!
-	delReq, _ := http.NewRequest("DELETE", httpSrv.URL+"/api/v2/hosts/"+pubCfg.HostID+"/clients/"+clientFP, nil)
-	delReq.Header.Set("Authorization", "Bearer "+agent.Config().HostToken)
-	delResp, err := http.DefaultClient.Do(delReq)
-	if err != nil || delResp.StatusCode != http.StatusOK {
-		t.Fatalf("server-side revoke failed: err=%v resp=%v", err, delResp)
+	if err := agent.Unenroll(ctx, false); err != nil {
+		t.Fatal(err)
 	}
-	delResp.Body.Close()
-
-	if active := relSrv.Stats().ActiveSessions; active != 0 {
-		t.Fatalf("expected 0 active relay sessions after revoke, got %d", active)
+	if agent.Config().IsEnrolled() || len(peers.Peers()) != 0 {
+		t.Fatal("unenroll left active enrollment")
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for len(agent.Snapshot().ActiveTunnels) != 0 && time.Now().Before(deadline) {
-		time.Sleep(25 * time.Millisecond)
-	}
-	if tunnels := agent.Snapshot().ActiveTunnels; len(tunnels) != 0 {
-		t.Fatalf("expected 0 host active tunnels after server-pushed revoke, got %+v", tunnels)
-	}
-	// Verify revoked client can no longer exchange datagrams through the dead tunnel.
-	if err := transport.WaitDatagram(conn); err == nil {
-		t.Fatal("revoked client can still exchange media probes")
-	}
-	if overrideCalls.Load() != 1 {
-		t.Fatalf("serve override called %d times", overrideCalls.Load())
-	}
-	var established, ended string
-	for _, entry := range agent.Logs() {
-		if strings.Contains(entry.Message, "Session "+shortID(created.ID, 8)+" established ") {
-			established = entry.Message
-		}
-		if strings.Contains(entry.Message, "Session "+shortID(created.ID, 8)+" ended ") {
-			ended = entry.Message
-		}
-	}
-	for _, line := range []string{established, ended} {
-		if !strings.Contains(line, `path="UDP Relay (IPv4)" media="Direct AEAD" alpn=audesk-bridge-v2`) ||
-			strings.Contains(line, agent.Config().HostToken) || strings.Contains(line, created.Relay.Token) ||
-			strings.Contains(line, created.Relay.IPv4) {
-			t.Fatal("missing or unredacted session diagnostics")
-		}
-	}
-	if !strings.Contains(ended, "duration=") || !strings.Contains(ended, `outcome="cancelled"`) {
-		t.Fatal("missing teardown duration or outcome")
-	}
-	for _, counter := range []string{"outer_rx_bytes", "outer_tx_bytes", "outer_rx_packets", "outer_tx_packets"} {
-		_, value, found := strings.Cut(ended, counter+"=")
-		value, _, _ = strings.Cut(value, " ")
-		count, err := strconv.ParseInt(value, 10, 64)
-		if !found || err != nil || count <= 0 {
-			t.Fatalf("missing or empty diagnostic counter %s", counter)
+	for _, file := range []string{path, CredentialsPathFor(config)} {
+		if _, err := os.Stat(file); !os.IsNotExist(err) {
+			t.Fatal("unenroll retained secret file")
 		}
 	}
 }
 
-func TestSequentialFallbackAtHandshakeCapacityPreservesStream(t *testing.T) {
-	a := &Agent{activeTunnels: make(map[string]*managedTunnel)}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	reserve := func(id, fp string) *managedTunnel {
-		return a.reserveTunnel(ctx, &protocol.PendingSession{ID: id, ClientCertSHA256: fp})
-	}
-	stream := reserve("stream", "AA")
-	if !a.establishTunnel(stream, "ICE P2P") {
-		t.Fatal("could not establish stream")
-	}
-	defer a.finishTunnel(stream)
-	for i := 1; i < maxConnectingTunnels; i++ {
-		id := strconv.Itoa(i)
-		other := reserve(id, id)
-		if other == nil {
-			t.Fatal("established stream consumed handshake capacity")
-		}
-		defer a.finishTunnel(other)
-	}
-	for _, id := range []string{"ice", "ipv6"} {
-		probe := reserve(id, "aa")
-		if probe == nil {
-			t.Fatalf("%s rejected", id)
-		}
-		if reserve("extra", "unrelated") != nil {
-			t.Fatal("exceeded handshake limit")
-		}
-		go func() {
-			<-probe.ctx.Done()
-			if a.establishTunnel(probe, "late") {
-				t.Error("superseded handshake promoted")
+func TestUnenrollWhenRemoteEnrollmentIsMissingOrUnreachable(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		force  bool
+	}{
+		{"unauthorized", http.StatusUnauthorized, false},
+		{"not found", http.StatusNotFound, false},
+		{"force local", http.StatusServiceUnavailable, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(tc.status)
+			}))
+			defer server.Close()
+
+			path := filepath.Join(t.TempDir(), "settings.json")
+			cfg := DefaultHostConfig()
+			cfg.ServerURL, cfg.HostID = server.URL, "0123456789abcdef"
+			cfg.HostToken = strings.Repeat("a", 43)
+			if err := SaveConfig(path, cfg); err != nil {
+				t.Fatal(err)
 			}
-			a.finishTunnel(probe)
-		}()
-	}
-	v4 := reserve("ipv4", "AA")
-	if v4 == nil || !a.establishTunnel(v4, "IPv4") || stream.ctx.Err() != nil {
-		t.Fatal("fallback rejected or established stream cancelled")
-	}
-	defer a.finishTunnel(v4)
-	for i := 1; i < maxConnectingTunnels; i++ {
-		other := a.activeTunnels[strconv.Itoa(i)]
-		if other.ctx.Err() != nil {
-			t.Fatal("unrelated handshake cancelled")
-		}
-		if got := a.establishTunnel(other, "other"); got != (i <= maxEstablishedTunnels-2) {
-			t.Fatalf("unexpected promotion result %v for handshake %d", got, i)
-		}
-	}
-}
-
-func TestAcceptRelayStopsAfterBind(t *testing.T) {
-	server, err := relay.Start(0, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-	id, token, _, err := server.Allocate(time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer signal.Close()
-	a := &Agent{httpClient: signal.Client()}
-	// IPv4 ACKs the host but no client joins. Trying the malformed second
-	// target would replace the QUIC timeout with a bind/resolve failure.
-	pending := &protocol.PendingSession{Relay: &protocol.RelayTicket{
-		SessionID: id, Token: token, PeerFingerprint: strings.Repeat("ab", 32),
-		IPv4: "127.0.0.1", IPv6: "invalid::address", Port: server.Addr4().Port,
-	}}
-	_, err = a.acceptRelay(context.Background(), HostConfig{ServerURL: signal.URL}, pending)
-	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, transport.ErrRelayBindFailed) {
-		t.Fatalf("expected post-bind QUIC deadline, got %v", err)
+			agent, err := NewAgent(AgentOptions{ConfigPath: path, AllowHTTPForTest: true, SandboxMode: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer agent.Stop()
+			if !agent.Config().IsEnrolled() {
+				t.Fatal("fixture did not load an enrollment")
+			}
+			if tc.force {
+				if err := agent.Unenroll(context.Background(), false); err == nil || !agent.Config().IsEnrolled() {
+					t.Fatal("remote failure did not preserve enrollment for a retry")
+				}
+			}
+			if err := agent.Unenroll(context.Background(), tc.force); err != nil {
+				t.Fatal(err)
+			}
+			if requests.Load() != 1 || agent.Config().IsEnrolled() {
+				t.Fatal("unexpected remote requests or retained enrollment")
+			}
+			if _, err := os.Stat(CredentialsPathFor(path)); !os.IsNotExist(err) {
+				t.Fatal("unenroll retained credential file")
+			}
+		})
 	}
 }
 

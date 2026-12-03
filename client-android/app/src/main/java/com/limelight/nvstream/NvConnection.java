@@ -54,6 +54,12 @@ public class NvConnection {
 
     public NvConnection(Context appContext, ComputerDetails.AddressTuple host, int httpsPort, String uniqueId, StreamConfiguration config, LimelightCryptoProvider cryptoProvider, X509Certificate serverCert)
     {
+        this(appContext, host, httpsPort, uniqueId, config, cryptoProvider, serverCert, 0, 0);
+    }
+
+    public NvConnection(Context appContext, ComputerDetails.AddressTuple host, int httpsPort, String uniqueId,
+                        StreamConfiguration config, LimelightCryptoProvider cryptoProvider,
+                        X509Certificate serverCert, int portOffset, int apolloHttpPort) {
         this.appContext = appContext;
         this.cryptoProvider = cryptoProvider;
         this.uniqueId = uniqueId;
@@ -61,6 +67,8 @@ public class NvConnection {
         this.context = new ConnectionContext();
         this.context.serverAddress = host;
         this.context.httpsPort = httpsPort;
+        this.context.portOffset = portOffset;
+        this.context.apolloHttpPort = apolloHttpPort;
         this.context.streamConfig = config;
         this.context.serverCert = serverCert;
 
@@ -228,7 +236,7 @@ public class NvConnection {
     
     private boolean startApp() throws XmlPullParserException, IOException
     {
-        NvHTTP h = new NvHTTP(context.serverAddress, context.httpsPort, uniqueId, context.serverCert, cryptoProvider);
+        NvHTTP h = new NvHTTP(context.serverAddress, context.httpsPort, uniqueId, context.serverCert, cryptoProvider, context.portOffset);
 
         String serverInfo = h.getServerInfo(true);
         
@@ -462,6 +470,7 @@ public class NvConnection {
                     MoonBridge.setupBridge(videoDecoderRenderer, audioRenderer, connectionListener);
                     int ret = MoonBridge.startConnection(context.serverAddress.address,
                             context.serverAppVersion, context.serverGfeVersion, context.rtspSessionUrl,
+                            context.portOffset, context.apolloHttpPort,
                             context.serverCodecModeSupport,
                             context.negotiatedWidth, context.negotiatedHeight,
                             context.streamConfig.getRefreshRate(), context.streamConfig.getBitrate(),
@@ -626,7 +635,4 @@ public class NvConnection {
         }
     }
 
-    public static String findExternalAddressForMdns(String stunHostname, int stunPort) {
-        return MoonBridge.findExternalAddressIP4(stunHostname, stunPort);
-    }
 }

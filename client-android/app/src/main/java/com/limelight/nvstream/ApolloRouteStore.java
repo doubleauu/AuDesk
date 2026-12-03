@@ -7,6 +7,7 @@ import android.util.Base64;
 
 import com.limelight.LimeLog;
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 
 import org.json.JSONArray;
@@ -90,8 +91,8 @@ public final class ApolloRouteStore {
         public final String hostId;
         public final String hostName;
         public final String apolloCertSha256;
-        public final int stunPort;
-        public final int relayPort;
+        public final int apolloHttpPort;
+        public final int relayPortOffset;
         public final String relayIpv4;
         public final String relayIpv6;
         public final long pairedAt;
@@ -100,20 +101,23 @@ public final class ApolloRouteStore {
         public final boolean apolloPaired;
 
         public Profile(String serverUrl, String hostId, String hostName, String apolloCertSha256,
-                       int stunPort, int relayPort, String relayIpv4, String relayIpv6, long pairedAt) {
-            this(serverUrl, hostId, hostName, apolloCertSha256, stunPort, relayPort,
+                       int apolloHttpPort, int relayPortOffset, String relayIpv4, String relayIpv6, long pairedAt) {
+            this(serverUrl, hostId, hostName, apolloCertSha256, apolloHttpPort, relayPortOffset,
                     relayIpv4, relayIpv6, pairedAt, "", false, false);
         }
 
         public Profile(String serverUrl, String hostId, String hostName, String apolloCertSha256,
-                       int stunPort, int relayPort, String relayIpv4, String relayIpv6, long pairedAt,
+                       int apolloHttpPort, int relayPortOffset, String relayIpv4, String relayIpv6, long pairedAt,
                        String apolloUuid, boolean pendingPcAdd, boolean apolloPaired) {
             this.serverUrl = trimTrailingSlash(serverUrl);
             this.hostId = hostId == null ? "" : hostId.toLowerCase(Locale.ROOT);
             this.hostName = hostName == null ? "" : hostName.trim();
             this.apolloCertSha256 = normalizeFingerprint(apolloCertSha256);
-            this.stunPort = stunPort > 0 ? stunPort : 3478;
-            this.relayPort = relayPort > 0 ? relayPort : 3479;
+            this.apolloHttpPort = apolloHttpPort;
+            this.relayPortOffset = relayPortOffset;
+            if (!validApolloPorts(apolloHttpPort, relayPortOffset)) {
+                throw new IllegalArgumentException("Invalid Apollo relay port assignment");
+            }
             this.relayIpv4 = relayIpv4 == null ? "" : relayIpv4.trim();
             this.relayIpv6 = relayIpv6 == null ? "" : relayIpv6.trim();
             this.pairedAt = pairedAt;
@@ -125,43 +129,29 @@ public final class ApolloRouteStore {
         public Profile withHostName(String name) {
             String next = name == null ? "" : name.trim();
             if (next.isEmpty() || next.equals(hostName)) return this;
-            return new Profile(serverUrl, hostId, next, apolloCertSha256, stunPort, relayPort,
+            return new Profile(serverUrl, hostId, next, apolloCertSha256, apolloHttpPort, relayPortOffset,
                     relayIpv4, relayIpv6, pairedAt, apolloUuid, pendingPcAdd, apolloPaired);
         }
 
-        public Profile withEndpoints(int nextStun, int nextRelay, String nextV4, String nextV6) {
+        public Profile withEndpoints(int nextHttp, int nextOffset, String nextV4, String nextV6) {
             return new Profile(serverUrl, hostId, hostName, apolloCertSha256,
-                    nextStun, nextRelay, nextV4, nextV6, pairedAt, apolloUuid, pendingPcAdd, apolloPaired);
+                    nextHttp, nextOffset, nextV4, nextV6, pairedAt, apolloUuid, pendingPcAdd, apolloPaired);
         }
 
         public Profile withLifecycle(String nextUuid, boolean nextPendingAdd, boolean nextApolloPaired) {
             String uuidVal = (nextUuid != null && !nextUuid.trim().isEmpty()) ? nextUuid.trim() : this.apolloUuid;
             return new Profile(serverUrl, hostId, hostName, apolloCertSha256,
-                    stunPort, relayPort, relayIpv4, relayIpv6, pairedAt, uuidVal, nextPendingAdd, nextApolloPaired);
+                    apolloHttpPort, relayPortOffset, relayIpv4, relayIpv6, pairedAt, uuidVal, nextPendingAdd, nextApolloPaired);
         }
 
-        public String getStunUrl() {
-            HttpUrl url = HttpUrl.parse(serverUrl);
-            if (url == null) return "";
-            String host = url.host();
-            return "stun:" + (host.contains(":") ? "[" + host + "]" : host) + ":" + stunPort;
+        public ComputerDetails.AddressTuple getRelayAddress(boolean ipv6) {
+            String address = ipv6 ? relayIpv6 : relayIpv4;
+            return address.isEmpty() ? null :
+                    new ComputerDetails.AddressTuple(address, apolloHttpPort + relayPortOffset);
         }
 
-        public boolean hasRelay(boolean ipv6) {
-            return getRelayTarget(ipv6) != null;
-        }
-
-        public String getRelayTarget(boolean ipv6) {
-            if (ipv6) {
-                if (relayIpv6.isEmpty()) return null;
-                return formatHostPort(relayIpv6, relayPort);
-            }
-            if (!relayIpv4.isEmpty()) {
-                return formatHostPort(relayIpv4, relayPort);
-            }
-            HttpUrl url = HttpUrl.parse(serverUrl);
-            if (url == null || url.host().contains(":")) return null;
-            return formatHostPort(url.host(), relayPort);
+        public int getRelayPortOffset() {
+            return relayPortOffset;
         }
 
         public JSONObject toJson() throws Exception {
@@ -170,8 +160,8 @@ public final class ApolloRouteStore {
             o.put("host_id", hostId);
             o.put("host_name", hostName);
             o.put("apollo_cert_sha256", apolloCertSha256);
-            o.put("stun_port", stunPort);
-            o.put("relay_port", relayPort);
+            o.put("apollo_http_port", apolloHttpPort);
+            o.put("relay_port_offset", relayPortOffset);
             o.put("relay_ipv4", relayIpv4);
             o.put("relay_ipv6", relayIpv6);
             o.put("paired_at", pairedAt);
@@ -196,15 +186,19 @@ public final class ApolloRouteStore {
             boolean pendingAdd = o.has("pending_pc_add")
                     ? o.optBoolean("pending_pc_add", defaultPending)
                     : defaultPending;
+            boolean nativeRelay = o.has("relay_port_offset");
+            int httpPort = o.optInt("apollo_http_port", NvHTTP.DEFAULT_HTTP_PORT);
+            int offset = o.optInt("relay_port_offset", 0);
+            if (!validApolloPorts(httpPort, offset)) return null;
             return new Profile(
                     serverUrl,
                     hostId,
                     o.optString("host_name", ""),
                     cert,
-                    o.optInt("stun_port", 3478),
-                    o.optInt("relay_port", 3479),
-                    o.optString("relay_ipv4", ""),
-                    o.optString("relay_ipv6", ""),
+                    httpPort,
+                    offset,
+                    nativeRelay ? o.optString("relay_ipv4", "") : "",
+                    nativeRelay ? o.optString("relay_ipv6", "") : "",
                     o.optLong("paired_at", 0L),
                     uuid,
                     pendingAdd,
@@ -422,25 +416,33 @@ public final class ApolloRouteStore {
         }
     }
 
-    public static void updateRelayEndpoints(String certSha256, int stunPort, int relayPort,
-                                            String relayIpv4, String relayIpv6) {
-        String clean = normalizeFingerprint(certSha256);
-        if (clean == null) return;
+    static boolean validApolloPorts(int httpPort, int offset) {
+        if (httpPort < 6 || httpPort > 64979 || offset < 0 || offset % 100 != 0 ||
+                (long) httpPort + offset + 21 > 65000) return false;
+        for (int delta : new int[]{-5, 0, 21, 9, 10, 11}) {
+            if (httpPort + delta == 47990 || httpPort + offset + delta == 47990 ||
+                    offset + delta == 1) return false;
+        }
+        return true;
+    }
+
+    static Profile updateRelayEndpoints(Profile profile, JSONObject response) {
         synchronized (LOCK) {
             Map<String, Profile> map = loadLocked();
-            Profile cur = map.get(clean);
-            if (cur == null) return;
-            int nextStun = stunPort > 0 ? stunPort : cur.stunPort;
-            int nextRelay = relayPort > 0 ? relayPort : cur.relayPort;
-            // Non-null strings (including "") authoritatively replace cached relay IPs so withdrawn IPv6/IPv4 addresses are cleared (#28).
-            String nextV4 = relayIpv4 != null ? relayIpv4.trim() : cur.relayIpv4;
-            String nextV6 = relayIpv6 != null ? relayIpv6.trim() : cur.relayIpv6;
-            if (nextStun == cur.stunPort && nextRelay == cur.relayPort &&
-                    nextV4.equals(cur.relayIpv4) && nextV6.equals(cur.relayIpv6)) {
-                return;
-            }
-            map.put(clean, cur.withEndpoints(nextStun, nextRelay, nextV4, nextV6));
+            Profile current = map.get(profile.apolloCertSha256);
+            if (current == null || !current.hostId.equals(profile.hostId) ||
+                    !current.serverUrl.equals(profile.serverUrl)) return profile;
+            int port = response.optInt("apollo_http_port", current.apolloHttpPort);
+            int offset = response.optInt("relay_port_offset", current.relayPortOffset);
+            if (!validApolloPorts(port, offset)) return current;
+            String v4 = response.has("relay_port_offset") ? response.optString("relay_ipv4", "") : current.relayIpv4;
+            String v6 = response.has("relay_port_offset") ? response.optString("relay_ipv6", "") : current.relayIpv6;
+            if (port == current.apolloHttpPort && offset == current.relayPortOffset &&
+                    v4.equals(current.relayIpv4) && v6.equals(current.relayIpv6)) return current;
+            Profile updated = current.withEndpoints(port, offset, v4, v6);
+            map.put(current.apolloCertSha256, updated);
             persistLocked(map);
+            return updated;
         }
     }
 
@@ -561,8 +563,8 @@ public final class ApolloRouteStore {
                     hostId,
                     hostName,
                     serverCert,
-                    resp.optInt("stun_port", 3478),
-                    resp.optInt("relay_port", 3479),
+                    resp.optInt("apollo_http_port", NvHTTP.DEFAULT_HTTP_PORT),
+                    resp.optInt("relay_port_offset", 0),
                     resp.optString("relay_ipv4", ""),
                     resp.optString("relay_ipv6", ""),
                     System.currentTimeMillis() / 1000L,

@@ -9,9 +9,7 @@ import (
 )
 
 const (
-	Version           = "0.1.0"
-	DefaultSTUNPort   = 3478
-	DefaultRelayPort  = 3479
+	Version           = "0.2.0"
 	DefaultProbePort  = 49017
 	MaxHostNameLen    = 64
 	MaxDeviceNameLen  = 64
@@ -25,30 +23,41 @@ var (
 )
 
 type HealthResponse struct {
-	Status    string `json:"status"`
-	Version   string `json:"version"`
-	Revision  string `json:"revision"`
-	STUNPort  int    `json:"stun_port"`
-	RelayPort int    `json:"relay_port"`
+	WGPort      int    `json:"wg_port"`
+	WGInterface string `json:"wg_interface"`
+	Status      string `json:"status"`
+	Version     string `json:"version"`
+	Revision    string `json:"revision"`
 }
 
 type EnrollHostRequest struct {
+	WGPublicKey      string `json:"wg_public_key,omitempty"`
+	ApolloHTTPPort   int    `json:"apollo_http_port,omitempty"`
 	Name             string `json:"name"`
 	ApolloCertSHA256 string `json:"apollo_cert_sha256"`
 }
 
 type RotateHostRequest struct {
+	WGPublicKey      string `json:"wg_public_key,omitempty"`
+	ApolloHTTPPort   int    `json:"apollo_http_port,omitempty"`
 	Name             string `json:"name,omitempty"`
 	ApolloCertSHA256 string `json:"apollo_cert_sha256,omitempty"`
 }
 
 type EnrollHostResponse struct {
-	HostID    string `json:"host_id"`
-	HostToken string `json:"host_token"`
-	STUNPort  int    `json:"stun_port"`
-	RelayPort int    `json:"relay_port"`
-	RelayIPv4 string `json:"relay_ipv4,omitempty"`
-	RelayIPv6 string `json:"relay_ipv6,omitempty"`
+	WGServerPublicKey string `json:"wg_server_public_key"`
+	WGEndpointIPv4    string `json:"wg_endpoint_ipv4"`
+	WGEndpointIPv6    string `json:"wg_endpoint_ipv6"`
+	WGAssignedIP      string `json:"wg_assigned_ip"`
+	WGServerIP        string `json:"wg_server_ip"`
+	WGSubnetCIDR      string `json:"wg_subnet_cidr"`
+	WGMTU             int    `json:"wg_mtu"`
+	RelayPortOffset   int    `json:"relay_port_offset"`
+	ApolloHTTPPort    int    `json:"apollo_http_port"`
+	HostID            string `json:"host_id"`
+	HostToken         string `json:"host_token"`
+	RelayIPv4         string `json:"relay_ipv4,omitempty"`
+	RelayIPv6         string `json:"relay_ipv6,omitempty"`
 }
 
 type CreatePairCodeRequest struct {
@@ -68,12 +77,12 @@ type ClaimPairRequest struct {
 }
 
 type ClaimPairResponse struct {
+	RelayPortOffset  int    `json:"relay_port_offset"`
+	ApolloHTTPPort   int    `json:"apollo_http_port"`
 	HostID           string `json:"host_id"`
 	HostName         string `json:"host_name"`
 	ApolloCertSHA256 string `json:"apollo_cert_sha256"`
 	ClientCertSHA256 string `json:"client_cert_sha256"`
-	STUNPort         int    `json:"stun_port"`
-	RelayPort        int    `json:"relay_port"`
 	RelayIPv4        string `json:"relay_ipv4,omitempty"`
 	RelayIPv6        string `json:"relay_ipv6,omitempty"`
 }
@@ -99,90 +108,18 @@ type LanRoutePublish struct {
 }
 
 type LanRouteResponse struct {
-	Available bool   `json:"available"`
-	IPv4      string `json:"ipv4,omitempty"`
-	Prefix    int    `json:"prefix,omitempty"`
-	UDPPort   int    `json:"udp_port,omitempty"`
-	ProbeKey  string `json:"probe_key,omitempty"`
-	IPv6      string `json:"ipv6,omitempty"`
-	ExpiresIn int    `json:"expires_in,omitempty"`
-	STUNPort  int    `json:"stun_port"`
-	RelayPort int    `json:"relay_port"`
-	RelayIPv4 string `json:"relay_ipv4,omitempty"`
-	RelayIPv6 string `json:"relay_ipv6,omitempty"`
-}
-
-type ICEDescription struct {
-	Username    string   `json:"username"`
-	Password    string   `json:"password"`
-	Candidates  []string `json:"candidates"`
-	Fingerprint string   `json:"fingerprint"`
-}
-
-type RelayOffer struct {
-	Fingerprint string `json:"fingerprint"`
-	Family      string `json:"family,omitempty"` // "ipv6", "ipv4", or "any"
-}
-
-type RelayAnswer struct {
-	Fingerprint string `json:"fingerprint"`
-}
-
-type RelayTicket struct {
-	SessionID       string `json:"session_id"`
-	Token           string `json:"token"`
-	Port            int    `json:"port"`
+	HostName        string `json:"host_name"`
+	RelayPortOffset int    `json:"relay_port_offset"`
+	ApolloHTTPPort  int    `json:"apollo_http_port"`
+	Available       bool   `json:"available"`
 	IPv4            string `json:"ipv4,omitempty"`
+	Prefix          int    `json:"prefix,omitempty"`
+	UDPPort         int    `json:"udp_port,omitempty"`
+	ProbeKey        string `json:"probe_key,omitempty"`
 	IPv6            string `json:"ipv6,omitempty"`
-	PeerFingerprint string `json:"peer_fingerprint,omitempty"`
-}
-
-const (
-	SessionModeICE   = "ice"
-	SessionModeRelay = "relay"
-)
-
-type CreateSessionRequest struct {
-	Mode       string          `json:"mode"`
-	ICEOffer   *ICEDescription `json:"ice_offer,omitempty"`
-	RelayOffer *RelayOffer     `json:"relay_offer,omitempty"`
-}
-
-type CreateSessionResponse struct {
-	ID    string       `json:"id"`
-	Mode  string       `json:"mode"`
-	Relay *RelayTicket `json:"relay,omitempty"`
-}
-
-type PendingSession struct {
-	ID               string          `json:"id"`
-	Mode             string          `json:"mode"`
-	ClientCertSHA256 string          `json:"client_cert_sha256"`
-	ICEOffer         *ICEDescription `json:"ice_offer,omitempty"`
-	Relay            *RelayTicket    `json:"relay,omitempty"`
-}
-
-type PendingSessionResponse struct {
-	Pending           *PendingSession `json:"pending"`
-	RevokedClients    []string        `json:"revoked_clients,omitempty"`
-	CancelledSessions []string        `json:"cancelled_sessions,omitempty"`
-	RevokedSeq        uint64          `json:"revoked_seq,omitempty"` // Acknowledges both event types.
-}
-
-type SessionRejectRequest struct {
-	Reason string `json:"reason"` // "busy", "cancelled"
-}
-
-type SessionAnswerRequest struct {
-	ICEAnswer   *ICEDescription `json:"ice_answer,omitempty"`
-	RelayAnswer *RelayAnswer    `json:"relay_answer,omitempty"`
-}
-
-type SessionStatusResponse struct {
-	Status      string          `json:"status"` // "pending", "answered", "busy", "cancelled", "expired"
-	Mode        string          `json:"mode,omitempty"`
-	ICEAnswer   *ICEDescription `json:"ice_answer,omitempty"`
-	RelayAnswer *RelayAnswer    `json:"relay_answer,omitempty"`
+	ExpiresIn       int    `json:"expires_in,omitempty"`
+	RelayIPv4       string `json:"relay_ipv4,omitempty"`
+	RelayIPv6       string `json:"relay_ipv6,omitempty"`
 }
 
 type PairURI struct {
@@ -302,4 +239,9 @@ func SanitizeLabel(s string, maxLen int) (string, error) {
 		}
 	}
 	return s, nil
+}
+
+type HostStatusResponse struct {
+	WGLatestHandshake int64 `json:"wg_latest_handshake"`
+	WGConnected       bool  `json:"wg_connected"`
 }

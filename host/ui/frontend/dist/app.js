@@ -7,6 +7,8 @@
   let appliedCfgVersion = -1;
   let settingsDirty = false;
   let enrollDirty = false;
+  let enrollmentBusy = false;
+  let enrollmentEpoch = 0;
 
   const $ = (id) => document.getElementById(id);
 
@@ -48,8 +50,10 @@
 
   async function refreshDashboard() {
     if (!api()) return;
+    const epoch = enrollmentEpoch;
     try {
       const dash = await api().GetDashboard();
+      if (epoch !== enrollmentEpoch) return;
       currentDash = dash;
       renderDashboard(dash);
     } catch (e) {
@@ -115,7 +119,7 @@
     }
     $('valServerURL').textContent = cfg.server_url || '未接入';
     $('valHostID').textContent = cfg.host_id || '--';
-    $('valServerPorts').textContent = cfg.enrolled ? `STUN ${cfg.stun_port} / Relay ${cfg.relay_port}` : '--';
+    $('valServerPorts').textContent = cfg.wg_assigned_ip ? "WireGuard + GOST" : "--";
     $('valServerRTT').textContent = agent.server_rtt_ms ? `${agent.server_rtt_ms} ms` : '--';
 
     // LAN Card
@@ -125,34 +129,27 @@
     $('valLANPort').textContent = lan.udp_port ? `UDP ${lan.udp_port}` : '--';
     $('valLANPublished').textContent = lan.last_published ? fmtTime(lan.last_published) : (lan.last_error || '--');
 
-    // Tunnels Card
-    const tunnels = agent.active_tunnels || [];
-    setBadge('badgeTunnels', `${tunnels.length} 活跃`, tunnels.length > 0 ? 'ok' : '');
-    const tBox = $('tunnelsList');
-    tBox.textContent = '';
-    if (tunnels.length === 0) {
-      tBox.className = 'empty-state';
-      tBox.textContent = '当前无活跃 ICE / 中继会话';
-    } else {
-      tBox.className = '';
-      tunnels.forEach((t) => {
-        const row = document.createElement('div');
-        row.className = 'tunnel-row';
-        const left = document.createElement('div');
-        const title = document.createElement('strong');
-        title.textContent = `${t.mode.toUpperCase()} · ${t.client_cert_prefix}`;
-        const sub = document.createElement('div');
-        sub.className = 'muted small';
-        sub.textContent = t.path;
-        left.append(title, sub);
-        const right = document.createElement('span');
-        right.className = 'badge ok';
-        right.textContent = fmtTime(t.started_at);
-        row.append(left, right);
-        tBox.appendChild(row);
-      });
-    }
-    $('valLastRoute').textContent = agent.last_route_label || '--';
+    const wg = agent.wireguard || {};
+    setBadge('badgeWG', wg.connected ? '已握手' : wg.running ? '等待握手' : '未运行',
+      wg.connected ? 'ok' : 'warn');
+    $('valWGIP').textContent = cfg.wg_assigned_ip || '--';
+    $('valWGEndpoint').textContent = wg.endpoint || '--';
+    $('valWGHandshake').textContent = wg.last_handshake
+      ? Math.max(0, Math.floor(Date.now() / 1000) - wg.last_handshake) + ' 秒前' : '--';
+    $('valWGTraffic').textContent = wg.running
+      ? `${formatBytes(wg.rx_bytes)} / ${formatBytes(wg.tx_bytes)}` : '--';
+    $('valRelayV6').textContent = cfg.relay_ipv6 || '--';
+    $('valRelayV4').textContent = cfg.relay_ipv4 || '--';
+    $('valRelayOffset').textContent = cfg.wg_assigned_ip ? '+' + cfg.relay_port_offset : '--';
+    $('valWGError').textContent = wg.error || '';
+    $('btnWGReconnect').disabled = !dash.service_connected || !cfg.wg_assigned_ip || wgBusy;
+    $('btnUnenroll').disabled = !dash.service_connected || !cfg.enrolled || enrollmentBusy;
+    $('btnEnroll').disabled = !dash.service_connected || enrollmentBusy;
+    $('btnGenQR').disabled = !dash.service_connected || !cfg.enrolled || enrollmentBusy;
+    $('inEnrollToken').required = !cfg.enrolled;
+    const family = $('selWGFamily');
+    family.options[1].disabled = !cfg.wg_endpoint_ipv6;
+    family.options[2].disabled = !cfg.wg_endpoint_ipv4;
 
     // Dynamically sync WLAN dropdown options (both additions and removals, #40)
     const sel = $('selWlanAlias');
@@ -176,7 +173,12 @@
 
     // Refresh forms whenever backend config_version advances and user is not actively editing (#40)
     const cfgVer = dash.service_connected ? (agent.config_version || 1) : 0;
+    if (!enrollDirty) {
+      $('inApolloHTTPPort').value = apollo.http_port || cfg.apollo_http_port || 47989;
+      if (!cfg.apollo_cert_sha256 && apollo.cert_sha256) $('inApolloCert').value = apollo.cert_sha256;
+    }
     if (cfgVer !== appliedCfgVersion) {
+      family.value = cfg.wg_endpoint_family || 'auto';
       if (!enrollDirty) {
         if (cfg.server_url) $('inServerURL').value = cfg.server_url;
         if (cfg.host_name) $('inHostName').value = cfg.host_name;
@@ -198,8 +200,10 @@
       return;
     }
     const wrap = $('clientsList');
+    const epoch = enrollmentEpoch;
     try {
       const clients = (await api().ListClients()) || [];
+      if (epoch !== enrollmentEpoch) return;
       wrap.textContent = '';
       if (clients.length === 0) {
         const empty = document.createElement('div');
@@ -224,10 +228,10 @@
         revokeBtn.className = 'btn danger small';
         revokeBtn.textContent = '撤销授权';
         revokeBtn.addEventListener('click', async () => {
-          if (!confirm(`确定撤销设备「${c.device_name}」的 AuDesk 访问权限？\n\n此操作将立即断开该设备的活跃 ICE / 中继隧道；若该设备曾直接配对本机 Apollo 局域网，请同步在 Apollo Web 管理台移除。`)) return;
+          if (!confirm(`确定撤销设备「${c.device_name}」的 AuDesk 访问权限？\n\n此操作只撤销 AuDesk 控制面的设备授权。GOST 中转不校验客户端证书。要切断该设备的远程中转和局域网访问，请同时在 Apollo Web 管理台移除其配对。`)) return;
           try {
             await api().RevokeClient(c.client_cert_sha256);
-            showToast('已撤销该设备授权并断开其活跃隧道');
+            showToast('已撤销 AuDesk 授权。请在 Apollo Web 管理台移除该设备配对。');
             refreshClients();
           } catch (e) {
             showToast('撤销失败: ' + e, true);
@@ -237,7 +241,7 @@
         wrap.appendChild(row);
       });
     } catch (e) {
-      wrap.textContent = '获取设备列表失败: ' + e;
+      if (epoch === enrollmentEpoch) wrap.textContent = '获取设备列表失败: ' + e;
     }
   }
 
@@ -296,7 +300,64 @@
   $('btnOpenApolloWeb').addEventListener('click', openWeb);
   $('btnOpenApolloWeb2').addEventListener('click', openWeb);
 
-  ['inServerURL', 'inEnrollToken', 'inHostName', 'inApolloCert'].forEach((id) => {
+  let wgBusy = false;
+  function formatBytes(bytes = 0) {
+    if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(2) + ' GiB';
+    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MiB';
+    if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KiB';
+    return bytes + ' B';
+  }
+  $('btnWGReconnect').addEventListener('click', async () => {
+    wgBusy = true;
+    $('btnWGReconnect').disabled = true;
+    try {
+      await api().ReconnectWireGuard($('selWGFamily').value);
+    } catch (err) {
+      showToast(String(err), true);
+    } finally {
+      wgBusy = false;
+      await refreshDashboard();
+    }
+  });
+  function setEnrollmentBusy(busy) {
+    enrollmentBusy = busy;
+    if (currentDash) renderDashboard(currentDash);
+  }
+
+  $('btnUnenroll').addEventListener('click', async () => {
+    if (enrollmentBusy || !window.confirm('注销此主机将关闭其中转入口，并清除 VPS 配对记录。继续？')) return;
+    setEnrollmentBusy(true);
+    try {
+      try {
+        await api().UnenrollHost(false);
+      } catch (err) {
+        if (!window.confirm(`注销失败（${err}）。要强制本地解绑吗？这会删除本机凭据和隧道配置，VPS 可能仍保留原注册与配对记录。`)) return;
+        await api().UnenrollHost(true);
+      }
+      enrollmentEpoch++;
+      enrollDirty = false;
+      appliedCfgVersion = -1;
+      $('inEnrollToken').value = '';
+      $('inApolloCert').value = '';
+      $('clientsList').textContent = '';
+      clearInterval(qrTimer);
+      qrTimer = null;
+      $('qrImage').removeAttribute('src');
+      $('qrImage').classList.add('hidden');
+      $('qrPlaceholder').classList.remove('hidden');
+      $('qrUriText').value = '';
+      $('qrCountdown').textContent = '';
+      $('qrMeta').classList.add('hidden');
+      showToast('已解除本机注册');
+    } catch (err) {
+      showToast(String(err), true);
+    } finally {
+      await refreshDashboard();
+      setEnrollmentBusy(false);
+    }
+  });
+
+  ['inServerURL', 'inEnrollToken', 'inHostName', 'inApolloCert', 'inApolloHTTPPort'].forEach((id) => {
     $(id).addEventListener('input', () => { enrollDirty = true; });
   });
   ['chkSmallCursor', 'chkAutoLock', 'inAutoLockDelay', 'selWlanAlias'].forEach((id) => {
@@ -305,12 +366,15 @@
 
   $('enrollForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
+    if (enrollmentBusy) return;
+    setEnrollmentBusy(true);
     try {
       await api().EnrollHost(
         $('inServerURL').value,
         $('inEnrollToken').value,
         $('inHostName').value,
-        $('inApolloCert').value
+        $('inApolloCert').value,
+        Number($('inApolloHTTPPort').value)
       );
       $('inEnrollToken').value = '';
       enrollDirty = false;
@@ -319,12 +383,16 @@
       await refreshClients();
     } catch (e) {
       showToast('注册失败: ' + e, true);
+    } finally {
+      setEnrollmentBusy(false);
     }
   });
 
   $('btnGenQR').addEventListener('click', async () => {
+    const epoch = enrollmentEpoch;
     try {
       const res = await api().GeneratePairQR(300);
+      if (epoch !== enrollmentEpoch) return;
       $('qrPlaceholder').classList.add('hidden');
       $('qrImage').src = res.qr_data_url;
       $('qrImage').classList.remove('hidden');

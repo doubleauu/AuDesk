@@ -532,6 +532,10 @@ typedef struct _SERVER_INFORMATION {
 
     // Specifies the 'ServerCodecModeSupport' from the /serverinfo response.
     int serverCodecModeSupport;
+
+    // Public forwarding socket offset. Keep the RTSP request URL's logical port.
+    int portOffset;
+    int apolloHttpPort;
 } SERVER_INFORMATION, *PSERVER_INFORMATION;
 
 // Use this function to zero the server information when allocated on the stack or heap
@@ -839,11 +843,6 @@ int LiSendHighResHScrollEvent(short scrollAmount);
 // This function returns a time in milliseconds with an implementation-defined epoch.
 uint64_t LiGetMillis(void);
 
-// This is a simplistic STUN function that can assist clients in getting the WAN address
-// for machines they find using mDNS over IPv4. This can be used to pre-populate the external
-// address for streaming after GFE stopped sending it a while back. wanAddr is returned in
-// network byte order.
-int LiFindExternalAddressIP4(const char* stunServer, unsigned short stunPort, unsigned int* wanAddr);
 
 // Returns the number of queued video frames ready for delivery. Only relevant
 // if CAPABILITY_DIRECT_SUBMIT is not set for the video renderer.

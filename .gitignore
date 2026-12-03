@@ -25,6 +25,8 @@ config.json
 credentials.json
 secrets/credentials.json
 **/secrets/credentials.json
+wg-audesk.conf
+**/secrets/wg-audesk.conf
 
 # Frontend & IDE
 node_modules/

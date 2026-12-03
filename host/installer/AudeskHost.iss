@@ -36,6 +36,14 @@ Name: "configurehooks"; Description: "配置 Apollo 自动小光标与断开自�
 Source: "..\..\dist\audesk-host-service.exe"; DestDir: "{tmp}\audesk-stage"; Flags: ignoreversion deleteafterinstall
 Source: "..\..\dist\audesk-hook.exe"; DestDir: "{tmp}\audesk-stage"; Flags: ignoreversion deleteafterinstall
 Source: "..\..\dist\audesk-host-ui.exe"; DestDir: "{tmp}\audesk-stage"; Flags: ignoreversion deleteafterinstall
+#if FileExists("..\..\dist\wireguard\wireguard.exe") && FileExists("..\..\dist\wireguard\wg.exe")
+Source: "..\..\dist\wireguard\wireguard.exe"; DestDir: "{tmp}\audesk-stage\wireguard"; Flags: ignoreversion deleteafterinstall
+Source: "..\..\dist\wireguard\wg.exe"; DestDir: "{tmp}\audesk-stage\wireguard"; Flags: ignoreversion deleteafterinstall
+#else
+#ifndef AllowUnbundledWireGuard
+#error "Missing dist\wireguard binaries. Run Stage-WireGuard.ps1 first or define AllowUnbundledWireGuard."
+#endif
+#endif
 Source: "Uninstall-AuDeskHost.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "Install-AuDeskHost.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion; AfterInstall: RunAuDeskHostInstaller
 ; Uncomment when bundling official Apollo stable runtime:
@@ -46,7 +54,7 @@ Name: "{group}\AuDesk Host 控制中心"; Filename: "{app}\audesk-host-ui.exe"
 Name: "{autodesktop}\AuDesk Host 控制中心"; Filename: "{app}\audesk-host-ui.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\audesk-host-ui.exe"; Description: "启动 AuDesk Host 控制中心"; Flags: nowait postinstall skipifsilent; Check: DidHostInstallSucceed
+Filename: "{app}\audesk-host-ui.exe"; Description: "启动 AuDesk Host 控制中心"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: DidHostInstallSucceed
 
 [UninstallRun]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\Uninstall-AuDeskHost.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated; RunOnceId: "AuDeskHostUninstall"
@@ -73,6 +81,8 @@ begin
   AppDir := ExpandConstant('{app}');
 
   Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ScriptPath + '" -BinariesDir "' + StageDir + '" -InstallDir "' + AppDir + '"';
+  if FileExists(StageDir + '\wireguard\wireguard.exe') then
+    Params := Params + ' -WireGuardBundleDir "' + StageDir + '\wireguard"';
   if WizardIsTaskSelected('configurehooks') then
     Params := Params + ' -ConfigureApolloHooks';
 

@@ -11,7 +11,7 @@ import com.limelight.computers.ComputerManagerListener;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.grid.PcGridAdapter;
 import com.limelight.nvstream.ApolloRouteStore;
-import com.limelight.nvstream.AuDeskBridgeManager;
+import com.limelight.nvstream.ApolloRouteSelector;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.NvApp;
@@ -556,9 +556,7 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
     private void doPair(final ComputerDetails computer, String otp, String passphrase) {
         final ApolloRouteStore.Profile auDeskProfile = ApolloRouteStore.findForComputer(computer);
         final ComputerDetails.AddressTuple directAddress = computer.activeAddress;
-        final boolean hasDirectAddress = directAddress != null &&
-                !computer.viaAuDeskBridge &&
-                !AuDeskBridgeManager.isLoopbackAddress(directAddress);
+        final boolean hasDirectAddress = directAddress != null;
         if (auDeskProfile == null && (computer.state == ComputerDetails.State.OFFLINE || !hasDirectAddress)) {
             Toast.makeText(PcView.this, getResources().getString(R.string.pair_pc_offline), Toast.LENGTH_SHORT).show();
             return;
@@ -573,7 +571,6 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
             @Override
             public void run() {
                 NvHTTP httpConn = null;
-                AuDeskBridgeManager.Lease lease = null;
                 String message;
                 boolean success = false;
                 try {
@@ -581,39 +578,22 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
                     stopComputerUpdates(true);
 
                     LimelightCryptoProvider crypto = PlatformBinding.getCryptoProvider(PcView.this);
-                    ComputerDetails.AddressTuple pairAddress = null;
+                    String uniqueId = managerBinder.getUniqueId();
+                    ComputerDetails.AddressTuple pairAddress = directAddress;
                     int pairHttpsPort = computer.httpsPort;
-
-                    if (hasDirectAddress) {
-                        try {
-                            NvHTTP directConn = new NvHTTP(directAddress, pairHttpsPort,
-                                    managerBinder.getUniqueId(), computer.serverCert, crypto);
-                            directConn.getPairState(); // Probe direct reachability before committing to it.
-                            httpConn = directConn;
-                            pairAddress = directAddress;
-                        } catch (IOException directErr) {
-                            if (auDeskProfile == null) {
-                                throw directErr;
-                            }
-                            LimeLog.info("Direct pairing unreachable, opening AuDesk tunnel: " + directErr.getMessage());
+                    boolean relay = false;
+                    if (auDeskProfile == null) {
+                        httpConn = new NvHTTP(pairAddress, pairHttpsPort, uniqueId, computer.serverCert, crypto);
+                    } else {
+                        ApolloRouteSelector.Selection route = ApolloRouteSelector.selectControl(
+                                auDeskProfile, crypto, null, uniqueId, computer.uuid);
+                        if (route == null) {
+                            throw new IOException(getString(R.string.pair_pc_offline));
                         }
-                    }
-
-                    if (httpConn == null) {
-                        if (auDeskProfile == null) {
-                            throw new IOException("No active address for " + computer.name);
-                        }
-                        // Acquire and HOLD an INTERACTIVE AuDesk lease across the entire PIN pairing flow (#01)!
-                        lease = AuDeskBridgeManager.acquire(
-                                auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, false, null,
-                                hasDirectAddress ? directAddress : null);
-                        if (lease == null) {
-                            throw new IOException(getResources().getString(R.string.audesk_pair_tunnel_failed));
-                        }
-                        pairAddress = lease.address;
-                        pairHttpsPort = lease.httpsPort;
-                        httpConn = new NvHTTP(pairAddress, pairHttpsPort,
-                                managerBinder.getUniqueId(), computer.serverCert, crypto);
+                        pairAddress = route.address;
+                        pairHttpsPort = route.httpsPort;
+                        relay = route.step != ApolloRouteSelector.RouteStep.DIRECT;
+                        httpConn = route.openHttp(uniqueId, computer.serverCert, crypto);
                     }
 
                     boolean pinnedCertMatches = false;
@@ -630,8 +610,10 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
                         }
                     }
 
-                    // Never trust plaintext HTTP PairStatus=1 shortcut unless host cert is already pinned & matches QR (#12)!
-                    if (pinnedCertMatches && httpConn.getPairState() == PairState.PAIRED) {
+                    boolean alreadyPaired = pinnedCertMatches && (auDeskProfile == null
+                            ? httpConn.getComputerDetails(true).httpsServerInfoSynced
+                            : httpConn.getPollingRouteDetails().httpsServerInfoSynced);
+                    if (alreadyPaired) {
                         // Don't display any toast, but open the app list
                         message = null;
                         success = true;
@@ -656,8 +638,10 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
                                             getResources().getString(R.string.pair_otp_pairing_help), false);
                         }
 
+                        // Pair over HTTP, then verify the certificate before the HTTPS challenge.
+                        httpConn = new NvHTTP(pairAddress, pairHttpsPort, uniqueId, null, crypto, httpConn.getPortOffset());
                         PairingManager pm = httpConn.getPairingManager();
-                        // Enforce QR host certificate SHA-256 pinning during first-time Apollo pairing (#12)!
+                        // Enforce the QR certificate fingerprint during Apollo pairing.
                         if (auDeskProfile != null) {
                             pm.setExpectedCertSha256(auDeskProfile.apolloCertSha256);
                         }
@@ -681,10 +665,9 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
                             message = getResources().getString(R.string.pair_already_in_progress);
                         }
                         else if (pairState == PairState.PAIRED) {
-                            boolean usedBridge = lease != null && lease.isBridged();
                             java.security.cert.X509Certificate pairedCert = pm.getPairedCert();
                             boolean committed = managerBinder.commitPairedComputer(computer.uuid, pairedCert,
-                                    httpConn, pairAddress, pairHttpsPort, usedBridge);
+                                    httpConn, pairAddress, pairHttpsPort, relay);
                             if (!committed) {
                                 message = getResources().getString(R.string.pair_fail);
                             } else {
@@ -704,10 +687,6 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
                 } catch (XmlPullParserException | IOException e) {
                     e.printStackTrace();
                     message = e.getMessage();
-                } finally {
-                    if (lease != null) {
-                        lease.close();
-                    }
                 }
 
                 Dialog.closeDialogs();
@@ -817,9 +796,7 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
     private void doUnpair(final ComputerDetails computer) {
         final ApolloRouteStore.Profile auDeskProfile = ApolloRouteStore.findForComputer(computer);
         final ComputerDetails.AddressTuple directAddress = computer.activeAddress;
-        final boolean hasDirectAddress = directAddress != null &&
-                !computer.viaAuDeskBridge &&
-                !AuDeskBridgeManager.isLoopbackAddress(directAddress);
+        final boolean hasDirectAddress = directAddress != null;
         if (auDeskProfile == null && (computer.state == ComputerDetails.State.OFFLINE || !hasDirectAddress)) {
             Toast.makeText(PcView.this, getResources().getString(R.string.error_pc_offline), Toast.LENGTH_SHORT).show();
             return;
@@ -834,40 +811,23 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
             @Override
             public void run() {
                 NvHTTP httpConn = null;
-                AuDeskBridgeManager.Lease lease = null;
                 String message;
                 try {
                     LimelightCryptoProvider crypto = PlatformBinding.getCryptoProvider(PcView.this);
-                    if (hasDirectAddress) {
-                        try {
-                            NvHTTP direct = new NvHTTP(directAddress, computer.httpsPort,
-                                    managerBinder.getUniqueId(), computer.serverCert, crypto);
-                            direct.getPairState();
-                            httpConn = direct;
-                        } catch (IOException directErr) {
-                            if (auDeskProfile == null) throw directErr;
-                        }
+                    String uniqueId = managerBinder.getUniqueId();
+                    if (auDeskProfile != null) {
+                        httpConn = ApolloRouteSelector.openControl(auDeskProfile, crypto,
+                                computer.serverCert, uniqueId, computer.uuid);
+                    } else {
+                        httpConn = new NvHTTP(directAddress, computer.httpsPort, uniqueId, computer.serverCert, crypto);
                     }
-                    if (httpConn == null) {
-                        if (auDeskProfile == null) {
-                            throw new IOException("No active address for " + computer.name);
-                        }
-                        lease = AuDeskBridgeManager.acquire(
-                                auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, false, null,
-                                hasDirectAddress ? directAddress : null);
-                        if (lease == null) {
-                            throw new IOException(getResources().getString(R.string.audesk_pair_tunnel_failed));
-                        }
-                        httpConn = new NvHTTP(lease.address, lease.httpsPort,
-                                managerBinder.getUniqueId(), computer.serverCert, crypto);
-                    }
-                    if (httpConn.getPairState() == PairState.PAIRED) {
+                    if (httpConn.getPollingRouteDetails().httpsServerInfoSynced) {
                         httpConn.unpair();
-                        if (httpConn.getPairState() == PairState.NOT_PAIRED) {
+                        if (!httpConn.getPollingRouteDetails().httpsServerInfoSynced &&
+                                managerBinder.clearPairedComputer(computer.uuid)) {
                             message = getResources().getString(R.string.unpair_success);
                             if (auDeskProfile != null) {
                                 ApolloRouteStore.clearApolloPaired(PcView.this, auDeskProfile.apolloCertSha256);
-                                AuDeskBridgeManager.invalidateOnlineCache(auDeskProfile.apolloCertSha256);
                             }
                         }
                         else {
@@ -884,10 +844,6 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
                 } catch (XmlPullParserException | IOException e) {
                     message = e.getMessage();
                     e.printStackTrace();
-                } finally {
-                    if (lease != null) {
-                        lease.close();
-                    }
                 }
 
                 final String toastMessage = message;

@@ -18,7 +18,6 @@ import com.limelight.computers.ComputerDatabaseManager;
 import com.limelight.computers.ComputerManagerListener;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.nvstream.ApolloRouteSelector;
-import com.limelight.nvstream.AuDeskBridgeManager;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
@@ -53,6 +52,7 @@ public class ShortcutTrampoline extends AppCompatActivity {
     private ArrayList<Intent> intentStack = new ArrayList<>();
 
     private int wakeHostTries = 10;
+    private boolean launchHandled;
     private ComputerDetails computer;
     private SpinnerDialog blockingLoadSpinner;
 
@@ -130,6 +130,9 @@ public class ShortcutTrampoline extends AppCompatActivity {
                                 runOnUiThread(new Runnable() {
                                     @Override
                                     public void run() {
+                                        if (launchHandled) return;
+                                        launchHandled = true;
+
                                         // Stop showing the spinner
                                         if (blockingLoadSpinner != null) {
                                             blockingLoadSpinner.dismiss();
@@ -145,9 +148,7 @@ public class ShortcutTrampoline extends AppCompatActivity {
 
                                         if (details.state == ComputerDetails.State.ONLINE && details.pairState == PairingManager.PairState.PAIRED) {
                                             boolean useAuDeskRoute = ApolloRouteSelector.appliesTo(details.serverCert) ||
-                                                    details.viaAuDeskBridge ||
-                                                    details.activeAddress == null ||
-                                                    AuDeskBridgeManager.isLoopbackAddress(details.activeAddress);
+                                                    details.activeAddress == null;
 
                                             // Launch game if provided app ID, otherwise launch app view
                                             if (app != null) {

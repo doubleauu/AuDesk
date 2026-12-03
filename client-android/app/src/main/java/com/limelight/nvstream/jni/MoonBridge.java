@@ -341,7 +341,7 @@ public class MoonBridge {
     }
 
     public static native int startConnection(String address, String appVersion, String gfeVersion,
-                                              String rtspSessionUrl, int serverCodecModeSupport,
+                                              String rtspSessionUrl, int portOffset, int apolloHttpPort, int serverCodecModeSupport,
                                               int width, int height, int fps,
                                               int bitrate, int packetSize, int streamingRemotely,
                                               int audioConfiguration, int supportedVideoFormats,
@@ -395,7 +395,6 @@ public class MoonBridge {
 
     public static native String getStageName(int stage);
 
-    public static native String findExternalAddressIP4(String stunHostName, int stunPort);
 
     public static native int getPendingAudioDuration();
 

@@ -8,10 +8,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"audesk/host/core"
 	"audesk/host/ipc"
+	"audesk/host/wg"
 	"audesk/protocol"
 
 	"golang.org/x/sys/windows/svc"
@@ -29,6 +31,15 @@ func (m *hostService) Execute(_ []string, r <-chan svc.ChangeRequest, changes ch
 	const accepted = svc.AcceptStop | svc.AcceptShutdown
 	changes <- svc.Status{State: svc.StartPending}
 
+	dir := filepath.Dir(core.CredentialsPathFor(m.opts.ConfigPath))
+	if err := wg.ProtectSecrets(dir); err != nil {
+		return false, 1
+	}
+	manager, err := wg.NewWindowsManager(dir)
+	if err != nil {
+		return false, 1
+	}
+	m.opts.TunnelManager = manager
 	agent, err := core.NewAgent(m.opts)
 	if err != nil {
 		return false, 1
@@ -81,6 +92,38 @@ func main() {
 		return
 	}
 
+	opts.SandboxMode = true
+	specified := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { specified[f.Name] = true })
+	if !specified["pipe"] {
+		*pipeName = ipc.SandboxPipeName
+	}
+	if !specified["lan-port"] {
+		opts.LANProbePort = 49117
+	}
+	if opts.LANProbePort == protocol.DefaultProbePort {
+		log.Fatal("console mode requires a sandbox LAN port")
+	}
+	if !specified["config"] || !specified["log"] {
+		base, err := os.UserConfigDir()
+		if err != nil {
+			log.Fatalf("locate sandbox data directory: %v", err)
+		}
+		sandbox := filepath.Join(base, "AuDeskHostSandbox")
+		if !specified["config"] {
+			opts.ConfigPath = filepath.Join(sandbox, core.DefaultConfigFileName)
+		}
+		if !specified["log"] {
+			opts.LogPath = filepath.Join(sandbox, "host-service.log")
+		}
+	}
+	for _, path := range []string{opts.ConfigPath, opts.LogPath} {
+		abs, err := filepath.Abs(path)
+		if err != nil || strings.EqualFold(abs, core.DefaultDataDir) ||
+			strings.HasPrefix(strings.ToLower(abs), strings.ToLower(core.DefaultDataDir)+string(os.PathSeparator)) {
+			log.Fatal("console mode requires sandbox paths outside the service data directory")
+		}
+	}
 	agent, err := core.NewAgent(opts)
 	if err != nil {
 		log.Fatalf("init agent: %v", err)

@@ -28,7 +28,7 @@ const (
 )
 
 var excludedAdapterTokens = []string{
-	"wireguard", "apollo-", "tailscale", "vethernet", "virtualbox",
+	"wireguard", "wg-audesk", "apollo-", "tailscale", "vethernet", "virtualbox",
 	"vmware", "docker", "wsl", "tun", "tap", "wintun", "clash",
 	"hyper-v", "bluetooth", "npcap", "zerotier", "loopback", "teredo",
 }
@@ -41,13 +41,13 @@ type InterfaceCandidate struct {
 }
 
 type Status struct {
-	Active         bool   `json:"active"`
-	InterfaceName  string `json:"interface_name,omitempty"`
-	IPv4           string `json:"ipv4,omitempty"`
-	Prefix         int    `json:"prefix,omitempty"`
-	UDPPort        int    `json:"udp_port,omitempty"`
-	LastPublished  int64  `json:"last_published,omitempty"`
-	LastError      string `json:"last_error,omitempty"`
+	Active        bool   `json:"active"`
+	InterfaceName string `json:"interface_name,omitempty"`
+	IPv4          string `json:"ipv4,omitempty"`
+	Prefix        int    `json:"prefix,omitempty"`
+	UDPPort       int    `json:"udp_port,omitempty"`
+	LastPublished int64  `json:"last_published,omitempty"`
+	LastError     string `json:"last_error,omitempty"`
 }
 
 // ComputeProbeReply validates a 52-byte APQ1 request and produces the 52-byte APR1 reply.

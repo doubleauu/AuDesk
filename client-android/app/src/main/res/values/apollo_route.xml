@@ -2,28 +2,24 @@
 <resources>
     <string-array name="apollo_route_mode_values" translatable="false">
         <item>auto</item>
-        <item>p2p</item>
         <item>direct</item>
         <item>relay_v6</item>
         <item>relay_v4</item>
     </string-array>
     <string-array name="apollo_route_mode_names">
-        <item>Auto probe (default)</item>
-        <item>Prefer P2P direct</item>
-        <item>Prefer campus direct</item>
-        <item>Prefer IPv6 relay</item>
-        <item>Prefer IPv4 relay</item>
+        <item>Auto (LAN first)</item>
+        <item>LAN only</item>
+        <item>Public IPv6 relay</item>
+        <item>Public IPv4 relay</item>
     </string-array>
     <string-array name="apollo_route_button_labels">
         <item>Route: Auto</item>
-        <item>Route: P2P</item>
         <item>Route: Direct</item>
         <item>Route: IPv6</item>
         <item>Route: IPv4</item>
     </string-array>
 
-    <string name="apollo_route_step_p2p">P2P direct</string>
-    <string name="apollo_route_step_direct">Campus direct</string>
+    <string name="apollo_route_step_direct">LAN direct</string>
     <string name="apollo_route_step_relay_ipv6">IPv6 relay</string>
     <string name="apollo_route_step_relay_ipv4">IPv4 relay</string>
     <string name="apollo_route_original_address">Original address</string>
@@ -66,7 +62,6 @@
     <string name="audesk_retry_add_ok">Added \"%1$s\" to PC list</string>
     <string name="audesk_retry_add_fail">Could not reach \"%1$s\" right now; retry when online</string>
     <string name="audesk_pair_cert_mismatch">Host certificate fingerprint does not match the bound AuDesk QR code — pairing aborted!</string>
-    <string name="audesk_pair_tunnel_failed">Unable to establish AuDesk remote tunnel for pairing</string>
     <string name="audesk_unbind_confirm">Unbind AuDesk host \"%1$s\"?</string>
     <string name="audesk_unbound_toast">Unbound: %1$s</string>
     <string name="audesk_scan_prompt">Scan QR code shown in AuDesk Host</string>

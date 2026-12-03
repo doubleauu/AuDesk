@@ -5,12 +5,13 @@ package syswin
 import (
 	"encoding/binary"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
 func TestDetectApolloAndSessionLockReadOnly(t *testing.T) {
 	st := DetectApolloStatus(false)
-	if st.WebUIURL != ApolloWebUIURL {
+	if st.WebUIURL != ApolloWebUIURL(st.HTTPPort) {
 		t.Fatalf("unexpected WebUIURL: %q", st.WebUIURL)
 	}
 	if st.ServiceState == "" {
@@ -43,6 +44,20 @@ func TestApolloCertLoopbackRequiresSandbox(t *testing.T) {
 	}
 }
 
+func TestApolloCustomPort(t *testing.T) {
+	dir := t.TempDir()
+	config := filepath.Join(dir, "config")
+	if err := os.Mkdir(config, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(config, "sunshine.conf"), []byte("# port = 47001\nport = 49000 # custom\nport = 99999\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ApolloHTTPPort(dir); got != 49000 || ApolloWebUIURL(got) != "https://localhost:49001" {
+		t.Fatalf("unexpected Apollo port %d", got)
+	}
+}
+
 func TestVerifyApolloLoopbackListener(t *testing.T) {
 	const servicePID = 123
 	listener := func(address [4]byte, port uint16, pid uint32) []byte {
@@ -69,10 +84,10 @@ func TestVerifyApolloLoopbackListener(t *testing.T) {
 			for _, row := range tc.rows {
 				table = append(table, row...)
 			}
-			if err := verifyApolloLoopbackListener(table, servicePID); (err == nil) != tc.ok {
+			if err := verifyApolloLoopbackListener(table, servicePID, 47984); (err == nil) != tc.ok {
 				t.Fatalf("verify listener: %v, want success=%v", err, tc.ok)
 			}
-			if err := verifyApolloLoopbackListener(table[:len(table)-1], servicePID); err == nil {
+			if err := verifyApolloLoopbackListener(table[:len(table)-1], servicePID, 47984); err == nil {
 				t.Fatal("accepted a truncated TCP listener table")
 			}
 		})

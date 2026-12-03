@@ -7,6 +7,31 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$InstallDir = [IO.Path]::GetFullPath($InstallDir)
+
+function Stop-AuDeskExecutables {
+    $targets = @('audesk-host-ui.exe', 'audesk-hook.exe') | ForEach-Object { Join-Path $InstallDir $_ }
+    $processes = @(Get-Process -Name 'audesk-host-ui', 'audesk-hook' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -in $targets })
+    if ($processes.Count -gt 0) {
+        $processes | Stop-Process -Force -ErrorAction SilentlyContinue
+        $processes | Wait-Process -Timeout 30 -ErrorAction Stop
+    }
+}
+
+function Wait-AuDeskTunnelRemoval {
+    $path = Join-Path $InstallDir 'wireguard\wireguard.exe'
+    $timeout = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $tunnel = Get-Service -Name 'WireGuardTunnel$wg-audesk' -ErrorAction SilentlyContinue
+        $running = @(Get-Process -Name 'wireguard' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -ieq $path })
+        if (-not $tunnel -and $running.Count -eq 0) { return }
+        if ($tunnel) { $tunnel.Dispose() }
+        Start-Sleep -Milliseconds 150
+    } while ($timeout.Elapsed.TotalSeconds -lt 10)
+    throw 'Timed out waiting for the AuDesk WireGuard tunnel and bundled process to exit.'
+}
 
 function Test-IsReparsePoint {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -95,11 +120,36 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 
 $svcName = 'AuDeskHostService'
-if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {
-    Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
-    & sc.exe delete $svcName | Out-Null
+$service = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+if ($service) {
+    try {
+        if ($service.Status -notin @('Stopped', 'StopPending')) { $service.Stop() }
+        $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30))
+    } finally { $service.Dispose() }
+    & "$env:SystemRoot\System32\sc.exe" delete $svcName | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'AuDesk host service could not be removed.' }
 }
-Get-Process -Name 'audesk-host-ui' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Stop-AuDeskExecutables
+$tunnelService = 'WireGuardTunnel$wg-audesk'
+if (Get-Service -Name $tunnelService -ErrorAction SilentlyContinue) {
+    $wireguardExe = Join-Path $InstallDir 'wireguard\wireguard.exe'
+    if (-not (Test-Path -LiteralPath $wireguardExe -PathType Leaf)) {
+        $wireguardExe = 'C:\Program Files\WireGuard\wireguard.exe'
+    }
+    if (Test-Path -LiteralPath $wireguardExe -PathType Leaf) {
+        $remove = Start-Process -FilePath $wireguardExe -ArgumentList '/uninstalltunnelservice', 'wg-audesk' -WindowStyle Hidden -Wait -PassThru
+        if ($remove.ExitCode -ne 0) { throw 'AuDesk WireGuard tunnel could not be uninstalled.' }
+    } else {
+        $tunnel = Get-Service -Name $tunnelService -ErrorAction Stop
+        try {
+            if ($tunnel.Status -notin @('Stopped', 'StopPending')) { $tunnel.Stop() }
+        } finally { $tunnel.Dispose() }
+        & "$env:SystemRoot\System32\sc.exe" delete $tunnelService | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'AuDesk WireGuard service could not be removed.' }
+    }
+}
+Wait-AuDeskTunnelRemoval
+Get-NetFirewallRule -Name 'AuDesk-WG-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 
 Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name 'AuDeskHostUI' -ErrorAction SilentlyContinue
 
@@ -166,7 +216,7 @@ if (Test-Path -LiteralPath $InstallDir -PathType Container) {
             }
         }
         if (-not $manifestValid) {
-            foreach ($known in @('audesk-host-service.exe', 'audesk-hook.exe', 'audesk-host-ui.exe')) {
+            foreach ($known in @('audesk-host-service.exe', 'audesk-hook.exe', 'audesk-host-ui.exe', 'wireguard\wireguard.exe', 'wireguard\wg.exe')) {
                 $filesToRemove.Add($known)
             }
         }
@@ -185,10 +235,11 @@ if (Test-Path -LiteralPath $InstallDir -PathType Container) {
             Remove-Item -Force -LiteralPath $manifestPath
         }
 
-        $scriptsDir = Join-Path $installFull 'scripts'
-        if ((Test-Path -LiteralPath $scriptsDir -PathType Container) -and -not (Test-IsReparsePoint -Path $scriptsDir)) {
-            if (@(Get-ChildItem -Force -LiteralPath $scriptsDir).Count -eq 0) {
-                Remove-Item -Force -LiteralPath $scriptsDir
+        foreach ($subdir in @('scripts', 'wireguard')) {
+            $path = Join-Path $installFull $subdir
+            if ((Test-Path -LiteralPath $path -PathType Container) -and -not (Test-IsReparsePoint -Path $path) -and
+                @(Get-ChildItem -Force -LiteralPath $path).Count -eq 0) {
+                Remove-Item -Force -LiteralPath $path
             }
         }
         if (@(Get-ChildItem -Force -LiteralPath $installFull).Count -eq 0) {
@@ -210,6 +261,7 @@ if ($PurgeConfig -and (Test-Path -LiteralPath $DataDir -PathType Container)) {
             'config.json',
             'credentials.json',
             'secrets\credentials.json',
+            'secrets\wg-audesk.conf',
             'host-service.log',
             'host-service.log.prev',
             'autolock-state.json'

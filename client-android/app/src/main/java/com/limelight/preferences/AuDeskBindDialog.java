@@ -25,7 +25,6 @@ import com.limelight.R;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.nvstream.ApolloRouteStore;
-import com.limelight.nvstream.AuDeskBridgeManager;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.PairingManager;
@@ -410,12 +409,8 @@ public final class AuDeskBindDialog {
                                            Context appCtx,
                                            LimelightCryptoProvider crypto,
                                            ComputerManagerService.ComputerManagerBinder managerBinder) {
-        try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquire(
-                profile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, false, null)) {
-            if (lease == null) {
-                return false;
-            }
-            ComputerDetails added = managerBinder.addAuDeskComputerBlocking(lease.address, lease.isBridged(), profile.apolloCertSha256);
+        try {
+            ComputerDetails added = managerBinder.addAuDeskComputerBlocking(profile);
             if (added == null || added.uuid == null) {
                 return false;
             }
