@@ -438,6 +438,7 @@ public final class ApolloRouteSelector {
         Runnable unregister = cancelHandle == null ? () -> {} : cancelHandle.registerHook(call::cancel);
         try (Response response = call.execute()) {
             JSONObject obj = new JSONObject(readResponse(response));
+            ApolloRouteStore.updateHostName(profile, obj);
             // Keep cached relay/STUN endpoints fresh whenever VPS responds.
             ApolloRouteStore.updateRelayEndpoints(
                     profile.apolloCertSha256,

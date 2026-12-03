@@ -81,6 +81,8 @@ public class ComputerDetails {
     public int runningGameId;
     public String runningGameUUID;
     public String rawAppList;
+    public long boxArtRevision;
+    public boolean httpsServerInfoSynced = false;
     public boolean nvidiaServer;
 
     // VDisplay info
@@ -168,6 +170,8 @@ public class ComputerDetails {
         this.runningGameUUID = details.runningGameUUID;
         this.nvidiaServer = details.nvidiaServer;
         this.rawAppList = details.rawAppList;
+        this.boxArtRevision = details.boxArtRevision;
+        this.httpsServerInfoSynced = details.httpsServerInfoSynced;
 
         this.vDisplayDriverReady = details.vDisplayDriverReady;
         this.vDisplaySupported = details.vDisplaySupported;

@@ -340,7 +340,21 @@ public class NvHTTP {
         }
     }
     
+    private static class ServerInfo {
+        final String xml;
+        final boolean authenticated;
+
+        ServerInfo(String xml, boolean authenticated) {
+            this.xml = xml;
+            this.authenticated = authenticated;
+        }
+    }
+
     public String getServerInfo(boolean likelyOnline) throws IOException, XmlPullParserException {
+        return fetchServerInfo(likelyOnline).xml;
+    }
+
+    private ServerInfo fetchServerInfo(boolean likelyOnline) throws IOException, XmlPullParserException {
         String resp;
 
         // If we believe the PC is online, give it a little extra time to respond
@@ -356,7 +370,10 @@ public class NvHTTP {
         if (serverCert != null) {
             try {
                 try {
-                    resp = openHttpConnectionToString(client, getHttpsUrl(likelyOnline), "serverinfo");
+                    resp = openHttpConnectionToString(pinnedServerInfoClient(client),
+                            getHttpsUrl(likelyOnline), "serverinfo");
+                } catch (SSLPeerUnverifiedException e) {
+                    throw new HostHttpResponseException(401, "Server certificate mismatch");
                 } catch (SSLHandshakeException e) {
                     // Detect if we failed due to a server cert mismatch
                     if (e.getCause() instanceof CertificateException) {
@@ -376,18 +393,18 @@ public class NvHTTP {
             catch (HostHttpResponseException e) {
                 if (e.getErrorCode() == 401) {
                     // Cert validation error - fall back to HTTP
-                    return openHttpConnectionToString(client, baseUrlHttp, "serverinfo");
+                    return new ServerInfo(openHttpConnectionToString(client, baseUrlHttp, "serverinfo"), false);
                 }
 
                 // If it's not a cert validation error, throw it
                 throw e;
             }
 
-            return resp;
+            return new ServerInfo(resp, true);
         }
         else {
             // No pinned cert, so use HTTP
-            return openHttpConnectionToString(client, baseUrlHttp, "serverinfo");
+            return new ServerInfo(openHttpConnectionToString(client, baseUrlHttp, "serverinfo"), false);
         }
     }
 
@@ -455,7 +472,15 @@ public class NvHTTP {
     }
 
     public ComputerDetails getComputerDetails(boolean likelyOnline) throws IOException, XmlPullParserException {
-        return getComputerDetails(getServerInfo(likelyOnline));
+        ServerInfo response = fetchServerInfo(likelyOnline);
+        return parseServerInfo(response.xml, response.authenticated);
+    }
+
+    private ComputerDetails parseServerInfo(String xml, boolean authenticated)
+            throws IOException, XmlPullParserException {
+        ComputerDetails details = getComputerDetails(xml);
+        details.httpsServerInfoSynced = authenticated && details.pairState == PairingManager.PairState.PAIRED;
+        return details;
     }
 
     public ComputerDetails getPairedRouteDetails() throws IOException, XmlPullParserException {
@@ -473,7 +498,12 @@ public class NvHTTP {
             throw new IOException("The paired certificate and HTTPS port are required for route preparation");
         }
 
-        OkHttpClient routeClient = httpClientShortConnectTimeout.newBuilder()
+        return parseServerInfo(openHttpConnectionToString(pinnedServerInfoClient(httpClientShortConnectTimeout),
+                getHttpsUrl(false), "serverinfo", null, null, observer), true);
+    }
+
+    private OkHttpClient pinnedServerInfoClient(OkHttpClient client) {
+        return client.newBuilder()
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .hostnameVerifier((hostname, session) -> {
@@ -485,9 +515,6 @@ public class NvHTTP {
                     }
                 })
                 .build();
-        // Keep the normal TLS/HTTP implementation without the unpaired HTTP fallback.
-        return getComputerDetails(openHttpConnectionToString(routeClient, getHttpsUrl(false),
-                "serverinfo", null, null, observer));
     }
 
     // This hack is Android-specific but we do it on all platforms
@@ -859,7 +886,17 @@ public class NvHTTP {
     }
     
     public InputStream getBoxArt(NvApp app) throws IOException {
-        ResponseBody resp = openHttpConnection(httpClientLongConnectTimeout, getHttpsUrl(true), "appasset", "appid=" + app.getAppId() + "&AssetType=2&AssetIdx=0", null);
+        return getBoxArt(app, httpClientLongConnectTimeout);
+    }
+
+    public InputStream getBoxArt(NvApp app, long timeoutMs) throws IOException {
+        return getBoxArt(app, httpClientLongConnectTimeout.newBuilder()
+                .callTimeout(timeoutMs, TimeUnit.MILLISECONDS).build());
+    }
+
+    private InputStream getBoxArt(NvApp app, OkHttpClient client) throws IOException {
+        ResponseBody resp = openHttpConnection(client, getHttpsUrl(true), "appasset",
+                "appid=" + app.getAppId() + "&AssetType=2&AssetIdx=0", null);
         return resp.byteStream();
     }
     

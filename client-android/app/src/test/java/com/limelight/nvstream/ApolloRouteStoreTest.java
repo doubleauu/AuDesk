@@ -5,6 +5,7 @@ import android.util.Base64;
 
 import androidx.test.core.app.ApplicationProvider;
 
+import com.limelight.LoopbackHttpServer;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.nvstream.ApolloRouteStore.PairInvite;
 import com.limelight.nvstream.ApolloRouteStore.Profile;
@@ -259,6 +260,62 @@ public class ApolloRouteStoreTest {
             assertNotNull(ApolloRouteStore.findByCertSha256(hostCert));
             assertTrue("Newly claimed host must be marked pendingPcAdd until registered in Moonlight DB (#13)", bound.pendingPcAdd);
             assertFalse("Newly claimed host must not claim apolloPaired before PIN pairing (#01)", bound.apolloPaired);
+        }
+    }
+
+    @Test
+    public void hostNameRefreshPreservesLifecycleAndIgnoresAbsentOrUnchangedNames() throws Exception {
+        String cert = repeatHex("ab", 32);
+        Profile original = new Profile("https://audesk.example.com", "0123456789abcdef",
+                "Lab-PC (Sandbox)", cert, 3478, 3479, "", "", 1, "test-uuid", true, true);
+        ApolloRouteStore.saveProfile(context, original);
+
+        ApolloRouteStore.updateHostName(original, new JSONObject());
+        ApolloRouteStore.updateHostName(original, new JSONObject().put("host_name", JSONObject.NULL));
+        ApolloRouteStore.updateHostName(original, new JSONObject().put("host_name", " "));
+        ApolloRouteStore.updateHostName(original, new JSONObject().put("host_name", "Lab-PC (Sandbox)"));
+        assertSame(original, ApolloRouteStore.findByCertSha256(cert));
+
+        ApolloRouteStore.updateHostName(original, new JSONObject().put("host_name", " Lab-PC "));
+        ApolloRouteStore.clearCacheForTest();
+        Profile refreshed = ApolloRouteStore.findByCertSha256(cert);
+        assertEquals("Lab-PC", refreshed.hostName);
+        assertEquals("test-uuid", refreshed.apolloUuid);
+        assertTrue(refreshed.pendingPcAdd);
+        assertTrue(refreshed.apolloPaired);
+        assertEquals(original.relayPort, refreshed.relayPort);
+
+        ApolloRouteStore.removeProfile(context, cert);
+        ApolloRouteStore.updateHostName(original, new JSONObject().put("host_name", "Ignored"));
+        assertNull(ApolloRouteStore.findByCertSha256(cert));
+    }
+
+    @Test
+    public void reclaimUpdatesNameAndPreservesItWhenOlderVpsResponseOmitsName() throws Exception {
+        LimelightCryptoProvider identity = PlatformBinding.getCryptoProvider(context);
+        String fingerprint = repeatHex("ab", 32);
+        String origin = "https://audesk.example.com";
+        String hostId = "0123456789abcdef";
+        Profile original = new Profile(origin, hostId, "Lab-PC (Sandbox)", fingerprint,
+                3478, 3479, "", "", 1, "test-uuid", false, true);
+        ApolloRouteStore.saveProfile(context, original);
+        String pairUri = "audesk://pair?v=2&server=https%3A%2F%2Faudesk.example.com&host=" + hostId +
+                "&name=Lab-PC+%28Sandbox%29&cert=" + fingerprint + "&code=" + "A".repeat(43);
+        AtomicReference<String> response = new AtomicReference<>();
+        try (LoopbackHttpServer server = new LoopbackHttpServer(
+                new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")), response::get)) {
+            String localOrigin = "http://127.0.0.1:" + server.port();
+            JSONObject payload = new JSONObject().put("host_id", hostId).put("apollo_cert_sha256", fingerprint);
+            response.set(payload.put("host_name", "Lab-PC").toString());
+            assertEquals("Lab-PC", ApolloRouteStore.claimPairUri(context, pairUri, "Client", identity, localOrigin).hostName);
+
+            payload.remove("host_name");
+            response.set(payload.toString());
+            Profile reclaimed = ApolloRouteStore.claimPairUri(context, pairUri, "Client", identity, localOrigin);
+            assertEquals("Lab-PC", reclaimed.hostName);
+            assertEquals("test-uuid", reclaimed.apolloUuid);
+            assertFalse(reclaimed.pendingPcAdd);
+            assertTrue(reclaimed.apolloPaired);
         }
     }
 

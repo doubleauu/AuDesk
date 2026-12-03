@@ -383,6 +383,7 @@ public class AuDeskBridgeManagerTest {
         details.name = "Gaming-PC";
         details.state = ComputerDetails.State.ONLINE;
         details.pairState = PairingManager.PairState.PAIRED;
+        details.httpsServerInfoSynced = true;
         details.activeAddress = new ComputerDetails.AddressTuple("127.0.0.1", 47989);
 
         AuDeskBridgeManager.recordRemoteOnline(testProfile.apolloCertSha256, details);

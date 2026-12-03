@@ -96,6 +96,13 @@ public final class ApolloRouteStore {
             this.apolloPaired = apolloPaired;
         }
 
+        public Profile withHostName(String name) {
+            String next = name == null ? "" : name.trim();
+            if (next.isEmpty() || next.equals(hostName)) return this;
+            return new Profile(serverUrl, hostId, next, apolloCertSha256, stunPort, relayPort,
+                    relayIpv4, relayIpv6, pairedAt, apolloUuid, pendingPcAdd, apolloPaired);
+        }
+
         public Profile withEndpoints(int nextStun, int nextRelay, String nextV4, String nextV6) {
             return new Profile(serverUrl, hostId, hostName, apolloCertSha256,
                     nextStun, nextRelay, nextV4, nextV6, pairedAt, apolloUuid, pendingPcAdd, apolloPaired);
@@ -251,6 +258,10 @@ public final class ApolloRouteStore {
      * unpaired hosts whose serverCert has not yet been pinned via Apollo PIN pairing (#01).
      */
     public static Profile findForComputer(ComputerDetails details) {
+        return findForComputer(details, true);
+    }
+
+    public static Profile findForComputer(ComputerDetails details, boolean allowNameMatch) {
         if (details == null) return null;
         if (details.serverCert != null) {
             Profile byCert = findByCert(details.serverCert);
@@ -265,7 +276,7 @@ public final class ApolloRouteStore {
                     }
                 }
             }
-            if (details.serverCert == null && details.name != null && !details.name.trim().isEmpty()) {
+            if (allowNameMatch && details.serverCert == null && details.name != null && !details.name.trim().isEmpty()) {
                 Profile uniqueMatch = null;
                 int count = 0;
                 for (Profile p : map.values()) {
@@ -355,6 +366,33 @@ public final class ApolloRouteStore {
                 return true;
             }
             return false;
+        }
+    }
+
+    static void updateHostName(Profile profile, JSONObject response) {
+        Object name = response.opt("host_name");
+        if (name instanceof String) updateHostName(profile, (String) name, false);
+    }
+
+    // Older VPS responses omit host_name. A pinned Apollo response can confirm a sandbox migration.
+    public static void refreshSandboxHostName(Profile profile, ComputerDetails details) {
+        if (profile != null && details.httpsServerInfoSynced && details.name != null &&
+                !"UNKNOWN".equals(details.name)) {
+            updateHostName(profile, details.name, true);
+        }
+    }
+
+    private static void updateHostName(Profile profile, String name, boolean sandboxMigration) {
+        synchronized (LOCK) {
+            Map<String, Profile> map = loadLocked();
+            Profile current = map.get(profile.apolloCertSha256);
+            if (current == null || !current.hostId.equals(profile.hostId) ||
+                    !current.serverUrl.equals(profile.serverUrl)) return;
+            if (sandboxMigration && !current.hostName.equalsIgnoreCase(name.trim() + " (Sandbox)")) return;
+            Profile updated = current.withHostName(name);
+            if (updated == current) return;
+            map.put(current.apolloCertSha256, updated);
+            persistLocked(map);
         }
     }
 
@@ -478,12 +516,17 @@ public final class ApolloRouteStore {
             }
             JSONObject resp = new JSONObject(respText);
             String hostId = resp.getString("host_id");
-            String hostName = resp.optString("host_name", invite.hostName);
+            Object name = resp.opt("host_name");
+            String hostName = name instanceof String ? ((String) name).trim() : "";
             String serverCert = normalizeFingerprint(resp.getString("apollo_cert_sha256"));
             if (!invite.hostId.equals(hostId) || !invite.apolloCertSha256.equals(serverCert)) {
                 throw new IOException("服务器返回的主机证书指纹与二维码不匹配");
             }
             Profile existing = findByCertSha256(serverCert);
+            if (hostName.isEmpty()) {
+                hostName = existing != null && existing.hostId.equals(hostId) && !existing.hostName.isEmpty()
+                        ? existing.hostName : invite.hostName;
+            }
             String preservedUuid = existing != null ? existing.apolloUuid : "";
             boolean preservedPaired = existing != null && existing.apolloPaired;
             boolean needsPcAdd = preservedUuid.isEmpty();

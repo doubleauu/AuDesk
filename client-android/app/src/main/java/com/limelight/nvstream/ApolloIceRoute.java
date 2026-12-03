@@ -121,6 +121,7 @@ public final class ApolloIceRoute implements AutoCloseable {
             OkHttpClient client = newSignalingClient(signalingPool, 4500);
             JSONObject created = queryV2(client, sessionsUrl, "POST",
                     createBody.toString().getBytes(StandardCharsets.UTF_8), identity, cancelHandle);
+            ApolloRouteStore.updateHostName(profile, created);
             String ticket = created.getString("id");
             if (!ticket.matches("[0-9a-f]{32}")) {
                 throw new IOException("Invalid ICE session identifier");
@@ -129,6 +130,7 @@ public final class ApolloIceRoute implements AutoCloseable {
             JSONObject answer = null;
             for (int attempt = 0; attempt < 4 && answer == null; attempt++) {
                 JSONObject status = queryV2(client, pollUrl, "GET", EMPTY_BODY, identity, cancelHandle);
+                ApolloRouteStore.updateHostName(profile, status);
                 answer = status.optJSONObject("ice_answer");
                 String st = status.optString("status", "");
                 if ("expired".equals(st) || "busy".equals(st) || "cancelled".equals(st)) {
@@ -230,6 +232,7 @@ public final class ApolloIceRoute implements AutoCloseable {
             OkHttpClient client = newSignalingClient(signalingPool, 4500);
             JSONObject created = queryV2(client, sessionsUrl, "POST",
                     createBody.toString().getBytes(StandardCharsets.UTF_8), identity, cancelHandle);
+            ApolloRouteStore.updateHostName(profile, created);
             String ticketId = created.getString("id");
             JSONObject relayTicket = created.optJSONObject("relay");
             if (!ticketId.matches("[0-9a-f]{32}") || relayTicket == null) {
@@ -249,6 +252,7 @@ public final class ApolloIceRoute implements AutoCloseable {
             JSONObject relayAnswer = null;
             for (int attempt = 0; attempt < 4 && relayAnswer == null; attempt++) {
                 JSONObject status = queryV2(client, pollUrl, "GET", EMPTY_BODY, identity, cancelHandle);
+                ApolloRouteStore.updateHostName(profile, status);
                 relayAnswer = status.optJSONObject("relay_answer");
                 String st = status.optString("status", "");
                 if ("expired".equals(st) || "busy".equals(st) || "cancelled".equals(st)) {

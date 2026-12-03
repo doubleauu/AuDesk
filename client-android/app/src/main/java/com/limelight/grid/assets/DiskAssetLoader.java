@@ -11,13 +11,15 @@ import com.limelight.LimeLog;
 import com.limelight.utils.CacheHelper;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 
 public class DiskAssetLoader {
     // 5 MB
-    private static final long MAX_ASSET_SIZE = 5 * 1024 * 1024;
+    static final long MAX_ASSET_SIZE = 5 * 1024 * 1024;
 
     // Standard box art is 300x400
     private static final int STANDARD_ASSET_WIDTH = 300;
@@ -157,19 +159,26 @@ public class DiskAssetLoader {
         }
     }
 
-    public void populateCacheWithStream(CachedAppAssetLoader.LoaderTuple tuple, InputStream input) {
-        boolean success = false;
-        try (final OutputStream out = CacheHelper.openCacheFileForOutput(
-                cacheDir, "boxart", tuple.computer.uuid, tuple.app.getAppId() + ".png")
-        ) {
-            CacheHelper.writeInputStreamToOutputStream(input, out, MAX_ASSET_SIZE);
-            success = true;
+    InputStream openCachedStream(CachedAppAssetLoader.LoaderTuple tuple) throws IOException {
+        return new FileInputStream(getFile(tuple.computer.uuid, tuple.app.getAppId()));
+    }
+
+    public boolean populateCacheWithStream(CachedAppAssetLoader.LoaderTuple tuple, InputStream input) {
+        File target = CacheHelper.openPath(true, cacheDir, "boxart", tuple.computer.uuid,
+                tuple.app.getAppId() + ".png");
+        File temporary = null;
+        try {
+            temporary = File.createTempFile("boxart", ".tmp", target.getParentFile());
+            try (OutputStream out = new FileOutputStream(temporary)) {
+                CacheHelper.writeInputStreamToOutputStream(input, out, MAX_ASSET_SIZE + 1);
+            }
+            return temporary.length() > 0 && temporary.renameTo(target);
         } catch (IOException e) {
-            e.printStackTrace();
+            LimeLog.warning("Unable to populate cache with tuple: " + tuple);
+            return false;
         } finally {
-            if (!success) {
-                LimeLog.warning("Unable to populate cache with tuple: "+tuple);
-                CacheHelper.deleteCacheFile(cacheDir, "boxart", tuple.computer.uuid, tuple.app.getAppId() + ".png");
+            if (temporary != null) {
+                temporary.delete();
             }
         }
     }

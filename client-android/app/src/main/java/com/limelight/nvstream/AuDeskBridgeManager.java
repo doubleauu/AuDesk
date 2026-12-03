@@ -6,6 +6,7 @@ import com.limelight.LimeLog;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.NvHTTP;
+import com.limelight.nvstream.http.PairingManager;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -431,6 +432,11 @@ public final class AuDeskBridgeManager {
 
     /** Returns a fresh cached remote-online snapshot for BACKGROUND polling (avoids 1.5s relay churn). */
     public static ComputerDetails getCachedRemoteOnline(String certSha256, String expectedUuid) {
+        return getCachedRemoteOnline(certSha256, expectedUuid, false);
+    }
+
+    public static ComputerDetails getCachedRemoteOnline(String certSha256, String expectedUuid,
+                                                         boolean requireAuthenticatedServerInfo) {
         if (certSha256 == null || certSha256.isEmpty()) return null;
         CachedOnline entry = ONLINE_CACHE.get(certSha256);
         if (entry == null) return null;
@@ -442,6 +448,7 @@ public final class AuDeskBridgeManager {
                 entry.snapshot.uuid != null && !expectedUuid.equalsIgnoreCase(entry.snapshot.uuid)) {
             return null;
         }
+        if (requireAuthenticatedServerInfo && !entry.snapshot.httpsServerInfoSynced) return null;
         ComputerDetails copy = new ComputerDetails(entry.snapshot);
         copy.viaAuDeskBridge = true;
         copy.activeAddress = null;
@@ -452,13 +459,18 @@ public final class AuDeskBridgeManager {
 
     public static void recordRemoteOnline(String certSha256, ComputerDetails details) {
         if (certSha256 == null || certSha256.isEmpty() || details == null) return;
+        if (!details.httpsServerInfoSynced && (details.serverCert != null ||
+                details.pairState == PairingManager.PairState.PAIRED)) return;
         ComputerDetails copy = new ComputerDetails(details);
         copy.state = ComputerDetails.State.ONLINE;
         copy.viaAuDeskBridge = true;
         copy.activeAddress = null;
         copy.localAddress = null;
         copy.remoteAddress = null;
-        ONLINE_CACHE.put(certSha256, new CachedOnline(copy, System.currentTimeMillis() + remoteOnlineTtlMs));
+        long now = System.currentTimeMillis();
+        ONLINE_CACHE.compute(certSha256, (key, existing) ->
+                !copy.httpsServerInfoSynced && existing != null && existing.snapshot.httpsServerInfoSynced &&
+                        existing.expiresAtMs >= now ? existing : new CachedOnline(copy, now + remoteOnlineTtlMs));
     }
 
     public static void invalidateOnlineCache(String certSha256) {

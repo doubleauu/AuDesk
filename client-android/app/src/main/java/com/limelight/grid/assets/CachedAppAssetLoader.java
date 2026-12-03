@@ -100,29 +100,26 @@ public class CachedAppAssetLoader {
                 return null;
             }
 
-            InputStream in = networkLoader.getBitmapStream(tuple);
-            if (in != null) {
-                // Write the stream straight to disk
-                diskLoader.populateCacheWithStream(tuple, in);
-
-                // Close the network input stream
-                try {
-                    in.close();
-                } catch (IOException ignored) {}
-
-                // If there's a task associated with this load, we should return the bitmap
-                if (task != null) {
-                    // If the cached bitmap is valid, return it. Otherwise, we'll try the load again
-                    ScaledBitmap bmp = diskLoader.loadBitmapFromCache(tuple, (int) scalingDivider);
-                    if (bmp != null) {
-                        return bmp;
-                    }
-                }
-                else {
-                    // Otherwise it's a background load and we return nothing
-                    return null;
-                }
+            ScaledBitmap cached = diskLoader.loadBitmapFromCache(tuple, (int) scalingDivider);
+            if (cached != null) {
+                return cached;
             }
+
+            try (InputStream in = networkLoader.getBitmapStream(tuple)) {
+                if (in != null) {
+                    // Bridged loads may have written the cover while holding their loader lock.
+                    if (task == null) {
+                        if (!diskLoader.checkCacheExists(tuple)) diskLoader.populateCacheWithStream(tuple, in);
+                        return null;
+                    }
+                    ScaledBitmap bitmap = diskLoader.loadBitmapFromCache(tuple, (int) scalingDivider);
+                    if (bitmap != null) return bitmap;
+
+                    diskLoader.populateCacheWithStream(tuple, in);
+                    bitmap = diskLoader.loadBitmapFromCache(tuple, (int) scalingDivider);
+                    if (bitmap != null) return bitmap;
+                }
+            } catch (IOException ignored) {}
 
             // Wait 1 second with a bit of fuzz
             try {
@@ -146,6 +143,7 @@ public class CachedAppAssetLoader {
         private final WeakReference<ImageView> imageViewRef;
         private final WeakReference<TextView> textViewRef;
         private final boolean diskOnly;
+        private final long boxArtRevision = computer.boxArtRevision;
 
         private LoaderTuple tuple;
 
@@ -290,7 +288,8 @@ public class CachedAppAssetLoader {
             final LoaderTuple taskTuple = loaderTask.tuple;
 
             // Cancel the task if it's not already loading the same data
-            if (taskTuple == null || !taskTuple.equals(tuple)) {
+            if (taskTuple == null || !taskTuple.equals(tuple) ||
+                    loaderTask.boxArtRevision != tuple.computer.boxArtRevision) {
                 loaderTask.cancel(true);
             } else {
                 // It's already loading what we want

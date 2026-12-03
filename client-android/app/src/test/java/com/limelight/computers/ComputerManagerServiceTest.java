@@ -3,11 +3,19 @@ package com.limelight.computers;
 import android.content.Intent;
 import android.content.ServiceConnection;
 
+import com.limelight.binding.PlatformBinding;
+import com.limelight.grid.assets.DiskAssetLoader;
 import com.limelight.nvstream.ApolloRouteStore;
 import com.limelight.nvstream.AuDeskBridgeManager;
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.NvHTTP;
+import com.limelight.nvstream.http.PairingManager;
 
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
+import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
@@ -15,6 +23,9 @@ import org.robolectric.android.controller.ServiceController;
 import org.robolectric.annotation.Config;
 import org.robolectric.util.ReflectionHelpers;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.security.cert.X509Certificate;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -22,6 +33,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
+import static org.mockito.Mockito.*;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 33)
@@ -142,4 +154,231 @@ public class ComputerManagerServiceTest {
             controller.destroy();
         }
     }
+
+    private static final ComputerDetails.AddressTuple LOOPBACK =
+            new ComputerDetails.AddressTuple("127.0.0.1", 47989);
+    private static final ComputerDetails.AddressTuple LAN =
+            new ComputerDetails.AddressTuple("192.0.2.2", 47989);
+    private static final String APP_LIST =
+            "<root status_code='200'><App><AppTitle>Desktop</AppTitle><ID>1</ID></App></root>";
+
+    private ServiceController<TestService> controller;
+    private TestService service;
+    private ComputerManagerService.ComputerManagerBinder binder;
+
+    @Before
+    public void startService() {
+        controller = Robolectric.buildService(TestService.class).create();
+        service = controller.get();
+        binder = (ComputerManagerService.ComputerManagerBinder) service.onBind(null);
+        ApolloRouteStore.init(service);
+        ApolloRouteStore.clearCacheForTest();
+    }
+
+    @After
+    public void stopService() {
+        AuDeskBridgeManager.invalidateAllOnlineCache();
+        controller.destroy();
+    }
+
+    private ApolloRouteStore.Profile bindHost(String cert, String uuid, String name) {
+        ApolloRouteStore.Profile profile = new ApolloRouteStore.Profile("https://audesk.example.com",
+                "0123456789abcdef", name, cert, 3478, 3479, "", "", 1, uuid, true, false);
+        ApolloRouteStore.saveProfile(service, profile);
+        return profile;
+    }
+
+    @Test
+    public void deleteUnbindsMatchingUuidAndClearsCacheWithoutAffectingOtherProfiles() {
+        ApolloRouteStore.Profile profile = bindHost(CERT, UUID, "Test PC");
+        ApolloRouteStore.Profile other = bindHost("cd".repeat(32), "other-pc", "Test PC");
+        assertNotNull(binder.addAuDeskComputerBlocking(LOOPBACK, true, CERT));
+        assertNotNull(AuDeskBridgeManager.getCachedRemoteOnline(CERT, UUID));
+        ComputerDetails otherComputer = new ComputerDetails();
+        otherComputer.uuid = other.apolloUuid;
+        AuDeskBridgeManager.recordRemoteOnline(other.apolloCertSha256, otherComputer);
+
+        binder.removeComputer(new ComputerDetails(binder.getComputer(UUID)));
+
+        ApolloRouteStore.clearCacheForTest();
+        assertNull(binder.getComputer(UUID));
+        assertNull(ApolloRouteStore.findByCertSha256(profile.apolloCertSha256));
+        assertNull(AuDeskBridgeManager.getCachedRemoteOnline(CERT, UUID));
+        assertNotNull(ApolloRouteStore.findByCertSha256(other.apolloCertSha256));
+        assertNotNull(AuDeskBridgeManager.getCachedRemoteOnline(other.apolloCertSha256, other.apolloUuid));
+        assertNull("An in-flight pending reconciliation cannot restore a deleted host",
+                binder.addAuDeskComputerBlocking(LOOPBACK, true, CERT));
+        assertNull(binder.getComputer(UUID));
+    }
+
+    @Test
+    public void deleteCanMatchByPinnedCertAndIgnoresSameNameUnboundPc() throws Exception {
+        X509Certificate cert = PlatformBinding.getCryptoProvider(service).getClientCertificate();
+        String fingerprint = ApolloRouteStore.certificateSha256(cert);
+        bindHost(fingerprint, "", "Test PC");
+        assertNotNull(binder.addAuDeskComputerBlocking(LAN, false));
+        ComputerDetails pc = binder.getComputer(UUID);
+
+        binder.removeComputer(pc);
+        assertNotNull(ApolloRouteStore.findByCertSha256(fingerprint));
+
+        assertNotNull(binder.addAuDeskComputerBlocking(LAN, false));
+        pc = binder.getComputer(UUID);
+        pc.serverCert = cert;
+        binder.removeComputer(pc);
+        assertNull(ApolloRouteStore.findByCertSha256(fingerprint));
+    }
+
+    @Test
+    public void pairedPollBypassesAnUnsyncedRemoteCacheEntry() throws Exception {
+        bindHost(CERT, UUID, "Test PC");
+        ComputerDetails seed = new ComputerDetails();
+        seed.uuid = UUID;
+        seed.localAddress = LAN;
+        AuDeskBridgeManager.recordRemoteOnline(CERT, seed);
+        assertTrue(service.parallelPollPc(seed).details.viaAuDeskBridge);
+        assertEquals(0, service.httpPolls);
+
+        seed.serverCert = PlatformBinding.getCryptoProvider(service).getClientCertificate();
+        assertEquals(LAN, service.parallelPollPc(seed).details.activeAddress);
+        assertEquals(1, service.httpPolls);
+    }
+
+    @Test
+    public void pairingCommitsAuthenticatedFieldsAndPostPairCache() throws Exception {
+        bindHost(CERT, UUID, "Test PC (Sandbox)");
+        assertNotNull(binder.addAuDeskComputerBlocking(LOOPBACK, true, CERT));
+        X509Certificate cert = PlatformBinding.getCryptoProvider(service).getClientCertificate();
+        NvHTTP pairingHttp = mock(NvHTTP.class);
+        when(pairingHttp.getComputerDetails(true)).thenReturn(authenticatedInfo());
+
+        assertTrue(binder.commitPairedComputer(UUID, cert, pairingHttp, LOOPBACK, 47984, true));
+
+        ComputerDetails pc = binder.getComputer(UUID);
+        assertEquals(cert, pc.serverCert);
+        assertEquals(PairingManager.PairState.PAIRED, pc.pairState);
+        assertEquals(17, pc.permission);
+        assertEquals(987, pc.runningGameId);
+        assertEquals(List.of("Test Command"), pc.serverCommands);
+        assertTrue(pc.vDisplaySupported);
+        assertTrue(pc.vDisplayDriverReady);
+        assertTrue(pc.httpsServerInfoSynced);
+        assertNull(pc.activeAddress);
+        assertTrue(ApolloRouteStore.findByCertSha256(CERT).apolloPaired);
+        assertEquals("Test PC", ApolloRouteStore.findByCertSha256(CERT).hostName);
+        assertTrue(AuDeskBridgeManager.getCachedRemoteOnline(CERT, UUID, true).vDisplayDriverReady);
+
+        ComputerDatabaseManager db = new ComputerDatabaseManager(service);
+        try {
+            ComputerDetails saved = db.getComputerByUUID(UUID);
+            assertEquals(cert, saved.serverCert);
+            assertFalse(saved.httpsServerInfoSynced);
+        } finally {
+            db.close();
+        }
+    }
+
+    @Test
+    public void pairingSurvivesServerInfoFailureAndInvalidatesOldCache() throws Exception {
+        bindHost(CERT, UUID, "Test PC");
+        assertNotNull(binder.addAuDeskComputerBlocking(LOOPBACK, true, CERT));
+        assertNotNull(AuDeskBridgeManager.getCachedRemoteOnline(CERT, UUID));
+        X509Certificate cert = PlatformBinding.getCryptoProvider(service).getClientCertificate();
+        NvHTTP pairingHttp = mock(NvHTTP.class);
+        when(pairingHttp.getComputerDetails(true)).thenThrow(new IOException("Test timeout"));
+
+        assertTrue(binder.commitPairedComputer(UUID, cert, pairingHttp, LOOPBACK, 47984, true));
+
+        ComputerDetails pc = binder.getComputer(UUID);
+        assertEquals(cert, pc.serverCert);
+        assertEquals(PairingManager.PairState.PAIRED, pc.pairState);
+        assertFalse(pc.httpsServerInfoSynced);
+        assertNull(AuDeskBridgeManager.getCachedRemoteOnline(CERT, UUID));
+    }
+
+    @Test
+    public void appListPollRefreshesCapabilitiesAndCachesCoversOnItsOpenLease() throws Exception {
+        pollBridgedAppList(true);
+    }
+
+    @Test
+    public void appListPollDoesNotCacheUnsyncedPairedSnapshot() throws Exception {
+        pollBridgedAppList(false);
+    }
+
+    private void pollBridgedAppList(boolean serverInfoAvailable) throws Exception {
+        bindHost(CERT, UUID, "Test PC");
+        assertNotNull(binder.addAuDeskComputerBlocking(LOOPBACK, true, CERT));
+        ApolloRouteStore.Profile profile = ApolloRouteStore.findByCertSha256(CERT);
+        long generation = service.resetNetworkState(ComputerDetails.State.ONLINE);
+        ComputerDetails pc = binder.getComputer(UUID);
+        pc.serverCert = PlatformBinding.getCryptoProvider(service).getClientCertificate();
+        pc.pairState = PairingManager.PairState.PAIRED;
+        pc.rawAppList = APP_LIST;
+        ComputerDetails staleSeed = new ComputerDetails(pc);
+        staleSeed.serverCert = null;
+        PollingTuple tuple = ReflectionHelpers.callInstanceMethod(service, "findTuple",
+                ReflectionHelpers.ClassParameter.from(String.class, UUID));
+        List<ComputerDetails> snapshots = new CopyOnWriteArrayList<>();
+        ReflectionHelpers.setField(service, "listener", (ComputerManagerListener) snapshots::add);
+
+        AuDeskBridgeManager.Lease lease = mock(AuDeskBridgeManager.Lease.class);
+        ReflectionHelpers.setField(lease, "address", LOOPBACK);
+        ReflectionHelpers.setField(lease, "httpsPort", 47984);
+        when(lease.isValid()).thenReturn(true);
+        when(lease.isBridged()).thenReturn(true);
+
+        try (MockedStatic<AuDeskBridgeManager> bridge = mockStatic(AuDeskBridgeManager.class, CALLS_REAL_METHODS);
+             MockedConstruction<NvHTTP> requests = mockConstruction(NvHTTP.class, (http, construction) -> {
+                 assertEquals(pc.serverCert, construction.arguments().get(3));
+                 when(http.getAppListRaw()).thenReturn(APP_LIST);
+                 when(http.getComputerDetails(true)).thenAnswer(call -> {
+                     verify(lease, never()).close();
+                     return serverInfoAvailable ? authenticatedInfo() : new ComputerDetails();
+                 });
+                 when(http.getBoxArt(any(), anyLong())).thenAnswer(call -> {
+                     verify(lease, never()).close();
+                     return new ByteArrayInputStream(new byte[]{1, 2, 3});
+                 });
+             })) {
+            bridge.when(() -> AuDeskBridgeManager.acquire(eq(profile), any(),
+                    eq(AuDeskBridgeManager.Priority.INTERACTIVE), eq(false), isNull(), isNull())).thenReturn(lease);
+            ComputerManagerService.AppListResult result =
+                    binder.createAppListPoller(pc).fetchAppListRaw(staleSeed, tuple, generation);
+            assertEquals(APP_LIST, result.raw);
+            assertTrue(result.cachedBoxArt);
+            assertTrue(new DiskAssetLoader(service).getFile(UUID, 1).isFile());
+            assertEquals(serverInfoAvailable, pc.httpsServerInfoSynced);
+            assertEquals(serverInfoAvailable, pc.vDisplaySupported);
+            assertEquals(1, requests.constructed().size());
+            verify(lease).close();
+            ComputerDetails cached = AuDeskBridgeManager.getCachedRemoteOnline(CERT, UUID);
+            if (serverInfoAvailable) {
+                assertEquals(1, snapshots.size());
+                assertEquals(APP_LIST, snapshots.get(0).rawAppList);
+                assertTrue(snapshots.get(0).vDisplayDriverReady);
+                assertTrue(cached.httpsServerInfoSynced);
+                assertEquals(pc.serverCert, cached.serverCert);
+            } else {
+                assertTrue(snapshots.isEmpty());
+                assertNull(cached);
+            }
+        }
+    }
+
+    private static ComputerDetails authenticatedInfo() {
+        ComputerDetails result = new ComputerDetails();
+        result.uuid = UUID;
+        result.name = "Test PC";
+        result.state = ComputerDetails.State.ONLINE;
+        result.pairState = PairingManager.PairState.PAIRED;
+        result.httpsServerInfoSynced = true;
+        result.vDisplaySupported = true;
+        result.vDisplayDriverReady = true;
+        result.permission = 17;
+        result.runningGameId = 987;
+        result.serverCommands = List.of("Test Command");
+        return result;
+    }
+
 }

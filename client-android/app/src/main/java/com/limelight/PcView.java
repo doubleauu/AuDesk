@@ -672,30 +672,13 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
                         else if (pairState == PairState.PAIRED) {
                             boolean usedBridge = lease != null && lease.isBridged();
                             java.security.cert.X509Certificate pairedCert = pm.getPairedCert();
-                            // Persist pinned certificate & PAIRED state to SQLite BEFORE declaring success (#01).
-                            boolean committed = managerBinder.commitPairedComputer(computer.uuid, pairedCert, usedBridge);
+                            boolean committed = managerBinder.commitPairedComputer(computer.uuid, pairedCert,
+                                    httpConn, pairAddress, pairHttpsPort, usedBridge);
                             if (!committed) {
                                 message = getResources().getString(R.string.pair_fail);
                             } else {
                                 message = null;
                                 success = true;
-
-                                computer.serverCert = pairedCert;
-                                computer.pairState = PairState.PAIRED;
-                                computer.state = ComputerDetails.State.ONLINE;
-                                if (usedBridge) {
-                                    computer.viaAuDeskBridge = true;
-                                    computer.activeAddress = null;
-                                }
-
-                                if (auDeskProfile != null) {
-                                    ApolloRouteStore.markApolloPaired(PcView.this, auDeskProfile.apolloCertSha256, computer.uuid);
-                                    if (usedBridge) {
-                                        AuDeskBridgeManager.recordRemoteOnline(auDeskProfile.apolloCertSha256, computer);
-                                    }
-                                } else {
-                                    managerBinder.invalidateStateForComputer(computer.uuid);
-                                }
                             }
                         }
                         else {
@@ -729,7 +712,8 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
 
                         if (toastSuccess) {
                             // Open the app list after a successful pairing attempt
-                            doAppList(computer, true, false);
+                            ComputerDetails paired = managerBinder == null ? null : managerBinder.getComputer(computer.uuid);
+                            if (paired != null) doAppList(paired, true, false);
                         }
                         else {
                             // Start polling again if we're still in the foreground

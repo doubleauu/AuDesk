@@ -6,6 +6,7 @@ import java.io.StringReader;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.security.cert.X509Certificate;
 import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
@@ -18,6 +19,8 @@ import java.util.function.Supplier;
 import com.limelight.LimeLog;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.discovery.DiscoveryService;
+import com.limelight.grid.assets.DiskAssetLoader;
+import com.limelight.grid.assets.NetworkAssetLoader;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
@@ -144,6 +147,8 @@ public class ComputerManagerService extends Service {
             }
             synchronized (pollStateLock) {
                 if (networkGeneration.get() != generation || Thread.currentThread().isInterrupted()) return false;
+                candidate.rawAppList = details.rawAppList;
+                candidate.boxArtRevision = details.boxArtRevision;
                 if (candidate.state == ComputerDetails.State.ONLINE) {
                     ComputerDetails saved = dbManager.getComputerByUUID(candidate.uuid);
                     if (!newPc && saved == null) return false;
@@ -154,7 +159,8 @@ public class ComputerManagerService extends Service {
                     } else {
                         dbManager.updateComputer(candidate);
                     }
-                    if (result != null) AuDeskBridgeManager.recordRemoteOnline(result.remoteCert, result.details);
+                    ApolloRouteStore.refreshSandboxHostName(ApolloRouteStore.findByCert(candidate.serverCert), candidate);
+                    if (result != null) AuDeskBridgeManager.recordRemoteOnline(result.remoteCert, candidate);
                 }
                 details.update(candidate);
                 if (!newPc) publishSnapshot(details);
@@ -290,9 +296,9 @@ public class ComputerManagerService extends Service {
             return ComputerManagerService.this.addAuDeskComputerBlocking(probeAddr, isBridged, certSha256);
         }
 
-        /** Persists newly pinned serverCert & PAIRED state to SQLite immediately after pairing (#01). */
-        public boolean commitPairedComputer(String uuid, java.security.cert.X509Certificate serverCert, boolean viaAuDeskBridge) {
-            return ComputerManagerService.this.commitPairedComputer(uuid, serverCert, viaAuDeskBridge);
+        public boolean commitPairedComputer(String uuid, X509Certificate serverCert, NvHTTP http,
+                                            ComputerDetails.AddressTuple address, int httpsPort, boolean bridged) {
+            return ComputerManagerService.this.commitPairedComputer(uuid, serverCert, http, address, httpsPort, bridged);
         }
 
         public void removeComputer(ComputerDetails computer) {
@@ -610,6 +616,8 @@ public class ComputerManagerService extends Service {
     }
 
     private ComputerDetails persistAuDeskComputer(ComputerDetails polled, String certSha256) {
+        // Pending reconciliation may finish after the user has removed the binding.
+        if (certSha256 != null && ApolloRouteStore.findByCertSha256(certSha256) == null) return null;
         if (!getLocalDatabaseReference()) return null;
         try {
             ComputerDetails existing = dbManager.getComputerByUUID(polled.uuid);
@@ -631,21 +639,29 @@ public class ComputerManagerService extends Service {
         }
     }
 
-    public boolean commitPairedComputer(String uuid, java.security.cert.X509Certificate serverCert, boolean viaAuDeskBridge) {
+    private boolean commitPairedComputer(String uuid, X509Certificate serverCert, NvHTTP http,
+                                         ComputerDetails.AddressTuple address, int httpsPort, boolean bridged) {
         if (uuid == null || serverCert == null) return false;
         PollingTuple matched = findTuple(uuid);
         if (matched == null) return false;
 
         synchronized (matched.networkLock) {
+            long generation = networkGeneration.get();
+            // PairingManager has installed the new pin. The caller still owns the pairing route.
+            ComputerDetails refreshed = readAuthenticatedServerInfo(http, uuid);
             synchronized (pollStateLock) {
                 if (findTuple(uuid) != matched || !getLocalDatabaseReference()) return false;
                 ComputerDetails candidate = new ComputerDetails(matched.computer);
                 candidate.serverCert = serverCert;
                 candidate.pairState = PairingManager.PairState.PAIRED;
                 candidate.state = ComputerDetails.State.ONLINE;
-                if (viaAuDeskBridge) {
-                    candidate.viaAuDeskBridge = true;
-                    candidate.activeAddress = null;
+                candidate.httpsServerInfoSynced = false;
+                if (refreshed != null && networkGeneration.get() == generation) {
+                    applyServerInfo(candidate, refreshed, address, httpsPort, bridged);
+                } else {
+                    candidate.viaAuDeskBridge = bridged;
+                    candidate.activeAddress = bridged ? null : address;
+                    candidate.httpsPort = httpsPort;
                 }
                 try {
                     ComputerDetails existing = dbManager.getComputerByUUID(uuid);
@@ -658,6 +674,18 @@ public class ComputerManagerService extends Service {
                         return false;
                     }
                     matched.computer.update(candidate);
+                    matched.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
+                    ApolloRouteStore.Profile profile = ApolloRouteStore.findForComputer(candidate, false);
+                    if (profile != null) {
+                        ApolloRouteStore.markApolloPaired(this, profile.apolloCertSha256, uuid);
+                        ApolloRouteStore.refreshSandboxHostName(profile, candidate);
+                        if (bridged && candidate.httpsServerInfoSynced) {
+                            AuDeskBridgeManager.recordRemoteOnline(profile.apolloCertSha256, candidate);
+                        } else {
+                            AuDeskBridgeManager.invalidateOnlineCache(profile.apolloCertSha256);
+                        }
+                    }
+                    publishSnapshot(matched.computer);
                     return true;
                 } finally {
                     releaseLocalDatabaseReference();
@@ -675,6 +703,15 @@ public class ComputerManagerService extends Service {
             synchronized (pollStateLock) {
                 dbManager.deleteComputer(computer);
                 PollingTuple tuple = findTuple(computer.uuid);
+                ApolloRouteStore.Profile profile = ApolloRouteStore.findForComputer(
+                        tuple == null ? computer : tuple.computer, false);
+                if (profile == null && tuple != null) {
+                    profile = ApolloRouteStore.findForComputer(computer, false);
+                }
+                if (profile != null) {
+                    ApolloRouteStore.removeProfile(this, profile.apolloCertSha256);
+                    AuDeskBridgeManager.invalidateOnlineCache(profile.apolloCertSha256);
+                }
                 if (tuple == null) return;
                 synchronized (pollingTuples) {
                     if (tuple.thread != null) {
@@ -791,7 +828,8 @@ public class ComputerManagerService extends Service {
     PollResult parallelPollPc(ComputerDetails details) throws InterruptedException {
         ApolloRouteStore.Profile v2Profile = ApolloRouteStore.findForComputer(details);
         if (v2Profile != null) {
-            ComputerDetails cached = AuDeskBridgeManager.getCachedRemoteOnline(v2Profile.apolloCertSha256, details.uuid);
+            ComputerDetails cached = AuDeskBridgeManager.getCachedRemoteOnline(
+                    v2Profile.apolloCertSha256, details.uuid, details.serverCert != null);
             if (cached != null) return new PollResult(cached);
         }
         ParallelPollTuple localInfo = new ParallelPollTuple(details.localAddress, details);
@@ -931,6 +969,7 @@ public class ComputerManagerService extends Service {
             for (PollingTuple tuple : snapshotTuples()) {
                 tuple.lastSuccessfulPollMs = 0;
                 tuple.computer.state = state;
+                tuple.computer.httpsServerInfoSynced = false;
                 publishSnapshot(tuple.computer);
             }
             return generation;
@@ -1006,6 +1045,44 @@ public class ComputerManagerService extends Service {
         return binder;
     }
 
+    private static ComputerDetails readAuthenticatedServerInfo(NvHTTP http, String uuid) {
+        try {
+            ComputerDetails details = http.getComputerDetails(true);
+            if (details.httpsServerInfoSynced && uuid.equals(details.uuid)) return details;
+        } catch (IOException | XmlPullParserException ignored) {
+            // App-list polling can retry capability discovery after a temporary error.
+        }
+        return null;
+    }
+
+    private static void applyServerInfo(ComputerDetails current, ComputerDetails refreshed,
+                                        ComputerDetails.AddressTuple address, int httpsPort, boolean bridged) {
+        refreshed.rawAppList = current.rawAppList;
+        refreshed.boxArtRevision = current.boxArtRevision;
+        refreshed.viaAuDeskBridge = bridged;
+        if (bridged) {
+            refreshed.localAddress = null;
+            refreshed.remoteAddress = null;
+            refreshed.externalPort = current.externalPort;
+        } else {
+            refreshed.activeAddress = address;
+        }
+        if (httpsPort != 0) refreshed.httpsPort = httpsPort;
+        current.update(refreshed);
+    }
+
+    static class AppListResult {
+        final String raw;
+        final List<NvApp> apps;
+        final boolean cachedBoxArt;
+
+        AppListResult(String raw, List<NvApp> apps, boolean cachedBoxArt) {
+            this.raw = raw;
+            this.apps = apps;
+            this.cachedBoxArt = cachedBoxArt;
+        }
+    }
+
     public class ApplistPoller {
         private Thread thread;
         private final ComputerDetails computer;
@@ -1054,7 +1131,8 @@ public class ComputerManagerService extends Service {
                         synchronized (pollStateLock) {
                             generation = networkGeneration.get();
                             tuple = computer.uuid == null ? null : findTuple(computer.uuid);
-                            seed = new ComputerDetails(tuple == null ? computer : tuple.computer);
+                            if (tuple == null) break;
+                            seed = new ComputerDetails(tuple.computer);
                             if (seed.state != ComputerDetails.State.ONLINE ||
                                     seed.pairState != PairingManager.PairState.PAIRED) {
                                 publishSnapshot(seed);
@@ -1065,10 +1143,11 @@ public class ComputerManagerService extends Service {
                         if (seed.uuid == null) continue;
 
                         try {
-                            String appList = fetchAppListRaw(seed, tuple, generation);
+                            AppListResult result = fetchAppListRaw(seed, tuple, generation);
                             if (networkGeneration.get() != generation) continue;
 
-                            List<NvApp> list = NvHTTP.getAppListByReader(new StringReader(appList));
+                            String appList = result.raw;
+                            List<NvApp> list = result.apps;
                             if (list.isEmpty()) {
                                 LimeLog.warning("Empty app list received from "+computer.uuid);
 
@@ -1093,9 +1172,10 @@ public class ComputerManagerService extends Service {
                                 }
 
                                 synchronized (pollStateLock) {
-                                    if (networkGeneration.get() != generation || thread == null) continue;
-                                    ComputerDetails current = tuple == null ? computer : tuple.computer;
+                                    if (!isCurrent(tuple, generation) || thread == null) continue;
+                                    ComputerDetails current = tuple.computer;
                                     current.rawAppList = appList;
+                                    if (result.cachedBoxArt) current.boxArtRevision++;
                                     receivedAppList = true;
                                     publishSnapshot(current);
                                 }
@@ -1115,69 +1195,83 @@ public class ComputerManagerService extends Service {
             thread.start();
         }
 
-        private String fetchAppListRaw(ComputerDetails computer, PollingTuple tuple, long generation) throws IOException {
+        private boolean isCurrent(PollingTuple tuple, long generation) {
+            return networkGeneration.get() == generation && !Thread.currentThread().isInterrupted() &&
+                    findTuple(tuple.computer.uuid) == tuple;
+        }
+
+        AppListResult fetchAppListRaw(ComputerDetails seed, PollingTuple tuple, long generation)
+                throws IOException, XmlPullParserException {
             com.limelight.nvstream.http.LimelightCryptoProvider crypto =
                     PlatformBinding.getCryptoProvider(ComputerManagerService.this);
-            ApolloRouteStore.Profile auDeskProfile = ApolloRouteStore.findForComputer(computer);
+            ApolloRouteStore.Profile profile = ApolloRouteStore.findForComputer(seed);
+            ComputerDetails.AddressTuple direct = seed.activeAddress;
+            boolean hasDirectAddress = direct != null && !seed.viaAuDeskBridge &&
+                    !AuDeskBridgeManager.isLoopbackAddress(direct);
 
-            // 1. Try direct address if present and not marked bridged/loopback.
-            ComputerDetails.AddressTuple directAddress = computer.activeAddress;
-            boolean hasDirectAddress = directAddress != null && !computer.viaAuDeskBridge &&
-                    !AuDeskBridgeManager.isLoopbackAddress(directAddress);
             if (hasDirectAddress) {
                 try {
-                    NvHTTP directHttp = new NvHTTP(directAddress, computer.httpsPort,
-                            idManager.getUniqueId(), computer.serverCert, crypto);
-                    if (tuple != null) {
-                        synchronized (tuple.networkLock) {
-                            return directHttp.getAppListRaw();
-                        }
-                    }
-                    return directHttp.getAppListRaw();
-                } catch (IOException directErr) {
-                    if (auDeskProfile == null) {
-                        throw directErr;
-                    }
-                    LimeLog.info("Direct app list failed, falling back to AuDesk lease: " + directErr.getMessage());
-                }
-            }
-
-            if (auDeskProfile == null) {
-                throw new IOException("No active address for " + computer.name);
-            }
-
-            // 2. Acquire an INTERACTIVE AuDesk route lease and hold it open until the full XML response is read (#02).
-            try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquire(
-                    auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, false, null,
-                    hasDirectAddress ? directAddress : null)) {
-                if (lease == null) {
-                    throw new IOException("Unable to acquire AuDesk tunnel for app list");
-                }
-                NvHTTP tunnelHttp = new NvHTTP(lease.address, lease.httpsPort,
-                        idManager.getUniqueId(), computer.serverCert, crypto);
-                String raw;
-                if (tuple != null) {
                     synchronized (tuple.networkLock) {
-                        if (!lease.isValid()) {
-                            throw new IOException("AuDesk lease preempted before app list request");
-                        }
-                        raw = tunnelHttp.getAppListRaw();
+                        return pollAppList(tuple, generation, null, direct, seed.httpsPort, null);
                     }
-                } else {
-                    if (!lease.isValid()) {
-                        throw new IOException("AuDesk lease preempted before app list request");
-                    }
-                    raw = tunnelHttp.getAppListRaw();
+                } catch (IOException directErr) {
+                    if (profile == null) throw directErr;
                 }
-                if (lease.isBridged()) {
-                    synchronized (pollStateLock) {
-                        if (networkGeneration.get() == generation) {
-                            AuDeskBridgeManager.recordRemoteOnline(auDeskProfile.apolloCertSha256, computer);
-                        }
-                    }
-                }
-                return raw;
             }
+
+            if (profile == null) throw new IOException("No active address for app list");
+            try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquire(
+                    profile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, false, null,
+                    hasDirectAddress ? direct : null)) {
+                if (lease == null) throw new IOException("Unable to acquire AuDesk tunnel for app list");
+                synchronized (tuple.networkLock) {
+                    return pollAppList(tuple, generation, profile, lease.address, lease.httpsPort, lease);
+                }
+            }
+        }
+
+        private AppListResult pollAppList(PollingTuple tuple, long generation, ApolloRouteStore.Profile profile,
+                                          ComputerDetails.AddressTuple address, int httpsPort, AuDeskBridgeManager.Lease lease)
+                throws IOException, XmlPullParserException {
+            ComputerDetails current = tuple.computer;
+            X509Certificate cert;
+            boolean needsServerInfo;
+            synchronized (pollStateLock) {
+                if (!isCurrent(tuple, generation) || (lease != null && !lease.isValid())) {
+                    throw new IOException("App-list route expired");
+                }
+                cert = current.serverCert;
+                needsServerInfo = cert != null && !current.httpsServerInfoSynced;
+            }
+
+            boolean bridged = lease != null && lease.isBridged();
+            NvHTTP http = new NvHTTP(address, httpsPort, idManager.getUniqueId(), cert,
+                    PlatformBinding.getCryptoProvider(ComputerManagerService.this));
+            String raw = http.getAppListRaw();
+            if (needsServerInfo && (lease == null || lease.isValid()) && !Thread.currentThread().isInterrupted()) {
+                ComputerDetails refreshed = readAuthenticatedServerInfo(http, current.uuid);
+                synchronized (pollStateLock) {
+                    if (refreshed != null && isCurrent(tuple, generation) &&
+                            (lease == null || lease.isValid())) {
+                        applyServerInfo(current, refreshed, address, httpsPort, bridged);
+                        ApolloRouteStore.refreshSandboxHostName(ApolloRouteStore.findByCert(current.serverCert), current);
+                        publishSnapshot(current);
+                    }
+                }
+            }
+
+            List<NvApp> apps = NvHTTP.getAppListByReader(new StringReader(raw));
+            boolean cachedArt = bridged && isCurrent(tuple, generation) &&
+                    NetworkAssetLoader.prefetchBoxArt(new DiskAssetLoader(ComputerManagerService.this),
+                            current, apps, http, lease);
+            if (bridged) {
+                synchronized (pollStateLock) {
+                    if (isCurrent(tuple, generation) && lease.isValid() && current.httpsServerInfoSynced) {
+                        AuDeskBridgeManager.recordRemoteOnline(profile.apolloCertSha256, current);
+                    }
+                }
+            }
+            return new AppListResult(raw, apps, cachedArt);
         }
 
         public void stop() {

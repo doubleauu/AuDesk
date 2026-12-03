@@ -69,7 +69,8 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
     private SpinnerDialog blockingLoadSpinner;
     private String lastRawApplist;
     private int lastRunningAppId;
-    private boolean suspendGridUpdates;
+    private long lastBoxArtRevision;
+    private volatile boolean suspendGridUpdates;
     private boolean inForeground;
     private boolean showHiddenApps;
     private HashSet<Integer> hiddenAppIds = new HashSet<>();
@@ -107,11 +108,13 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
                     localBinder.waitForReady();
 
                     // Get the computer object
-                    computer = localBinder.getComputer(uuidString);
-                    if (computer == null) {
+                    ComputerDetails initial = localBinder.getComputer(uuidString);
+                    if (initial == null) {
                         finish();
                         return;
                     }
+
+                    computer = new ComputerDetails(initial);
 
                     // Add a launcher shortcut for this PC (forced, since this is user interaction)
                     shortcutHelper.createAppViewShortcut(computer, true, getIntent().getBooleanExtra(NEW_PAIR_EXTRA, false));
@@ -206,74 +209,8 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
         managerBinder.startPolling(new ComputerManagerListener() {
             @Override
             public void notifyComputerUpdated(final ComputerDetails details) {
-                // Do nothing if updates are suspended
-                if (suspendGridUpdates) {
-                    return;
-                }
-
-                // Don't care about other computers
-                if (!details.uuid.equalsIgnoreCase(uuidString)) {
-                    return;
-                }
-
-                if (details.state == ComputerDetails.State.OFFLINE) {
-                    // The PC is unreachable now
-                    AppView.this.runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            // Display a toast to the user and quit the activity
-                            Toast.makeText(AppView.this, R.string.lost_connection, Toast.LENGTH_SHORT).show();
-                            finish();
-                        }
-                    });
-
-                    return;
-                }
-
-                // Close immediately if the PC is no longer paired
-                if (details.state == ComputerDetails.State.ONLINE && details.pairState != PairingManager.PairState.PAIRED) {
-                    AppView.this.runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            // Disable shortcuts referencing this PC for now
-                            shortcutHelper.disableComputerShortcut(details,
-                                    getResources().getString(R.string.scut_not_paired));
-
-                            // Display a toast to the user and quit the activity
-                            Toast.makeText(AppView.this, R.string.scut_not_paired, Toast.LENGTH_SHORT).show();
-                            finish();
-                        }
-                    });
-
-                    return;
-                }
-
-                // App list is the same or empty
-                if (details.rawAppList == null || details.rawAppList.equals(lastRawApplist)) {
-
-                    // Let's check if the running app ID changed
-                    if (details.runningGameId != lastRunningAppId) {
-                        // Update the currently running game using the app ID
-                        lastRunningAppId = details.runningGameId;
-                        updateUiWithServerinfo(details);
-                    }
-
-                    return;
-                }
-
-                lastRunningAppId = details.runningGameId;
-                lastRawApplist = details.rawAppList;
-
-                try {
-                    updateUiWithAppList(NvHTTP.getAppListByReader(new StringReader(details.rawAppList)));
-                    updateUiWithServerinfo(details);
-
-                    if (blockingLoadSpinner != null) {
-                        blockingLoadSpinner.dismiss();
-                        blockingLoadSpinner = null;
-                    }
-                } catch (XmlPullParserException | IOException e) {
-                    e.printStackTrace();
+                if (uuidString.equalsIgnoreCase(details.uuid)) {
+                    runOnUiThread(() -> applyComputerUpdate(details));
                 }
             }
         });
@@ -552,7 +489,7 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
             case START_WITH_QUIT:
             case START_WITH_QUIT_VDISPLAY: {
                 boolean withVDiaplay = itemId == START_WITH_QUIT_VDISPLAY;
-                if (withVDiaplay && !(computer.vDisplaySupported && computer.vDisplayDriverReady)) {
+                if (withVDiaplay && hasVirtualDisplayProblem()) {
                     UiHelper.displayVdisplayConfirmationDialog(
                         AppView.this,
                         computer,
@@ -579,7 +516,7 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
             case START_OR_RESUME_ID:
             case START_WITH_VDISPLAY: {
                 boolean withVDiaplay = itemId == START_WITH_VDISPLAY;
-                if (withVDiaplay && !(computer.vDisplaySupported && computer.vDisplayDriverReady)) {
+                if (withVDiaplay && hasVirtualDisplayProblem()) {
                     UiHelper.displayVdisplayConfirmationDialog(
                             AppView.this,
                             computer,
@@ -661,6 +598,50 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
             default: {
                 return super.onContextItemSelected(item);
             }
+        }
+    }
+
+    private boolean hasVirtualDisplayProblem() {
+        return computer.httpsServerInfoSynced && !(computer.vDisplaySupported && computer.vDisplayDriverReady);
+    }
+
+    void applyComputerUpdate(ComputerDetails details) {
+        computer.update(details);
+        if (suspendGridUpdates) return;
+
+        if (details.state == ComputerDetails.State.OFFLINE) {
+            Toast.makeText(this, R.string.lost_connection, Toast.LENGTH_SHORT).show();
+            finish();
+            return;
+        }
+        if (details.state == ComputerDetails.State.ONLINE &&
+                details.pairState != PairingManager.PairState.PAIRED) {
+            shortcutHelper.disableComputerShortcut(details, getResources().getString(R.string.scut_not_paired));
+            Toast.makeText(this, R.string.scut_not_paired, Toast.LENGTH_SHORT).show();
+            finish();
+            return;
+        }
+
+        boolean appsChanged = details.rawAppList != null && !details.rawAppList.equals(lastRawApplist);
+        if (appsChanged) {
+            try {
+                updateUiWithAppList(NvHTTP.getAppListByReader(new StringReader(details.rawAppList)));
+                lastRawApplist = details.rawAppList;
+                if (blockingLoadSpinner != null) {
+                    blockingLoadSpinner.dismiss();
+                    blockingLoadSpinner = null;
+                }
+            } catch (XmlPullParserException | IOException e) {
+                e.printStackTrace();
+            }
+        }
+        if (appsChanged || details.runningGameId != lastRunningAppId) {
+            lastRunningAppId = details.runningGameId;
+            updateUiWithServerinfo(details);
+        }
+        if (details.boxArtRevision != lastBoxArtRevision) {
+            lastBoxArtRevision = details.boxArtRevision;
+            appGridAdapter.notifyDataSetChanged();
         }
     }
 
@@ -799,7 +780,7 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
                         openContextMenu(arg1);
                     }
                 } else {
-                    if (prefConfig.useVirtualDisplay && !(computer.vDisplaySupported && computer.vDisplayDriverReady)) {
+                    if (prefConfig.useVirtualDisplay && hasVirtualDisplayProblem()) {
                         UiHelper.displayVdisplayConfirmationDialog(
                                 AppView.this,
                                 computer,
