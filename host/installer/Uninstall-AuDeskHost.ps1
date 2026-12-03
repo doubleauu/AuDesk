@@ -37,21 +37,24 @@ function Test-PathChainSafe {
 function ConvertTo-JsonArray {
     param([AllowNull()]$Items)
     if ($null -eq $Items) { return '[]' }
-    $arr = @($Items)
-    if ($arr.Count -eq 0) { return '[]' }
-    if ($arr.Count -eq 1) { return '[' + ($arr[0] | ConvertTo-Json -Compress -Depth 6) + ']' }
-    return ($arr | ConvertTo-Json -Compress -Depth 6)
+    return (ConvertTo-Json -InputObject @($Items) -Compress -Depth 100)
 }
 
 function Test-IsAuDeskHookEntry {
     param([AllowNull()]$Item)
-    if ($null -eq $Item) { return $false }
-    $cmdRegex = '^\s*"?[^"]*audesk-hook\.exe"?\s+(cursor\s+(small|restore)|lock\s+(cancel|pause|end))\s*$'
+    if ($Item -isnot [PSCustomObject]) { return $false }
+    if (@($Item.PSObject.Properties.Name | Where-Object { $_ -notin @('do', 'undo', 'pause', 'elevated') }).Count) { return $false }
+    if ($Item.PSObject.Properties['elevated'] -and ($Item.elevated -isnot [bool] -or $Item.elevated)) { return $false }
+
+    # Match one executable token and one verb. Reject shell operators, expansion and trailing commands.
+    $cmdRegex = '\A[ \t]*(?:"(?:(?:[a-z]:)?[\w .()\\/-]*[\\/])?audesk-hook\.exe"|(?:(?:[a-z]:)?[\w.\\/-]*[\\/])?audesk-hook\.exe)[ \t]+(?:cursor[ \t]+(?:small|restore)|lock[ \t]+(?:cancel|pause|end))[ \t]*\z'
     $sawCommand = $false
+    # Recognize the obsolete pause field so upgrades can remove old AuDesk-only entries.
     foreach ($prop in @('do', 'undo', 'pause')) {
         $val = $Item.$prop
         if ($null -eq $val) { continue }
-        if ($val -isnot [string] -or $val.Trim() -eq '') { continue }
+        if ($val -isnot [string]) { return $false }
+        if ($val -match '\A[ \t]*\z') { continue }
         $sawCommand = $true
         if ($val -notmatch $cmdRegex) {
             return $false
@@ -66,14 +69,14 @@ function Remove-AuDeskHooksFromJson {
     $trimmed = if ($null -eq $ExistingJson) { '' } else { $ExistingJson.Trim() }
     if ($trimmed -eq '') { return $result }
     try {
-        $parsed = $trimmed | ConvertFrom-Json
+        $parsed = ('{"items":' + $trimmed + '}') | ConvertFrom-Json
+        if ($parsed.items -isnot [array]) { throw 'Expected a JSON array.' }
     } catch {
-        Write-Warning "Skipping non-JSON hook line in sunshine.conf: $_"
+        Write-Warning 'Skipping hook value in sunshine.conf because it is not a valid JSON array.'
         return $result
     }
     $kept = New-Object System.Collections.Generic.List[object]
-    foreach ($item in @($parsed)) {
-        if ($null -eq $item) { continue }
+    foreach ($item in $parsed.items) {
         if (Test-IsAuDeskHookEntry -Item $item) {
             $result.Changed = $true
         } else {
