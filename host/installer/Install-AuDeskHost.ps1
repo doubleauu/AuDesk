@@ -36,6 +36,21 @@ function Copy-FileIfDifferent {
     Copy-Item -Force -LiteralPath $srcNorm -Destination $dstNorm
 }
 
+function Set-ServiceBinaryPath {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('create', 'config')][string]$Action,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$BinaryPath
+    )
+    # Windows PowerShell can strip quotes and split a spaced binPath when calling sc.exe directly.
+    $quotedBinaryPath = '"' + $BinaryPath.Replace('"', '\"') + '"'
+    $arguments = '{0} {1} binPath= {2} start= auto' -f $Action, $Name, $quotedBinaryPath
+    if ($Action -eq 'create') { $arguments += ' DisplayName= "AuDesk Host Service"' }
+    $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
+    $process = Start-Process -FilePath $sc -ArgumentList $arguments -NoNewWindow -Wait -PassThru
+    if ($process.ExitCode -ne 0) { throw "sc.exe $Action failed for $Name (exit $($process.ExitCode))" }
+}
+
 function ConvertTo-JsonArray {
     param([AllowNull()]$Items)
     if ($null -eq $Items) { return '[]' }
@@ -244,13 +259,11 @@ if ($resolvedOperatorSid -ne '') {
 }
 
 if (-not (Get-Service -Name $svcName -ErrorAction SilentlyContinue)) {
-    & sc.exe create $svcName binPath= $svcBinPath start= auto DisplayName= "AuDesk Host Service" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed for $svcName (exit $LASTEXITCODE)" }
+    Set-ServiceBinaryPath -Action create -Name $svcName -BinaryPath $svcBinPath
     & sc.exe description $svcName "AuDesk WireGuard-free ICE/QUIC Relay and LAN Discovery Service" | Out-Null
     & sc.exe failure $svcName reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
 } else {
-    & sc.exe config $svcName binPath= $svcBinPath start= auto | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed for $svcName (exit $LASTEXITCODE)" }
+    Set-ServiceBinaryPath -Action config -Name $svcName -BinaryPath $svcBinPath
 }
 
 # 5. Scoped Windows Firewall rules (ICE UDP 47320-47399 + LAN probe UDP 49017).
