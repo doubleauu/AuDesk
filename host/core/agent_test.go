@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,8 @@ import (
 	"audesk/server/store"
 	"audesk/server/stun"
 	"audesk/transport"
+
+	"github.com/quic-go/quic-go"
 )
 
 func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
@@ -59,12 +62,17 @@ func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
 
 	tmpDir := t.TempDir()
 	settingsPath := filepath.Join(tmpDir, "settings.json")
+	var overrideCalls atomic.Int32
 	agent, err := NewAgent(AgentOptions{
 		ConfigPath:       settingsPath,
 		LogPath:          filepath.Join(tmpDir, "host.log"),
 		LANProbePort:     0,
 		AllowHTTPForTest: true,
 		AllowLoopbackICE: true,
+		ServeConnOverride: func(conn *quic.Conn) error {
+			overrideCalls.Add(1)
+			return transport.ServeHost(conn)
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -98,13 +106,16 @@ func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
 	clientPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 	_, clientFP, _ := protocol.ParseCertificatePEM(clientPEM)
 
-	signedPost := func(path string, fpHeader string, body any, out any) {
+	signedRequest := func(method, path, fpHeader string, body any, out any) {
 		t.Helper()
-		raw, _ := json.Marshal(body)
+		var raw []byte
+		if body != nil {
+			raw, _ = json.Marshal(body)
+		}
 		ts := strconv.FormatInt(time.Now().Unix(), 10)
 		nonce, _ := protocol.RandomToken(16)
-		sig, _ := protocol.SignRequest(clientKey, "POST", path, ts, nonce, raw)
-		req, _ := http.NewRequest("POST", httpSrv.URL+path, bytes.NewReader(raw))
+		sig, _ := protocol.SignRequest(clientKey, method, path, ts, nonce, raw)
+		req, _ := http.NewRequest(method, httpSrv.URL+path, bytes.NewReader(raw))
 		if fpHeader != "" {
 			req.Header.Set(protocol.HeaderClient, fpHeader)
 		}
@@ -112,16 +123,19 @@ func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
 		req.Header.Set(protocol.HeaderNonce, nonce)
 		req.Header.Set(protocol.HeaderSignature, sig)
 		resp, err := http.DefaultClient.Do(req)
-		if err != nil || resp.StatusCode != http.StatusOK {
-			t.Fatalf("POST %s failed: err=%v status=%v", path, err, resp)
+		if err != nil {
+			t.Fatalf("%s request failed: %v", method, err)
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s request returned %d", method, resp.StatusCode)
+		}
 		if out != nil {
 			_ = json.NewDecoder(resp.Body).Decode(out)
 		}
 	}
 
-	signedPost("/api/v2/pair/claim", "", protocol.ClaimPairRequest{
+	signedRequest("POST", "/api/v2/pair/claim", "", protocol.ClaimPairRequest{
 		PairCode:      pairResp.PairCode,
 		DeviceName:    "Test-Tablet",
 		ClientCertPEM: clientPEM,
@@ -141,28 +155,15 @@ func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
 	defer clientRelay.Close()
 
 	var created protocol.CreateSessionResponse
-	signedPost("/api/v2/hosts/"+pubCfg.HostID+"/sessions", clientFP, protocol.CreateSessionRequest{
+	sessionsPath := "/api/v2/hosts/" + pubCfg.HostID + "/sessions"
+	signedRequest("POST", sessionsPath, clientFP, protocol.CreateSessionRequest{
 		Mode:       protocol.SessionModeRelay,
 		RelayOffer: &protocol.RelayOffer{Fingerprint: clientRelay.Fingerprint(), Family: "ipv4"},
 	}, &created)
 
 	// Poll answer.
 	var status protocol.SessionStatusResponse
-	path := "/api/v2/hosts/" + pubCfg.HostID + "/sessions/" + created.ID
-	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	nonce, _ := protocol.RandomToken(16)
-	sig, _ := protocol.SignRequest(clientKey, "GET", path, ts, nonce, nil)
-	req, _ := http.NewRequest("GET", httpSrv.URL+path, nil)
-	req.Header.Set(protocol.HeaderClient, clientFP)
-	req.Header.Set(protocol.HeaderTime, ts)
-	req.Header.Set(protocol.HeaderNonce, nonce)
-	req.Header.Set(protocol.HeaderSignature, sig)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET session failed: err=%v status=%v", err, resp)
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&status)
-	resp.Body.Close()
+	signedRequest("GET", sessionsPath+"/"+created.ID, clientFP, nil, &status)
 	if status.Status != "answered" || status.RelayAnswer == nil {
 		t.Fatalf("expected answered relay session, got %+v", status)
 	}
@@ -186,6 +187,33 @@ func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
 	snap := agent.Snapshot()
 	if !snap.ServerOnline || len(snap.ActiveTunnels) == 0 {
 		t.Fatalf("expected online agent with active tunnel, got %+v", snap)
+	}
+
+	// An abandoned, answered offer must stop its host handshake without waiting
+	// for the QUIC timeout or disturbing a working stream from the same client.
+	var abandoned protocol.CreateSessionResponse
+	signedRequest("POST", sessionsPath, clientFP, protocol.CreateSessionRequest{
+		Mode: protocol.SessionModeRelay, RelayOffer: &protocol.RelayOffer{Fingerprint: clientRelay.Fingerprint()},
+	}, &abandoned)
+	var abandonedStatus protocol.SessionStatusResponse
+	signedRequest("GET", sessionsPath+"/"+abandoned.ID, clientFP, nil, &abandonedStatus)
+	if abandonedStatus.Status != "answered" {
+		t.Fatal("host did not answer the abandoned offer")
+	}
+	signedRequest("DELETE", sessionsPath+"/"+abandoned.ID, clientFP, nil, nil)
+	signedRequest("GET", sessionsPath+"/"+abandoned.ID, clientFP, nil, &abandonedStatus)
+	if abandonedStatus.Status != "cancelled" || relSrv.Stats().ActiveSessions != 1 {
+		t.Fatal("abandoned offer did not release its relay ticket")
+	}
+	cancelDeadline := time.Now().Add(1200 * time.Millisecond)
+	for len(agent.Snapshot().ActiveTunnels) > 1 && time.Now().Before(cancelDeadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if active := agent.Snapshot().ActiveTunnels; len(active) != 1 || active[0].SessionID != created.ID {
+		t.Fatal("abandoned handshake was not promptly removed")
+	}
+	if err := transport.WaitDatagram(conn); err != nil {
+		t.Fatal("cancelling a handshake interrupted the active stream:", err)
 	}
 
 	// Verify secret separation (#35): settings.json must NOT contain host_token; credentials.json holds it.
@@ -223,6 +251,36 @@ func TestHostAgentEnrollPairAndRelayBridge(t *testing.T) {
 	// Verify revoked client can no longer exchange datagrams through the dead tunnel.
 	if err := transport.WaitDatagram(conn); err == nil {
 		t.Fatal("revoked client can still exchange media probes")
+	}
+	if overrideCalls.Load() != 1 {
+		t.Fatalf("serve override called %d times", overrideCalls.Load())
+	}
+	var established, ended string
+	for _, entry := range agent.Logs() {
+		if strings.Contains(entry.Message, "Session "+shortID(created.ID, 8)+" established ") {
+			established = entry.Message
+		}
+		if strings.Contains(entry.Message, "Session "+shortID(created.ID, 8)+" ended ") {
+			ended = entry.Message
+		}
+	}
+	for _, line := range []string{established, ended} {
+		if !strings.Contains(line, `path="UDP Relay (IPv4)" media="Direct AEAD" alpn=audesk-bridge-v2`) ||
+			strings.Contains(line, agent.Config().HostToken) || strings.Contains(line, created.Relay.Token) ||
+			strings.Contains(line, created.Relay.IPv4) {
+			t.Fatal("missing or unredacted session diagnostics")
+		}
+	}
+	if !strings.Contains(ended, "duration=") || !strings.Contains(ended, `outcome="cancelled"`) {
+		t.Fatal("missing teardown duration or outcome")
+	}
+	for _, counter := range []string{"outer_rx_bytes", "outer_tx_bytes", "outer_rx_packets", "outer_tx_packets"} {
+		_, value, found := strings.Cut(ended, counter+"=")
+		value, _, _ = strings.Cut(value, " ")
+		count, err := strconv.ParseInt(value, 10, 64)
+		if !found || err != nil || count <= 0 {
+			t.Fatalf("missing or empty diagnostic counter %s", counter)
+		}
 	}
 }
 
@@ -299,7 +357,7 @@ func TestAcceptRelayStopsAfterBind(t *testing.T) {
 		SessionID: id, Token: token, PeerFingerprint: strings.Repeat("ab", 32),
 		IPv4: "127.0.0.1", IPv6: "invalid::address", Port: server.Addr4().Port,
 	}}
-	_, _, _, err = a.acceptRelay(context.Background(), HostConfig{ServerURL: signal.URL}, pending)
+	_, err = a.acceptRelay(context.Background(), HostConfig{ServerURL: signal.URL}, pending)
 	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, transport.ErrRelayBindFailed) {
 		t.Fatalf("expected post-bind QUIC deadline, got %v", err)
 	}

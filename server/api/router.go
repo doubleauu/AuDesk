@@ -92,6 +92,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v2/pair/claim", s.handleClaimPair)
 	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/clients", s.handleListClients)
 	s.mux.HandleFunc("DELETE /api/v2/hosts/{hostId}/clients/{clientId}", s.handleRevokeClient)
+	s.mux.HandleFunc("DELETE /api/v2/hosts/{hostId}/clients/self", s.handleRevokeSelf)
 	s.mux.HandleFunc("PUT /api/v2/hosts/{hostId}/lan", s.handlePublishLAN)
 	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/lan", s.handleGetLAN)
 	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/sessions", s.handleCreateSession)
@@ -99,6 +100,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/sessions/{sessionId}/answer", s.handleSubmitAnswer)
 	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/sessions/{sessionId}/reject", s.handleRejectSession)
 	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/sessions/{sessionId}", s.handleGetSession)
+	s.mux.HandleFunc("DELETE /api/v2/hosts/{hostId}/sessions/{sessionId}", s.handleCancelSession)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -282,25 +284,36 @@ func (s *Server) handleRevokeClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// Hold write lock so no concurrent handleCreateSession can allocate Relay or enqueue after revoke (#07).
+	s.revokeClient(w, host.HostID, clientID)
+}
+
+// Self-revoke requires an authorized signature. A missing authorization
+// (including after a successful removal) returns 404.
+func (s *Server) handleRevokeSelf(w http.ResponseWriter, r *http.Request) {
+	host, clientFP, _, ok := s.authClientWithMissingStatus(w, r, http.StatusNotFound)
+	if ok {
+		s.revokeClient(w, host.HostID, clientFP)
+	}
+}
+
+func (s *Server) revokeClient(w http.ResponseWriter, hostID, clientID string) {
+	// Exclude concurrent allocation and enqueue for this client.
 	s.sessionGate.Lock()
-	removed, err := s.store.RevokeClient(host.HostID, clientID)
+	defer s.sessionGate.Unlock()
+	removed, err := s.store.RevokeClient(hostID, clientID)
 	if err != nil {
-		s.sessionGate.Unlock()
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if !removed {
-		s.sessionGate.Unlock()
 		writeError(w, http.StatusNotFound, "client not found")
 		return
 	}
 	// Immediately terminate active relay tunnels, cancel pending signaling, and alert Host to close ICE tunnels.
 	if s.relay != nil {
-		s.relay.RevokeClient(host.HostID, clientID)
+		s.relay.RevokeClient(hostID, clientID)
 	}
-	s.rendezvous.RevokeClient(host.HostID, clientID)
-	s.sessionGate.Unlock()
+	s.rendezvous.RevokeClient(hostID, clientID)
 	writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
 }
 
@@ -452,12 +465,7 @@ func (s *Server) handleWaitPending(w http.ResponseWriter, r *http.Request) {
 			ackSeq = parsed
 		}
 	}
-	pending, revoked, revSeq := s.rendezvous.WaitPending(r.Context(), host.HostID, s.cfg.HostPollWait, ackSeq)
-	writeJSON(w, http.StatusOK, protocol.PendingSessionResponse{
-		Pending:        pending,
-		RevokedClients: revoked,
-		RevokedSeq:     revSeq,
-	})
+	writeJSON(w, http.StatusOK, s.rendezvous.WaitPending(r.Context(), host.HostID, s.cfg.HostPollWait, ackSeq))
 }
 
 func (s *Server) handleSubmitAnswer(w http.ResponseWriter, r *http.Request) {
@@ -543,6 +551,18 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) handleCancelSession(w http.ResponseWriter, r *http.Request) {
+	host, clientFP, _, ok := s.authClient(w, r)
+	if !ok {
+		return
+	}
+	if !s.rendezvous.CancelSession(host.HostID, clientFP, r.PathValue("sessionId")) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"cancelled": true})
+}
+
 func (s *Server) authHost(w http.ResponseWriter, r *http.Request) (*store.HostRecord, bool) {
 	hostID := r.PathValue("hostId")
 	host, ok := s.store.AuthenticateHost(hostID, bearerToken(r))
@@ -554,6 +574,10 @@ func (s *Server) authHost(w http.ResponseWriter, r *http.Request) (*store.HostRe
 }
 
 func (s *Server) authClient(w http.ResponseWriter, r *http.Request) (*store.HostRecord, string, []byte, bool) {
+	return s.authClientWithMissingStatus(w, r, http.StatusUnauthorized)
+}
+
+func (s *Server) authClientWithMissingStatus(w http.ResponseWriter, r *http.Request, missingStatus int) (*store.HostRecord, string, []byte, bool) {
 	hostID := r.PathValue("hostId")
 	clientFP, err := protocol.NormalizeFingerprint(r.Header.Get(protocol.HeaderClient))
 	if err != nil {
@@ -574,7 +598,7 @@ func (s *Server) authClient(w http.ResponseWriter, r *http.Request) (*store.Host
 	}
 	cert, host, ok := s.store.GetAuthorizedClient(hostID, clientFP)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized client")
+		writeError(w, missingStatus, "client authorization not found")
 		return nil, "", nil, false
 	}
 	if err := protocol.VerifyRequest(cert, r.Method, r.URL.Path, ts, nonce, sig, body); err != nil {

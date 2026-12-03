@@ -163,9 +163,10 @@ type PendingSession struct {
 }
 
 type PendingSessionResponse struct {
-	Pending        *PendingSession `json:"pending"`
-	RevokedClients []string        `json:"revoked_clients,omitempty"`
-	RevokedSeq     uint64          `json:"revoked_seq,omitempty"`
+	Pending           *PendingSession `json:"pending"`
+	RevokedClients    []string        `json:"revoked_clients,omitempty"`
+	CancelledSessions []string        `json:"cancelled_sessions,omitempty"`
+	RevokedSeq        uint64          `json:"revoked_seq,omitempty"` // Acknowledges both event types.
 }
 
 type SessionRejectRequest struct {

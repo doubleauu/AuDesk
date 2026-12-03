@@ -5,9 +5,12 @@ import android.app.AlertDialog;
 import android.app.ProgressDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.ServiceConnection;
 import android.os.Build;
+import android.os.IBinder;
 import android.text.InputType;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -151,31 +154,56 @@ public final class AuDeskBindDialog {
                         if (idx == 0) {
                             retryAddInBackground(activity, target, managerBinder, onChanged);
                         } else {
-                            confirmUnbind(activity, target, onChanged);
+                            confirmUnbind(activity, target, managerBinder, onChanged);
                         }
                     })
                     .setNegativeButton(android.R.string.cancel, null)
                     .show();
         } else {
-            confirmUnbind(activity, target, onChanged);
+            confirmUnbind(activity, target, null, onChanged);
         }
     }
 
     private static void confirmUnbind(Activity activity,
                                       ApolloRouteStore.Profile target,
+                                      ComputerManagerService.ComputerManagerBinder managerBinder,
                                       Runnable onChanged) {
         new AlertDialog.Builder(activity)
                 .setMessage(activity.getString(R.string.audesk_unbind_confirm, target.hostName))
-                .setPositiveButton(android.R.string.ok, (d2, w2) -> {
-                    ApolloRouteStore.removeProfile(activity, target.apolloCertSha256);
-                    AuDeskBridgeManager.invalidateOnlineCache(target.apolloCertSha256);
-                    Toast.makeText(activity,
-                            activity.getString(R.string.audesk_unbound_toast, target.hostName),
-                            Toast.LENGTH_SHORT).show();
-                    if (onChanged != null) onChanged.run();
-                })
+                .setPositiveButton(android.R.string.ok, (d2, w2) ->
+                        unbindHost(activity, target, managerBinder, onChanged))
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
+    }
+
+    private static void unbindHost(Activity activity, ApolloRouteStore.Profile profile,
+                                   ComputerManagerService.ComputerManagerBinder binder, Runnable onChanged) {
+        if (binder != null) {
+            binder.removeAuDeskBinding(profile);
+            Toast.makeText(activity, activity.getString(R.string.audesk_unbound_toast, profile.hostName),
+                    Toast.LENGTH_SHORT).show();
+            if (onChanged != null) onChanged.run();
+            return;
+        }
+
+        // Settings does not keep a ComputerManagerService connection open.
+        Context app = activity.getApplicationContext();
+        Intent intent = new Intent(app, ComputerManagerService.class);
+        app.bindService(intent, new ServiceConnection() {
+            @Override
+            public void onServiceConnected(ComponentName name, IBinder service) {
+                try {
+                    unbindHost(activity, profile, (ComputerManagerService.ComputerManagerBinder) service, onChanged);
+                } finally {
+                    app.unbindService(this);
+                }
+            }
+
+            @Override
+            public void onServiceDisconnected(ComponentName name) {
+                app.unbindService(this);
+            }
+        }, Context.BIND_AUTO_CREATE);
     }
 
     private static void retryAddInBackground(Activity activity,

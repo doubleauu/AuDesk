@@ -20,6 +20,8 @@ import (
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/stun/v4"
+	pion "github.com/pion/transport/v5"
+	"github.com/pion/transport/v5/stdnet"
 	"github.com/quic-go/quic-go"
 )
 
@@ -36,6 +38,7 @@ type ICESession struct {
 	quic        *quic.Conn
 	run         bool
 	closeDone   chan struct{}
+	traffic     *outerTrafficCounters
 }
 
 func NewICESession(stunURL string, allowLoopback bool) (*ICESession, error) {
@@ -50,7 +53,13 @@ func newICESession(parent context.Context, stunURL string, allowLoopback bool, e
 	if parent == nil {
 		parent = context.Background()
 	}
+	network, err := stdnet.NewNet()
+	if err != nil {
+		return nil, err
+	}
+	traffic := &outerTrafficCounters{}
 	options := []ice.AgentOption{
+		ice.WithNet(&iceNetwork{Net: network, traffic: traffic}),
 		ice.WithNetworkTypes([]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}),
 		ice.WithCandidateTypes([]ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive}),
 		ice.WithMulticastDNSMode(ice.MulticastDNSModeDisabled),
@@ -95,7 +104,8 @@ func newICESession(parent context.Context, stunURL string, allowLoopback bool, e
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	s := &ICESession{agent: agent, cert: cert, fingerprint: fp, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	s := &ICESession{agent: agent, cert: cert, fingerprint: fp, ctx: ctx, cancel: cancel,
+		done: make(chan struct{}), traffic: traffic}
 	if err = agent.OnCandidate(func(candidate ice.Candidate) {
 		if candidate == nil {
 			close(s.done)
@@ -233,6 +243,8 @@ func (s *ICESession) SelectedPath() string {
 		pair.Local.Address(), pair.Local.Port(), pair.Remote.Type(), pair.Remote.Address(), pair.Remote.Port())
 }
 
+func (s *ICESession) OuterTraffic() OuterTraffic { return s.traffic.snapshot() }
+
 func (s *ICESession) Close() {
 	s.cancel()
 	s.mu.Lock()
@@ -254,6 +266,66 @@ func (s *ICESession) Close() {
 type icePacketConn struct {
 	*ice.Conn
 	local, remote *net.UDPAddr
+}
+
+// Wrap the ICE agent's sockets before Pion demultiplexes STUN, QUIC and
+// Direct AEAD, so each outer datagram is counted exactly once.
+type iceNetwork struct {
+	pion.Net
+	traffic *outerTrafficCounters
+}
+
+func (n *iceNetwork) ListenUDP(network string, addr *net.UDPAddr) (pion.UDPConn, error) {
+	conn, err := n.Net.ListenUDP(network, addr)
+	if err != nil {
+		return nil, err
+	}
+	return &iceUDPSocket{UDPConn: conn, traffic: n.traffic}, nil
+}
+
+func (n *iceNetwork) DialUDP(network string, local, remote *net.UDPAddr) (pion.UDPConn, error) {
+	conn, err := n.Net.DialUDP(network, local, remote)
+	if err != nil {
+		return nil, err
+	}
+	return &iceUDPSocket{UDPConn: conn, traffic: n.traffic}, nil
+}
+
+func (n *iceNetwork) ListenPacket(network, addr string) (net.PacketConn, error) {
+	conn, err := n.Net.ListenPacket(network, addr)
+	if err != nil {
+		return nil, err
+	}
+	return &iceUDPSocket{UDPConn: conn.(*net.UDPConn), traffic: n.traffic}, nil
+}
+
+type iceUDPSocket struct {
+	pion.UDPConn
+	traffic *outerTrafficCounters
+}
+
+func (s *iceUDPSocket) ReadFrom(buf []byte) (int, net.Addr, error) {
+	n, addr, err := s.UDPConn.ReadFrom(buf)
+	s.traffic.received(n)
+	return n, addr, err
+}
+
+func (s *iceUDPSocket) WriteTo(buf []byte, addr net.Addr) (int, error) {
+	n, err := s.UDPConn.WriteTo(buf, addr)
+	s.traffic.sent(n)
+	return n, err
+}
+
+func (s *iceUDPSocket) Read(buf []byte) (int, error) {
+	n, err := s.UDPConn.Read(buf)
+	s.traffic.received(n)
+	return n, err
+}
+
+func (s *iceUDPSocket) Write(buf []byte) (int, error) {
+	n, err := s.UDPConn.Write(buf)
+	s.traffic.sent(n)
+	return n, err
 }
 
 func (p *icePacketConn) LocalAddr() net.Addr { return p.local }

@@ -513,6 +513,13 @@ func (a *Agent) pollLoop(ctx context.Context) {
 				}
 			}
 		}
+		for _, sessionID := range resp.CancelledSessions {
+			a.mu.Lock()
+			if tunnel := a.activeTunnels[sessionID]; tunnel != nil {
+				tunnel.cancelFunc()
+			}
+			a.mu.Unlock()
+		}
 		if resp.RevokedSeq > ackRevokedSeq {
 			ackRevokedSeq = resp.RevokedSeq
 		}
@@ -617,50 +624,82 @@ func (a *Agent) establishTunnel(tunnel *managedTunnel, pathLabel string) bool {
 	return true
 }
 
+type acceptedBridge struct {
+	conn    *quic.Conn
+	path    string
+	close   func()
+	traffic func() transport.OuterTraffic
+}
+
 func (a *Agent) handlePending(tunnel *managedTunnel, cfg HostConfig, pending *protocol.PendingSession) {
 	tunnelCtx := tunnel.ctx
 	shortSess := shortID(pending.ID, 8)
 	a.logs.Info("bridge", "Incoming %s session %s from client %s", pending.Mode, shortSess, tunnel.info.ClientCertPrefix)
 
 	var (
-		conn      *quic.Conn
-		pathLabel string
-		closeFn   func()
-		err       error
+		bridge acceptedBridge
+		err    error
 	)
 
 	switch pending.Mode {
 	case protocol.SessionModeICE:
-		conn, pathLabel, closeFn, err = a.acceptICE(tunnelCtx, cfg, pending)
+		bridge, err = a.acceptICE(tunnelCtx, cfg, pending)
 	case protocol.SessionModeRelay:
-		conn, pathLabel, closeFn, err = a.acceptRelay(tunnelCtx, cfg, pending)
+		bridge, err = a.acceptRelay(tunnelCtx, cfg, pending)
 	default:
 		a.logs.Warn("bridge", "Unsupported session mode %q", pending.Mode)
 		return
 	}
 	if err != nil {
-		a.logs.Warn("bridge", "Session %s (%s) failed: %v", shortSess, pending.Mode, err)
+		if tunnelCtx.Err() == nil {
+			switch {
+			case errors.Is(err, transport.ErrRelayBindFailed):
+				a.logs.Warn("bridge", "Session %s (%s) failed during relay bind", shortSess, pending.Mode)
+			case errors.Is(err, context.DeadlineExceeded):
+				a.logs.Warn("bridge", "Session %s (%s) timed out", shortSess, pending.Mode)
+			default:
+				a.logs.Warn("bridge", "Session %s (%s) handshake failed (%T)", shortSess, pending.Mode, err)
+			}
+		}
 		return
 	}
-	defer closeFn()
-
-	if !a.establishTunnel(tunnel, pathLabel) {
+	if !a.establishTunnel(tunnel, bridge.path) {
+		bridge.close()
 		return
 	}
 
-	a.logs.Info("bridge", "Session %s established via %s", shortSess, pending.Mode)
+	a.serveBridge(tunnelCtx, shortSess, pending.Mode, bridge)
+}
+
+func (a *Agent) serveBridge(ctx context.Context, id, mode string, bridge acceptedBridge) {
+	start := time.Now()
+	alpn := bridge.conn.ConnectionState().TLS.NegotiatedProtocol
+	media := "QUIC"
+	if transport.IsDirectMedia(bridge.conn) {
+		media = "Direct AEAD"
+	}
+	a.logs.Info("bridge", "Session %s established mode=%s path=%q media=%q alpn=%s", id, mode, bridge.path, media, alpn)
 	serveFn := transport.ServeHost
 	if a.opts.ServeConnOverride != nil {
 		serveFn = a.opts.ServeConnOverride
 	}
-	if err := serveFn(conn); err != nil && tunnelCtx.Err() == nil {
-		a.logs.Info("bridge", "Session %s ended: %v", shortSess, err)
+	outcome := "closed"
+	err := serveFn(bridge.conn)
+	duration := time.Since(start).Round(time.Millisecond)
+	if ctx.Err() != nil {
+		outcome = "cancelled"
+	} else if err != nil {
+		outcome = fmt.Sprintf("error (%T)", err)
 	}
+	bridge.close()
+	stats := bridge.traffic()
+	a.logs.Info("bridge", "Session %s ended mode=%s path=%q media=%q alpn=%s duration=%s outer_rx_bytes=%d outer_tx_bytes=%d outer_rx_packets=%d outer_tx_packets=%d outcome=%q",
+		id, mode, bridge.path, media, alpn, duration, stats.RxBytes, stats.TxBytes, stats.RxPackets, stats.TxPackets, outcome)
 }
 
-func (a *Agent) acceptICE(ctx context.Context, cfg HostConfig, pending *protocol.PendingSession) (*quic.Conn, string, func(), error) {
+func (a *Agent) acceptICE(ctx context.Context, cfg HostConfig, pending *protocol.PendingSession) (acceptedBridge, error) {
 	if pending.ICEOffer == nil {
-		return nil, "", nil, errors.New("missing ICE offer")
+		return acceptedBridge{}, errors.New("missing ICE offer")
 	}
 	stunURL := ""
 	if !a.opts.AllowLoopbackICE {
@@ -674,12 +713,12 @@ func (a *Agent) acceptICE(ctx context.Context, cfg HostConfig, pending *protocol
 	}
 	sess, err := transport.NewICESessionContext(ctx, stunURL, a.opts.AllowLoopbackICE)
 	if err != nil {
-		return nil, "", nil, err
+		return acceptedBridge{}, err
 	}
 	answer, err := sess.Gather(4 * time.Second)
 	if err != nil {
 		sess.Close()
-		return nil, "", nil, fmt.Errorf("ICE gather: %w", err)
+		return acceptedBridge{}, fmt.Errorf("ICE gather: %w", err)
 	}
 	ansCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	err = a.doJSON(ansCtx, a.httpClient, "POST",
@@ -691,24 +730,24 @@ func (a *Agent) acceptICE(ctx context.Context, cfg HostConfig, pending *protocol
 	cancel()
 	if err != nil {
 		sess.Close()
-		return nil, "", nil, fmt.Errorf("submit ICE answer: %w", err)
+		return acceptedBridge{}, fmt.Errorf("submit ICE answer: %w", err)
 	}
 	conn, err := sess.Connect(*pending.ICEOffer, false, 10*time.Second)
 	if err != nil {
 		sess.Close()
-		return nil, "", nil, err
+		return acceptedBridge{}, err
 	}
-	return conn, "ICE P2P", sess.Close, nil
+	return acceptedBridge{conn, "ICE P2P", sess.Close, sess.OuterTraffic}, nil
 }
 
-func (a *Agent) acceptRelay(ctx context.Context, cfg HostConfig, pending *protocol.PendingSession) (*quic.Conn, string, func(), error) {
+func (a *Agent) acceptRelay(ctx context.Context, cfg HostConfig, pending *protocol.PendingSession) (acceptedBridge, error) {
 	if pending.Relay == nil {
-		return nil, "", nil, errors.New("missing relay ticket")
+		return acceptedBridge{}, errors.New("missing relay ticket")
 	}
 	rt := pending.Relay
 	sess, err := transport.NewRelaySessionContext(ctx)
 	if err != nil {
-		return nil, "", nil, err
+		return acceptedBridge{}, err
 	}
 	ansCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	err = a.doJSON(ansCtx, a.httpClient, "POST",
@@ -722,13 +761,13 @@ func (a *Agent) acceptRelay(ctx context.Context, cfg HostConfig, pending *protoc
 	cancel()
 	if err != nil {
 		sess.Close()
-		return nil, "", nil, fmt.Errorf("submit relay answer: %w", err)
+		return acceptedBridge{}, fmt.Errorf("submit relay answer: %w", err)
 	}
 
 	targets := candidateRelayTargets(cfg.ServerURL, rt)
 	if len(targets) == 0 {
 		sess.Close()
-		return nil, "", nil, errors.New("no relay UDP address available")
+		return acceptedBridge{}, errors.New("no relay UDP address available")
 	}
 
 	var lastErr error
@@ -743,7 +782,7 @@ func (a *Agent) acceptRelay(ctx context.Context, cfg HostConfig, pending *protoc
 			if strings.Contains(sess.SelectedPath(), "udp6") {
 				label = "UDP Relay (IPv6)"
 			}
-			return conn, label, sess.Close, nil
+			return acceptedBridge{conn, label, sess.Close, sess.OuterTraffic}, nil
 		}
 		lastErr = err
 		if !errors.Is(err, transport.ErrRelayBindFailed) {
@@ -752,7 +791,7 @@ func (a *Agent) acceptRelay(ctx context.Context, cfg HostConfig, pending *protoc
 		}
 	}
 	sess.Close()
-	return nil, "", nil, lastErr
+	return acceptedBridge{}, lastErr
 }
 
 func candidateRelayTargets(serverURL string, rt *protocol.RelayTicket) []string {

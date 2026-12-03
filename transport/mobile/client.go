@@ -22,6 +22,7 @@ type Client struct {
 	session     *transport.ICESession
 	mu          sync.Mutex
 	closeBridge func()
+	closed      bool
 }
 
 func NewClient(stunURL string) (*Client, error) {
@@ -60,14 +61,17 @@ func (c *Client) Connect(answer string, timeoutMillis int) (string, error) {
 		c.session.Close()
 		return "", err
 	}
-	closeBridge, err := transport.ServeClientWithCloser(secure)
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return "", errors.New("ICE client closed")
+	}
+	c.closeBridge, err = transport.ServeClientWithCloser(secure)
+	c.mu.Unlock()
 	if err != nil {
 		c.session.Close()
 		return "", err
 	}
-	c.mu.Lock()
-	c.closeBridge = closeBridge
-	c.mu.Unlock()
 	if path := c.session.SelectedPath(); path != "" {
 		return path, nil
 	}
@@ -75,8 +79,14 @@ func (c *Client) Connect(answer string, timeoutMillis int) (string, error) {
 	return "", errors.New("selected ICE path is no longer available")
 }
 
+func (c *Client) OuterTotalBytes() int64 {
+	stats := c.session.OuterTraffic()
+	return stats.RxBytes + stats.TxBytes
+}
+
 func (c *Client) Close() {
 	c.mu.Lock()
+	c.closed = true
 	cb := c.closeBridge
 	c.closeBridge = nil
 	c.mu.Unlock()
@@ -92,6 +102,7 @@ type RelayClient struct {
 	session     *transport.RelaySession
 	mu          sync.Mutex
 	closeBridge func()
+	closed      bool
 }
 
 func NewRelayClient() (*RelayClient, error) {
@@ -127,19 +138,28 @@ func (r *RelayClient) Connect(relayAddr, sessionIDHex, tokenHex, hostFingerprint
 		r.session.Close()
 		return "", err
 	}
-	closeBridge, err := transport.ServeClientWithCloser(secure)
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return "", errors.New("relay client closed")
+	}
+	r.closeBridge, err = transport.ServeClientWithCloser(secure)
+	r.mu.Unlock()
 	if err != nil {
 		r.session.Close()
 		return "", err
 	}
-	r.mu.Lock()
-	r.closeBridge = closeBridge
-	r.mu.Unlock()
 	return r.session.SelectedPath(), nil
+}
+
+func (r *RelayClient) OuterTotalBytes() int64 {
+	stats := r.session.OuterTraffic()
+	return stats.RxBytes + stats.TxBytes
 }
 
 func (r *RelayClient) Close() {
 	r.mu.Lock()
+	r.closed = true
 	cb := r.closeBridge
 	r.closeBridge = nil
 	r.mu.Unlock()

@@ -20,6 +20,7 @@ import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.utils.TrafficStatsHelper;
+import com.limelight.nvstream.ApolloIceRoute;
 
 import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
@@ -123,7 +124,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private float minDecodeTime = Float.MAX_VALUE;
     private String minDecodeTimeFullLog = "";
 
-    private long lastNetDataNum;
+    private static final Object UID_TRAFFIC = new Object();
+    private final BandwidthSampler bandwidthSampler = new BandwidthSampler();
+    private final ApolloIceRoute streamBridge;
     private LinkedBlockingQueue<Integer> outputBufferQueue = new LinkedBlockingQueue<>();
     private static final int OUTPUT_BUFFER_QUEUE_LIMIT = 2;
     private long lastRenderedFrameTimeNanos;
@@ -298,6 +301,24 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         return decoderInfo;
     }
 
+    private double sampleBandwidth(long nowMs) {
+        if (streamBridge != null) {
+            return bandwidthSampler.sample(streamBridge, streamBridge.getOuterTotalBytes(), nowMs);
+        }
+        int uid = Process.myUid();
+        long rx = TrafficStatsHelper.getPackageRxBytes(uid);
+        long tx = TrafficStatsHelper.getPackageTxBytes(uid);
+        long total = rx == TrafficStats.UNSUPPORTED || tx == TrafficStats.UNSUPPORTED ? -1 : rx + tx;
+        return bandwidthSampler.sample(UID_TRAFFIC, total, nowMs);
+    }
+
+    private void appendBandwidth(StringBuilder output, double bytesPerSecond, String separator) {
+        if (bytesPerSecond >= 0) {
+            output.append(context.getString(R.string.perf_overlay_lite_bandwidth))
+                    .append(": ").append(BandwidthSampler.format(bytesPerSecond)).append(separator);
+        }
+    }
+
     public void setRenderTarget(Surface renderTarget) {
         this.renderTarget = renderTarget;
     }
@@ -305,7 +326,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     public MediaCodecDecoderRenderer(Activity activity, PreferenceConfiguration prefs,
                                      CrashListener crashListener, int consecutiveCrashCount,
                                      boolean meteredData, boolean requestedHdr, boolean invertResolution,
-                                     String glRenderer, PerfOverlayListener perfListener) {
+                                     String glRenderer, PerfOverlayListener perfListener,
+                                     ApolloIceRoute streamBridge) {
         //dumpDecoders();
 
         this.context = activity;
@@ -315,6 +337,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         this.consecutiveCrashCount = consecutiveCrashCount;
         this.glRenderer = glRenderer;
         this.perfListener = perfListener;
+        this.streamBridge = streamBridge;
         this.invertResolution = invertResolution;
 
         this.activeWindowVideoStats = new VideoStats();
@@ -1433,7 +1456,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         lastFrameNumber = frameNumber;
 
         // Flip stats windows roughly every second
-        if (SystemClock.uptimeMillis() >= activeWindowVideoStats.measurementStartTimestamp + 1000) {
+        long nowMs = SystemClock.uptimeMillis();
+        if (nowMs >= activeWindowVideoStats.measurementStartTimestamp + 1000) {
             if (prefs.enablePerfOverlay || prefs.enablePerfLogging) {
                 VideoStats lastTwo = new VideoStats();
                 lastTwo.add(lastWindowVideoStats);
@@ -1454,20 +1478,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 float decodeTimeMs = (float)lastTwo.decoderTimeMs / lastTwo.totalFramesReceived;
                 long rttInfo = MoonBridge.getEstimatedRttInfo();
                 StringBuilder sb = new StringBuilder();
+                double bytesPerSecond = sampleBandwidth(nowMs);
                 if(prefs.enablePerfOverlayLite){
-                    if(TrafficStatsHelper.getPackageRxBytes(Process.myUid()) != TrafficStats.UNSUPPORTED){
-                        long netData=TrafficStatsHelper.getPackageRxBytes(Process.myUid())+TrafficStatsHelper.getPackageTxBytes(Process.myUid());
-                        if(lastNetDataNum!=0){
-                            sb.append(context.getString(R.string.perf_overlay_lite_bandwidth) + ": ");
-                            float realtimeNetData=(netData-lastNetDataNum)/1024f;
-                            if(realtimeNetData>=1000){
-                                sb.append(String.format("%.2f", realtimeNetData/1024f) +"M/s\t ");
-                            }else{
-                                sb.append(String.format("%.2f", realtimeNetData) +"K/s\t ");
-                            }
-                        }
-                        lastNetDataNum=netData;
-                    }
+                    appendBandwidth(sb, bytesPerSecond, "\t ");
 //                    sb.append("分辨率：");
 //                    sb.append(initialWidth + "x" + initialHeight);
                     sb.append(context.getString(R.string.perf_overlay_lite_network_decoding_delay) + ": ");
@@ -1488,19 +1501,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     sb.append(context.getString(R.string.perf_overlay_renderingfps, fps.renderedFps)).append('\n');
                     sb.append(context.getString(R.string.perf_overlay_netdrops,
                             (float)lastTwo.framesLost / lastTwo.totalFrames * 100)).append('\n');
-                    if(TrafficStatsHelper.getPackageRxBytes(Process.myUid()) != TrafficStats.UNSUPPORTED){
-                        long netData=TrafficStatsHelper.getPackageRxBytes(Process.myUid())+TrafficStatsHelper.getPackageTxBytes(Process.myUid());
-                        if(lastNetDataNum!=0){
-                            sb.append(context.getString(R.string.perf_overlay_lite_bandwidth) + ": ");
-                            float realtimeNetData=(netData-lastNetDataNum)/1024f;
-                            if(realtimeNetData>=1000){
-                                sb.append(String.format("%.2f", realtimeNetData/1024f) +"M/s\n");
-                            }else{
-                                sb.append(String.format("%.2f", realtimeNetData) +"K/s\n");
-                            }
-                        }
-                        lastNetDataNum=netData;
-                    }
+                    appendBandwidth(sb, bytesPerSecond, "\n");
                     sb.append(context.getString(R.string.perf_overlay_netlatency,
                             (int)(rttInfo >> 32), (int)rttInfo)).append('\n');
                     if (lastTwo.framesWithHostProcessingLatency > 0) {

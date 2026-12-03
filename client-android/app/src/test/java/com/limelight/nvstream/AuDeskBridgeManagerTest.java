@@ -51,6 +51,13 @@ public class AuDeskBridgeManagerTest {
         public void close() {
             closed.set(true);
         }
+        public long outerTotalBytes() {
+            return 4096;
+        }
+    }
+
+    public static final class LegacyPeer {
+        public void close() {}
     }
 
     @Before
@@ -60,6 +67,7 @@ public class AuDeskBridgeManagerTest {
         ApolloRouteStore.clearCacheForTest();
         ApolloRouteStore.init(context);
         AuDeskBridgeManager.setTransportForTest(null, 30_000L);
+        AuDeskBridgeManager.setLocalIpv6AvailableForTest(() -> true);
         testProfile = new Profile(
                 "https://audesk.example.com",
                 "0123456789abcdef",
@@ -78,6 +86,7 @@ public class AuDeskBridgeManagerTest {
 
     @After
     public void tearDown() {
+        AuDeskBridgeManager.setLocalIpv6AvailableForTest(null);
         AuDeskBridgeManager.setTransportForTest(null, 30_000L);
         context.getSharedPreferences("audesk_route_profiles_v2", Context.MODE_PRIVATE).edit().clear().commit();
         ApolloRouteStore.clearCacheForTest();
@@ -278,10 +287,10 @@ public class AuDeskBridgeManagerTest {
         assertEquals(List.of(ApolloRouteSelector.RouteStep.P2P, ApolloRouteSelector.RouteStep.DIRECT,
                         ApolloRouteSelector.RouteStep.RELAY_IPV4),
                 ApolloRouteSelector.configuredSteps(hostnameFallback, ApolloRouteSelector.RouteMode.AUTO, true));
-        assertEquals(List.of(ApolloRouteSelector.RouteStep.RELAY_IPV6),
+        assertEquals(List.of(),
                 ApolloRouteSelector.configuredSteps(hostnameFallback, ApolloRouteSelector.RouteMode.RELAY_IPV6, false));
 
-        ShadowSystemClock.advanceBy(Duration.ofMillis(59_999));
+        ShadowSystemClock.advanceBy(Duration.ofMillis(299_999));
         attempts.clear();
         // Polling already did LAN discovery; only the remote leg remains.
         try (Lease poll = AuDeskBridgeManager.acquireRemote(hostnameFallback, null, Priority.BACKGROUND, false, null)) {
@@ -304,6 +313,56 @@ public class AuDeskBridgeManagerTest {
         assertEquals(List.of("LAN", "IPv6", "IPv4"), attempts);
         assertTrue(ApolloRouteSelector.configuredSteps(hostnameFallback, ApolloRouteSelector.RouteMode.AUTO, true)
                 .contains(ApolloRouteSelector.RouteStep.RELAY_IPV6));
+    }
+
+    @Test
+    public void noGlobalIpv6SkipsTheRelayAttemptAndKeepsP2pInThePlan() {
+        AuDeskBridgeManager.setLocalIpv6AvailableForTest(() -> false);
+        List<Boolean> relayFamilies = new ArrayList<>();
+        AuDeskBridgeManager.setTransportForTest(new AuDeskBridgeManager.Transport() {
+            public ComputerDetails.AddressTuple discoverLan(Profile p, LimelightCryptoProvider c,
+                                                           ApolloRouteSelector.CancelHandle ch) {
+                throw new AssertionError("Remote-only acquisition attempted LAN discovery");
+            }
+
+            public ApolloIceRoute connectIce(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                throw new AssertionError("ICE was disabled for this remote lease");
+            }
+
+            public RelayAttempt connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c,
+                                             ApolloRouteSelector.CancelHandle ch) {
+                relayFamilies.add(ipv6);
+                return RelayAttempt.UNAVAILABLE;
+            }
+        }, 30_000L);
+        assertNull(AuDeskBridgeManager.acquireRemote(testProfile, null, Priority.BACKGROUND, false, null));
+        assertEquals(List.of(false), relayFamilies);
+        assertEquals(List.of(ApolloRouteSelector.RouteStep.P2P, ApolloRouteSelector.RouteStep.DIRECT,
+                        ApolloRouteSelector.RouteStep.RELAY_IPV4),
+                ApolloRouteSelector.configuredSteps(testProfile, ApolloRouteSelector.RouteMode.AUTO, true));
+        assertEquals(List.of(ApolloRouteSelector.RouteStep.P2P),
+                ApolloRouteSelector.configuredSteps(testProfile, ApolloRouteSelector.RouteMode.P2P, false));
+    }
+
+    @Test
+    public void onlyGlobalUnicastIpv6Qualifies() throws Exception {
+        assertTrue(AuDeskBridgeManager.isGlobalIpv6Address(java.net.InetAddress.getByName("2001:db8::1")));
+        for (String address : List.of("::", "::1", "::ffff:192.0.2.10", "fe80::1", "fec0::1",
+                "fc00::1", "fd00::1", "ff02::1", "192.0.2.10")) {
+            assertFalse(address, AuDeskBridgeManager.isGlobalIpv6Address(java.net.InetAddress.getByName(address)));
+        }
+    }
+
+    @Test
+    public void streamBridgeReadsOuterCounterAndHandlesOldBindings() throws Exception {
+        ApolloIceRoute route = ApolloIceRoute.createForTest(new FakePeer(), ApolloIceRoute.LABEL);
+        try (ApolloIceRoute legacy = ApolloIceRoute.createForTest(new LegacyPeer(), ApolloIceRoute.LABEL)) {
+            assertEquals(-1, legacy.getOuterTotalBytes());
+            assertEquals(4096, route.getOuterTotalBytes());
+        } finally {
+            route.close();
+        }
+        assertEquals(-1, route.getOuterTotalBytes());
     }
 
     @Test

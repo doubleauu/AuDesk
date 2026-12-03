@@ -1,10 +1,13 @@
 package com.limelight.computers;
 
 import android.content.Intent;
+import android.content.Context;
 import android.content.ServiceConnection;
 
+import com.limelight.AppView;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.grid.assets.DiskAssetLoader;
+import com.limelight.nvstream.ApolloRouteSelector;
 import com.limelight.nvstream.ApolloRouteStore;
 import com.limelight.nvstream.AuDeskBridgeManager;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -24,6 +27,7 @@ import org.robolectric.annotation.Config;
 import org.robolectric.util.ReflectionHelpers;
 
 import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.security.cert.X509Certificate;
 import java.util.List;
@@ -43,6 +47,7 @@ public class ComputerManagerServiceTest {
 
     public static class TestService extends ComputerManagerService {
         int httpPolls;
+        final List<ComputerDetails.AddressTuple> polledAddresses = new CopyOnWriteArrayList<>();
 
         // mDNS is an independent service; this test supplies its own server-info responses.
         @Override
@@ -53,6 +58,7 @@ public class ComputerManagerServiceTest {
         @Override
         ComputerDetails tryPollIp(ComputerDetails seed, ComputerDetails.AddressTuple address) {
             httpPolls++;
+            polledAddresses.add(address);
             ComputerDetails details = new ComputerDetails();
             details.uuid = UUID;
             details.name = "Test PC";
@@ -198,7 +204,15 @@ public class ComputerManagerServiceTest {
         otherComputer.uuid = other.apolloUuid;
         AuDeskBridgeManager.recordRemoteOnline(other.apolloCertSha256, otherComputer);
 
-        binder.removeComputer(new ComputerDetails(binder.getComputer(UUID)));
+        try (MockedStatic<ApolloRouteStore> store = mockStatic(ApolloRouteStore.class, CALLS_REAL_METHODS)) {
+            store.when(() -> ApolloRouteStore.revokeSelfAsync(any(), any())).thenAnswer(call -> {
+                assertNotNull(ApolloRouteStore.findByCertSha256(profile.apolloCertSha256));
+                return null;
+            });
+            binder.removeComputer(new ComputerDetails(binder.getComputer(UUID)));
+            store.verify(() -> ApolloRouteStore.revokeSelfAsync(
+                    argThat(p -> profile.apolloCertSha256.equals(p.apolloCertSha256)), any()));
+        }
 
         ApolloRouteStore.clearCacheForTest();
         assertNull(binder.getComputer(UUID));
@@ -219,14 +233,52 @@ public class ComputerManagerServiceTest {
         assertNotNull(binder.addAuDeskComputerBlocking(LAN, false));
         ComputerDetails pc = binder.getComputer(UUID);
 
-        binder.removeComputer(pc);
+        try (MockedStatic<ApolloRouteStore> store = mockStatic(ApolloRouteStore.class, CALLS_REAL_METHODS)) {
+            store.when(() -> ApolloRouteStore.revokeSelfAsync(any(), any())).thenAnswer(call -> null);
+            binder.removeComputer(pc);
+            store.verify(() -> ApolloRouteStore.revokeSelfAsync(any(), any()), never());
+        }
         assertNotNull(ApolloRouteStore.findByCertSha256(fingerprint));
 
         assertNotNull(binder.addAuDeskComputerBlocking(LAN, false));
         pc = binder.getComputer(UUID);
         pc.serverCert = cert;
-        binder.removeComputer(pc);
+        try (MockedStatic<ApolloRouteStore> store = mockStatic(ApolloRouteStore.class, CALLS_REAL_METHODS)) {
+            store.when(() -> ApolloRouteStore.revokeSelfAsync(any(), any())).thenAnswer(call -> null);
+            binder.removeComputer(pc);
+            store.verify(() -> ApolloRouteStore.revokeSelfAsync(any(), any()));
+        }
         assertNull(ApolloRouteStore.findByCertSha256(fingerprint));
+    }
+
+    @Test
+    public void unbindRemovesTheComputerDatabaseRowAssetsAndPreferences() throws Exception {
+        ApolloRouteStore.Profile profile = bindHost(CERT, UUID, "Test PC");
+        assertNotNull(binder.addAuDeskComputerBlocking(LOOPBACK, true, CERT));
+        File cover = new DiskAssetLoader(service).getFile(UUID, 1);
+        assertTrue(cover.getParentFile().mkdirs() || cover.getParentFile().isDirectory());
+        assertTrue(cover.createNewFile());
+        android.content.SharedPreferences hidden =
+                service.getSharedPreferences(AppView.HIDDEN_APPS_PREF_FILENAME, Context.MODE_PRIVATE);
+        hidden.edit().putString(UUID, "test-app").commit();
+
+        try (MockedStatic<ApolloRouteStore> store = mockStatic(ApolloRouteStore.class, CALLS_REAL_METHODS)) {
+            store.when(() -> ApolloRouteStore.revokeSelfAsync(any(), any())).thenAnswer(call -> null);
+            binder.removeAuDeskBinding(profile);
+            store.verify(() -> ApolloRouteStore.revokeSelfAsync(
+                    argThat(p -> profile.hostId.equals(p.hostId) && CERT.equals(p.apolloCertSha256)), any()));
+        }
+        assertNull(binder.getComputer(UUID));
+        assertNull(ApolloRouteStore.findByCertSha256(CERT));
+        assertNull(AuDeskBridgeManager.getCachedRemoteOnline(CERT, UUID));
+        assertFalse(cover.exists());
+        assertFalse(hidden.contains(UUID));
+        ComputerDatabaseManager db = new ComputerDatabaseManager(service);
+        try {
+            assertNull(db.getComputerByUUID(UUID));
+        } finally {
+            db.close();
+        }
     }
 
     @Test
@@ -240,8 +292,57 @@ public class ComputerManagerServiceTest {
         assertEquals(0, service.httpPolls);
 
         seed.serverCert = PlatformBinding.getCryptoProvider(service).getClientCertificate();
-        assertEquals(LAN, service.parallelPollPc(seed).details.activeAddress);
+        try (MockedStatic<ApolloRouteSelector> selector = mockStatic(ApolloRouteSelector.class)) {
+            selector.when(() -> ApolloRouteSelector.discoverVerifiedLanAddressV2(any(), any(), isNull()))
+                    .thenReturn(LAN);
+            assertEquals(LAN, service.parallelPollPc(seed).details.activeAddress);
+        }
+        assertEquals(List.of(LAN), service.polledAddresses);
         assertEquals(1, service.httpPolls);
+    }
+
+    @Test
+    public void boundPollSkipsStaleAddressesAndEntersRemoteBridge() throws Exception {
+        bindHost(CERT, UUID, "Test PC");
+        ComputerDetails seed = new ComputerDetails();
+        seed.uuid = UUID;
+        seed.localAddress = LAN;
+        seed.manualAddress = new ComputerDetails.AddressTuple("192.0.2.10", 47989);
+        seed.remoteAddress = new ComputerDetails.AddressTuple("198.51.100.10", 47989);
+        seed.ipv6Address = new ComputerDetails.AddressTuple("2001:db8::10", 47989);
+        AuDeskBridgeManager.Lease lease = mock(AuDeskBridgeManager.Lease.class);
+        ReflectionHelpers.setField(lease, "address", LOOPBACK);
+        try (MockedStatic<ApolloRouteSelector> selector = mockStatic(ApolloRouteSelector.class);
+             MockedStatic<AuDeskBridgeManager> bridge = mockStatic(AuDeskBridgeManager.class, CALLS_REAL_METHODS)) {
+            bridge.when(() -> AuDeskBridgeManager.acquireRemote(any(), any(),
+                    eq(AuDeskBridgeManager.Priority.BACKGROUND), eq(false), isNull())).thenReturn(lease);
+            assertTrue(service.parallelPollPc(seed).details.viaAuDeskBridge);
+            selector.verify(() -> ApolloRouteSelector.discoverVerifiedLanAddressV2(any(), any(), isNull()));
+            verify(lease).close();
+        }
+        assertEquals(List.of(LOOPBACK), service.polledAddresses);
+    }
+
+    @Test
+    public void bridgedAddScrubsPersistedLegacyAddressesAndKeepsKnownLan() {
+        bindHost(CERT, UUID, "Test PC");
+        ComputerDatabaseManager db = new ComputerDatabaseManager(service);
+        try {
+            ComputerDetails legacy = new ComputerDetails();
+            legacy.uuid = UUID;
+            legacy.name = "Test PC";
+            legacy.localAddress = LAN;
+            legacy.manualAddress = new ComputerDetails.AddressTuple("192.0.2.10", 47989);
+            legacy.remoteAddress = new ComputerDetails.AddressTuple("198.51.100.10", 47989);
+            assertTrue(db.updateComputer(legacy));
+            assertNotNull(binder.addAuDeskComputerBlocking(LOOPBACK, true, CERT));
+            ComputerDetails saved = db.getComputerByUUID(UUID);
+            assertEquals(LAN, saved.localAddress);
+            assertNull(saved.manualAddress);
+            assertNull(saved.remoteAddress);
+        } finally {
+            db.close();
+        }
     }
 
     @Test
@@ -251,6 +352,12 @@ public class ComputerManagerServiceTest {
         X509Certificate cert = PlatformBinding.getCryptoProvider(service).getClientCertificate();
         NvHTTP pairingHttp = mock(NvHTTP.class);
         when(pairingHttp.getComputerDetails(true)).thenReturn(authenticatedInfo());
+
+        ComputerDatabaseManager db = new ComputerDatabaseManager(service);
+        ComputerDetails legacy = db.getComputerByUUID(UUID);
+        legacy.manualAddress = new ComputerDetails.AddressTuple("192.0.2.10", 47989);
+        legacy.remoteAddress = new ComputerDetails.AddressTuple("198.51.100.10", 47989);
+        assertTrue(db.updateComputer(legacy));
 
         assertTrue(binder.commitPairedComputer(UUID, cert, pairingHttp, LOOPBACK, 47984, true));
 
@@ -268,11 +375,12 @@ public class ComputerManagerServiceTest {
         assertEquals("Test PC", ApolloRouteStore.findByCertSha256(CERT).hostName);
         assertTrue(AuDeskBridgeManager.getCachedRemoteOnline(CERT, UUID, true).vDisplayDriverReady);
 
-        ComputerDatabaseManager db = new ComputerDatabaseManager(service);
         try {
             ComputerDetails saved = db.getComputerByUUID(UUID);
             assertEquals(cert, saved.serverCert);
             assertFalse(saved.httpsServerInfoSynced);
+            assertNull(saved.manualAddress);
+            assertNull(saved.remoteAddress);
         } finally {
             db.close();
         }

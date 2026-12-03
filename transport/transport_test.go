@@ -452,7 +452,80 @@ func TestDirectICECarriesAuthenticatedQUIC(t *testing.T) {
 	if client.SelectedPath() == "" || host.SelectedPath() == "" {
 		t.Fatal("ICE selected path is missing")
 	}
+	before := client.OuterTraffic()
 	verifyForwarding(t, conn)
+	assertForwardedTraffic(t, before, client.OuterTraffic())
+}
+
+func TestRelayBindCancellationInterruptsSilentUDPRead(t *testing.T) {
+	silent, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	session, err := NewRelaySession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	result := make(chan error, 1)
+	go func() {
+		_, err := session.Connect(silent.LocalAddr().String(), strings.Repeat("12", protocol.RelaySessionIDLen),
+			strings.Repeat("34", protocol.RelayTokenLen),
+			session.Fingerprint(), protocol.RelayRoleClient, 5*time.Second)
+		result <- err
+	}()
+	_ = silent.SetReadDeadline(time.Now().Add(time.Second))
+	var bind [64]byte
+	bindBytes, _, err := silent.ReadFromUDP(bind[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.Close()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrRelayBindFailed) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("bind cancellation returned %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("cancelled bind remained blocked on UDP")
+	}
+	stats := session.OuterTraffic()
+	if stats.TxBytes != int64(bindBytes) || stats.TxPackets != 1 || stats.RxBytes != 0 {
+		t.Fatalf("unexpected outer bind traffic: %+v", stats)
+	}
+}
+
+func TestRelayBindReturnsImmediateSocketError(t *testing.T) {
+	listener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	conn, err := net.DialUDP("udp4", nil, listener.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	packet := &relayPacketConn{conn: conn, role: protocol.RelayRoleClient, seq: &atomic.Uint64{}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- packet.bind(ctx) }()
+	_ = listener.SetReadDeadline(time.Now().Add(time.Second))
+	var bind [64]byte
+	if _, _, err := listener.ReadFromUDP(bind[:]); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	err = <-result
+	var socketError *net.OpError
+	if !errors.As(err, &socketError) || !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("bind did not propagate the immediate socket error: %v", err)
+	}
+	if packet.seq.Load() != 1 {
+		t.Fatalf("bind retried after a socket error: %d attempts", packet.seq.Load())
+	}
 }
 
 func TestRelayCarriesAuthenticatedQUICAndFallbackAfterQUICFailure(t *testing.T) {
@@ -748,7 +821,20 @@ func runRelayE2E(t *testing.T, relSrv *relay.Server, hostRelayAddr, clientRelayA
 	if !strings.HasPrefix(clientSess.SelectedPath(), "relay ") {
 		t.Fatalf("unexpected relay path: %q", clientSess.SelectedPath())
 	}
+	before := clientSess.OuterTraffic()
 	verifyForwarding(t, conn)
+	assertForwardedTraffic(t, before, clientSess.OuterTraffic())
+}
+
+func assertForwardedTraffic(t *testing.T, before, after OuterTraffic) {
+	t.Helper()
+	// Each UDP protocol port exchanges a 1024-byte echo, plus encryption overhead.
+	minBytes := int64(len(udpPorts) * 1024)
+	if after.RxBytes-before.RxBytes < minBytes || after.TxBytes-before.TxBytes < minBytes ||
+		after.RxPackets-before.RxPackets < int64(len(udpPorts)) ||
+		after.TxPackets-before.TxPackets < int64(len(udpPorts)) {
+		t.Fatalf("missing outer UDP echo traffic: before=%+v after=%+v", before, after)
+	}
 }
 
 func supportsIPv6UDPLoopback() bool {
@@ -827,15 +913,22 @@ func verifyForwarding(t *testing.T, conn *quic.Conn) {
 	if err := WaitDatagram(conn); err != nil {
 		t.Fatal(err)
 	}
-	local := make(map[uint16]string, len(tcpPorts))
-	// Live Apollo can already own the TCP ports on the machine running tests.
-	// Use ephemeral TCP listeners while preserving all six protocol port IDs.
+	localTCP := make(map[uint16]string, len(tcpPorts))
+	localUDP := make(map[uint16]string, len(udpPorts))
+	// Use ephemeral sockets so this test can run alongside a local Apollo.
+	// The tunnel still uses all six real protocol port IDs.
 	stop, err := serveClientWithCloser(conn, func(port uint16) (net.Listener, error) {
 		listener, err := net.Listen("tcp4", localAddress(0))
 		if err == nil {
-			local[port] = listener.Addr().String()
+			localTCP[port] = listener.Addr().String()
 		}
 		return listener, err
+	}, func(port uint16) (*net.UDPConn, error) {
+		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err == nil {
+			localUDP[port] = socket.LocalAddr().String()
+		}
+		return socket, err
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -844,7 +937,7 @@ func verifyForwarding(t *testing.T, conn *quic.Conn) {
 
 	for _, port := range tcpPorts {
 		t.Run(fmt.Sprintf("TCP %d", port), func(t *testing.T) {
-			socket, err := net.DialTimeout("tcp4", local[port], time.Second)
+			socket, err := net.DialTimeout("tcp4", localTCP[port], time.Second)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -866,7 +959,7 @@ func verifyForwarding(t *testing.T, conn *quic.Conn) {
 
 	for _, port := range udpPorts {
 		t.Run(fmt.Sprintf("UDP %d", port), func(t *testing.T) {
-			socket, err := net.Dial("udp4", localAddress(port))
+			socket, err := net.Dial("udp4", localUDP[port])
 			if err != nil {
 				t.Fatal(err)
 			}

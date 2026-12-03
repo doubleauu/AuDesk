@@ -414,13 +414,65 @@ func TestEndToEndEnrollPairLanRelayAndRevoke(t *testing.T) {
 		t.Fatalf("expected busy status, got code=%d %+v", code, busyStatus)
 	}
 
-	// 10. Host lists clients, revokes client -> immediate relay drop + pending revoke notification + 401 (#07).
+	// A second authorized device cannot cancel the first device's relay ticket.
+	otherKey, otherPEM, otherFP := makeClientIdentity(t)
+	var otherPair protocol.CreatePairCodeResponse
+	hostPath := "/api/v2/hosts/" + enrolled.HostID
+	if code := doHostJSON(t, httpSrv.URL, "POST", hostPath+"/pair-codes", enrolled.HostToken,
+		protocol.CreatePairCodeRequest{TTLSeconds: 180}, &otherPair); code != http.StatusOK {
+		t.Fatalf("create second pair code: %d", code)
+	}
+	if code, _, _ := doClientSignedJSON(t, httpSrv.URL, "POST", "/api/v2/pair/claim", otherKey, "",
+		protocol.ClaimPairRequest{PairCode: otherPair.PairCode, DeviceName: "Second-Device", ClientCertPEM: otherPEM}, nil); code != http.StatusOK {
+		t.Fatalf("pair second device: %d", code)
+	}
+	cancelPath := hostPath + "/sessions/" + createSess.ID
+	if code, _, _ := doClientSignedJSON(t, httpSrv.URL, "DELETE", cancelPath, otherKey, otherFP, nil, nil); code != http.StatusNotFound {
+		t.Fatalf("wrong client cancelled relay ticket: %d", code)
+	}
+	if err := transport.WaitDatagram(clientConn); err != nil {
+		t.Fatal("wrong client interrupted relay traffic:", err)
+	}
+
+	// Client self-revoke is signed, is scoped to the caller and drops its active relay.
 	var listResp protocol.ListClientsResponse
 	code = doHostJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/clients", enrolled.HostToken, nil, &listResp)
-	if code != http.StatusOK || len(listResp.Clients) != 1 {
+	if code != http.StatusOK || len(listResp.Clients) != 2 {
 		t.Fatalf("list clients mismatch: code=%d %+v", code, listResp)
 	}
-	code = doHostJSON(t, httpSrv.URL, "DELETE", "/api/v2/hosts/"+enrolled.HostID+"/clients/"+clientFP, enrolled.HostToken, nil, nil)
+	selfPath := hostPath + "/clients/self"
+	if code := doHostJSON(t, httpSrv.URL, "DELETE", selfPath, enrolled.HostToken, nil, nil); code != http.StatusUnauthorized {
+		t.Fatalf("unsigned self-revoke returned %d", code)
+	}
+	if code, _, _ := doClientSignedJSON(t, httpSrv.URL, "DELETE", selfPath, otherKey, clientFP, nil, nil); code != http.StatusUnauthorized {
+		t.Fatalf("forged self-revoke returned %d", code)
+	}
+	reusedTime := strconv.FormatInt(time.Now().Unix(), 10)
+	reusedSig, err := protocol.SignRequest(clientKey, "DELETE", selfPath, reusedTime, usedNonce, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reusedNonce, err := http.NewRequest("DELETE", httpSrv.URL+selfPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reusedNonce.Header.Set(protocol.HeaderClient, clientFP)
+	reusedNonce.Header.Set(protocol.HeaderTime, reusedTime)
+	reusedNonce.Header.Set(protocol.HeaderNonce, usedNonce)
+	reusedNonce.Header.Set(protocol.HeaderSignature, reusedSig)
+	reusedResp, err := http.DefaultClient.Do(reusedNonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reusedResp.Body.Close()
+	if reusedResp.StatusCode != http.StatusUnauthorized || !st.HasAuthorizedClient(enrolled.HostID, clientFP) {
+		t.Fatal("self-revoke accepted a reused nonce")
+	}
+	if code, _, _ := doClientSignedJSON(t, httpSrv.URL, "DELETE", "/api/v2/hosts/"+enrolledB.HostID+"/clients/self",
+		clientKey, clientFP, nil, nil); code != http.StatusNotFound {
+		t.Fatalf("cross-host self-revoke returned %d", code)
+	}
+	code, _, _ = doClientSignedJSON(t, httpSrv.URL, "DELETE", selfPath, clientKey, clientFP, nil, nil)
 	if code != http.StatusOK {
 		t.Fatalf("revoke client failed: %d", code)
 	}
@@ -430,6 +482,12 @@ func TestEndToEndEnrollPairLanRelayAndRevoke(t *testing.T) {
 	}
 	if relSrv.Stats().ActiveSessions != 0 {
 		t.Fatalf("expected all active relay sessions dropped on revoke, got %d", relSrv.Stats().ActiveSessions)
+	}
+	if code, _, _ := doClientSignedJSON(t, httpSrv.URL, "DELETE", selfPath, clientKey, clientFP, nil, nil); code != http.StatusNotFound {
+		t.Fatalf("repeated self-revoke returned %d", code)
+	}
+	if !st.HasAuthorizedClient(enrolled.HostID, otherFP) {
+		t.Fatal("self-revoke removed another client")
 	}
 	code, _, _ = doClientSignedJSON(t, httpSrv.URL, "GET", "/api/v2/hosts/"+enrolled.HostID+"/lan", clientKey, clientFP, nil, nil)
 	if code != http.StatusUnauthorized {
@@ -445,7 +503,7 @@ func TestRendezvousIdleWaiterNotEvictedAndReliableRevocationAck(t *testing.T) {
 	// P0 regression: idle Host waiting on WaitPending MUST be woken immediately when EnqueueSession runs pruneLocked!
 	waitResult := make(chan *protocol.PendingSession, 1)
 	go func() {
-		pending, _, _ := rv.WaitPending(context.Background(), "0123456789abcdef", 5*time.Second, 0)
+		pending := rv.WaitPending(context.Background(), "0123456789abcdef", 5*time.Second, 0).Pending
 		waitResult <- pending
 	}()
 	// Give Host goroutine time to park on mb.notify.
@@ -487,17 +545,19 @@ func TestRendezvousIdleWaiterNotEvictedAndReliableRevocationAck(t *testing.T) {
 	// P1 #07 regression: revocation MUST persist across unacknowledged polls until Host sends ack_revoked.
 	fp := strings.Repeat("cc", 32)
 	rv.RevokeClient("0123456789abcdef", fp)
-	_, rev1, seq1 := rv.WaitPending(context.Background(), "0123456789abcdef", 200*time.Millisecond, 0)
+	poll1 := rv.WaitPending(context.Background(), "0123456789abcdef", 200*time.Millisecond, 0)
+	rev1, seq1 := poll1.RevokedClients, poll1.RevokedSeq
 	if len(rev1) != 1 || rev1[0] != fp || seq1 == 0 {
 		t.Fatalf("first poll missing revocation: rev=%v seq=%d", rev1, seq1)
 	}
 	// Simulate dropped HTTP response: next poll repeats ack=0 and MUST still receive revocation!
-	_, rev2, seq2 := rv.WaitPending(context.Background(), "0123456789abcdef", 200*time.Millisecond, 0)
+	poll2 := rv.WaitPending(context.Background(), "0123456789abcdef", 200*time.Millisecond, 0)
+	rev2, seq2 := poll2.RevokedClients, poll2.RevokedSeq
 	if len(rev2) != 1 || rev2[0] != fp || seq2 != seq1 {
 		t.Fatalf("unacked revocation was lost: rev=%v seq=%d", rev2, seq2)
 	}
 	// Now acknowledge seq1 -> revocation is cleared!
-	_, rev3, _ := rv.WaitPending(context.Background(), "0123456789abcdef", 60*time.Millisecond, seq1)
+	rev3 := rv.WaitPending(context.Background(), "0123456789abcdef", 60*time.Millisecond, seq1).RevokedClients
 	if len(rev3) != 0 {
 		t.Fatalf("expected revocation cleared after ack=%d, got %v", seq1, rev3)
 	}

@@ -16,6 +16,7 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
+import com.limelight.AppView;
 import com.limelight.LimeLog;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.discovery.DiscoveryService;
@@ -23,6 +24,7 @@ import com.limelight.grid.assets.DiskAssetLoader;
 import com.limelight.grid.assets.NetworkAssetLoader;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.http.PairingManager;
@@ -303,6 +305,10 @@ public class ComputerManagerService extends Service {
 
         public void removeComputer(ComputerDetails computer) {
             ComputerManagerService.this.removeComputer(computer);
+        }
+
+        public void removeAuDeskBinding(ApolloRouteStore.Profile profile) {
+            ComputerManagerService.this.removeAuDeskBinding(profile);
         }
 
         public void stopPolling() {
@@ -701,7 +707,6 @@ public class ComputerManagerService extends Service {
 
         try {
             synchronized (pollStateLock) {
-                dbManager.deleteComputer(computer);
                 PollingTuple tuple = findTuple(computer.uuid);
                 ApolloRouteStore.Profile profile = ApolloRouteStore.findForComputer(
                         tuple == null ? computer : tuple.computer, false);
@@ -709,22 +714,67 @@ public class ComputerManagerService extends Service {
                     profile = ApolloRouteStore.findForComputer(computer, false);
                 }
                 if (profile != null) {
-                    ApolloRouteStore.removeProfile(this, profile.apolloCertSha256);
-                    AuDeskBridgeManager.invalidateOnlineCache(profile.apolloCertSha256);
+                    removeBindingLocked(profile);
                 }
-                if (tuple == null) return;
-                synchronized (pollingTuples) {
-                    if (tuple.thread != null) {
-                        // Interrupt the thread on this entry
-                        tuple.thread.interrupt();
-                        tuple.thread = null;
-                    }
-                    pollingTuples.remove(tuple);
-                }
+                deleteComputerLocked(computer, tuple);
             }
+            deleteComputerAssets(computer.uuid);
         } finally {
             releaseLocalDatabaseReference();
         }
+    }
+
+    private void removeAuDeskBinding(ApolloRouteStore.Profile requested) {
+        if (!getLocalDatabaseReference()) return;
+        ComputerDetails removed = null;
+        try {
+            synchronized (pollStateLock) {
+                ApolloRouteStore.Profile profile = ApolloRouteStore.findByCertSha256(requested.apolloCertSha256);
+                if (profile == null || !profile.hostId.equals(requested.hostId) ||
+                        !profile.serverUrl.equals(requested.serverUrl)) return;
+
+                PollingTuple match = null;
+                for (PollingTuple tuple : snapshotTuples()) {
+                    ApolloRouteStore.Profile binding = ApolloRouteStore.findForComputer(tuple.computer, false);
+                    if (binding != null && profile.apolloCertSha256.equals(binding.apolloCertSha256)) {
+                        match = tuple;
+                        break;
+                    }
+                }
+                removeBindingLocked(profile);
+                if (match != null) {
+                    removed = match.computer;
+                    deleteComputerLocked(removed, match);
+                }
+            }
+            if (removed != null) deleteComputerAssets(removed.uuid);
+        } finally {
+            releaseLocalDatabaseReference();
+        }
+    }
+
+    private void removeBindingLocked(ApolloRouteStore.Profile profile) {
+        ApolloRouteStore.revokeSelfAsync(profile, PlatformBinding.getCryptoProvider(this));
+        ApolloRouteStore.removeProfile(this, profile.apolloCertSha256);
+        AuDeskBridgeManager.invalidateOnlineCache(profile.apolloCertSha256);
+    }
+
+    private void deleteComputerLocked(ComputerDetails computer, PollingTuple tuple) {
+        dbManager.deleteComputer(computer);
+        if (tuple == null) return;
+        synchronized (pollingTuples) {
+            if (tuple.thread != null) {
+                tuple.thread.interrupt();
+                tuple.thread = null;
+            }
+            pollingTuples.remove(tuple);
+        }
+    }
+
+    private void deleteComputerAssets(String uuid) {
+        new DiskAssetLoader(this).deleteAssetsForComputer(uuid);
+        getSharedPreferences(AppView.HIDDEN_APPS_PREF_FILENAME, MODE_PRIVATE)
+                .edit().remove(uuid).apply();
     }
 
     private boolean getLocalDatabaseReference() {
@@ -830,7 +880,7 @@ public class ComputerManagerService extends Service {
         if (v2Profile != null) {
             ComputerDetails cached = AuDeskBridgeManager.getCachedRemoteOnline(
                     v2Profile.apolloCertSha256, details.uuid, details.serverCert != null);
-            if (cached != null) return new PollResult(cached);
+            return cached != null ? new PollResult(cached) : pollAuDeskV2(details, v2Profile);
         }
         ParallelPollTuple localInfo = new ParallelPollTuple(details.localAddress, details);
         ParallelPollTuple manualInfo = new ParallelPollTuple(details.manualAddress, details);
@@ -902,45 +952,7 @@ public class ComputerManagerService extends Service {
             ipv6Info.interrupt();
         }
 
-        if (v2Profile != null) {
-            com.limelight.nvstream.http.LimelightCryptoProvider crypto =
-                    PlatformBinding.getCryptoProvider(ComputerManagerService.this);
-            // 1. Try dynamic campus/LAN candidate first (zero tunnel overhead).
-            ComputerDetails.AddressTuple lanAddr = ApolloRouteSelector.discoverVerifiedLanAddressV2(
-                    v2Profile, crypto, null);
-            if (lanAddr != null && uniqueAddresses.add(lanAddr)) {
-                ComputerDetails result = tryPollIp(details, lanAddr);
-                if (result != null) {
-                    result.viaAuDeskBridge = false;
-                    result.activeAddress = lanAddr;
-                    result.externalPort = details.externalPort;
-                    return new PollResult(result);
-                }
-            }
-            // The LAN probe above already ran, including its HTTP identity check.
-            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-            if (AuDeskBridgeManager.hasActiveSlot()) {
-                return POLL_DEFERRED_BUSY;
-            }
-            try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquireRemote(
-                    v2Profile, crypto, AuDeskBridgeManager.Priority.BACKGROUND, false, null)) {
-                if (lease == null && AuDeskBridgeManager.hasActiveSlot()) {
-                    return POLL_DEFERRED_BUSY;
-                }
-                if (lease != null) {
-                    ComputerDetails result = tryPollIp(details, lease.address);
-                    if (result != null) {
-                        result.viaAuDeskBridge = true;
-                        result.activeAddress = null;
-                        result.localAddress = null;
-                        result.remoteAddress = null;
-                        result.httpsPort = lease.httpsPort;
-                        result.externalPort = details.externalPort;
-                        return new PollResult(result, v2Profile.apolloCertSha256);
-                    }
-                }
-            }
-        } else if (ApolloRouteSelector.appliesTo(details.serverCert)) {
+        if (ApolloRouteSelector.appliesTo(details.serverCert)) {
             for (boolean ipv6 : new boolean[]{true, false}) {
                 if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
 
@@ -960,6 +972,37 @@ public class ComputerManagerService extends Service {
         }
 
         return null;
+    }
+
+    PollResult pollAuDeskV2(ComputerDetails details, ApolloRouteStore.Profile profile)
+            throws InterruptedException {
+        LimelightCryptoProvider crypto = PlatformBinding.getCryptoProvider(this);
+        ComputerDetails.AddressTuple lanAddr = ApolloRouteSelector.discoverVerifiedLanAddressV2(profile, crypto, null);
+        if (lanAddr != null) {
+            ComputerDetails result = tryPollIp(details, lanAddr);
+            if (result != null) {
+                result.activeAddress = lanAddr;
+                result.externalPort = details.externalPort;
+                return new PollResult(result);
+            }
+        }
+
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        if (AuDeskBridgeManager.hasActiveSlot()) return POLL_DEFERRED_BUSY;
+        try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquireRemote(
+                profile, crypto, AuDeskBridgeManager.Priority.BACKGROUND, false, null)) {
+            if (lease == null) return AuDeskBridgeManager.hasActiveSlot() ? POLL_DEFERRED_BUSY : null;
+            ComputerDetails result = tryPollIp(details, lease.address);
+            if (result == null) return null;
+
+            result.viaAuDeskBridge = true;
+            result.activeAddress = null;
+            result.localAddress = null;
+            result.remoteAddress = null;
+            result.httpsPort = lease.httpsPort;
+            result.externalPort = details.externalPort;
+            return new PollResult(result, profile.apolloCertSha256);
+        }
     }
 
     long resetNetworkState(ComputerDetails.State state) {

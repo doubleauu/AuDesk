@@ -24,6 +24,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import okhttp3.Call;
 import okhttp3.ConnectionPool;
@@ -50,8 +51,10 @@ public final class ApolloIceRoute implements AutoCloseable {
 
     private final Object peer;
     private final Method closeMethod;
+    private final Method outerBytesMethod;
     private final String label;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicReference<Runnable> unclaimedTicket = new AtomicReference<>();
     private volatile Runnable onCloseCallback;
 
     private ApolloIceRoute(Object peer) throws ReflectiveOperationException {
@@ -61,6 +64,13 @@ public final class ApolloIceRoute implements AutoCloseable {
     private ApolloIceRoute(Object peer, String label) throws ReflectiveOperationException {
         this.peer = peer;
         this.closeMethod = peer.getClass().getMethod("close");
+        Method counter = null;
+        try {
+            counter = peer.getClass().getMethod("outerTotalBytes");
+        } catch (NoSuchMethodException ignored) {
+            // Older AARs can still connect.
+        }
+        this.outerBytesMethod = counter;
         this.label = (label == null || label.isEmpty()) ? LABEL : label;
         ACTIVE_BRIDGES.incrementAndGet();
     }
@@ -75,6 +85,30 @@ public final class ApolloIceRoute implements AutoCloseable {
 
     public boolean isClosed() {
         return closed.get();
+    }
+
+    /** Total outer UDP bytes for this stream's bridge, or -1 when unavailable. */
+    public long getOuterTotalBytes() {
+        if (closed.get() || outerBytesMethod == null) return -1;
+        try {
+            return (long) outerBytesMethod.invoke(peer);
+        } catch (ReflectiveOperationException | ClassCastException | LinkageError ignored) {
+            return -1;
+        }
+    }
+
+    private void trackTicket(HttpUrl url, LimelightCryptoProvider identity) {
+        unclaimedTicket.set(() -> ApolloRouteStore.deleteAsync(url, identity));
+        if (closed.get()) cancelUnclaimedTicket();
+    }
+
+    void markAttached() {
+        unclaimedTicket.set(null);
+    }
+
+    private void cancelUnclaimedTicket() {
+        Runnable cleanup = unclaimedTicket.getAndSet(null);
+        if (cleanup != null) cleanup.run();
     }
 
     public void setOnCloseCallback(Runnable callback) {
@@ -127,6 +161,7 @@ public final class ApolloIceRoute implements AutoCloseable {
                 throw new IOException("Invalid ICE session identifier");
             }
             HttpUrl pollUrl = sessionsUrl.newBuilder().addPathSegment(ticket).build();
+            bridge.trackTicket(pollUrl, identity);
             JSONObject answer = null;
             for (int attempt = 0; attempt < 4 && answer == null; attempt++) {
                 JSONObject status = queryV2(client, pollUrl, "GET", EMPTY_BODY, identity, cancelHandle);
@@ -141,10 +176,10 @@ public final class ApolloIceRoute implements AutoCloseable {
                 throw new IOException("No ICE answer");
             }
             ApolloRouteSelector.checkCancelled(cancelHandle);
-            String path = (String) peerClass.getMethod("connect", String.class, long.class)
+            peerClass.getMethod("connect", String.class, long.class)
                     .invoke(bridge.peer, answer.toString(), 8500L);
             ApolloRouteSelector.checkCancelled(cancelHandle);
-            LimeLog.info("AuDesk ICE v2 selected UDP path: " + path);
+            LimeLog.info("AuDesk ICE v2 established");
             ready = true;
         } catch (ClassNotFoundException unavailable) {
             return null;
@@ -152,7 +187,7 @@ public final class ApolloIceRoute implements AutoCloseable {
             if (!ApolloRouteSelector.isCancelledOrInterrupted(cancelHandle)) {
                 Throwable cause = failure.getCause();
                 LimeLog.info("AuDesk ICE v2 unavailable: " +
-                        (cause == null ? failure.getClass().getSimpleName() : cause.getMessage()));
+                        (cause == null ? failure : cause).getClass().getSimpleName());
             }
         } finally {
             signalingPool.evictAll();
@@ -234,8 +269,13 @@ public final class ApolloIceRoute implements AutoCloseable {
                     createBody.toString().getBytes(StandardCharsets.UTF_8), identity, cancelHandle);
             ApolloRouteStore.updateHostName(profile, created);
             String ticketId = created.getString("id");
+            if (!ticketId.matches("[0-9a-f]{32}")) {
+                throw new IOException("Invalid relay session identifier");
+            }
+            HttpUrl pollUrl = sessionsUrl.newBuilder().addPathSegment(ticketId).build();
+            bridge.trackTicket(pollUrl, identity);
             JSONObject relayTicket = created.optJSONObject("relay");
-            if (!ticketId.matches("[0-9a-f]{32}") || relayTicket == null) {
+            if (relayTicket == null) {
                 throw new IOException("Invalid relay session ticket");
             }
             String relaySessionId = relayTicket.getString("session_id");
@@ -248,9 +288,9 @@ public final class ApolloIceRoute implements AutoCloseable {
                     ? ApolloRouteStore.formatHostPort(advertisedHost, relayPort)
                     : fallbackTarget;
 
-            HttpUrl pollUrl = sessionsUrl.newBuilder().addPathSegment(ticketId).build();
             JSONObject relayAnswer = null;
-            for (int attempt = 0; attempt < 4 && relayAnswer == null; attempt++) {
+            // The host publishes its relay fingerprint before opening UDP.
+            for (int attempt = 0; attempt < 2 && relayAnswer == null; attempt++) {
                 JSONObject status = queryV2(client, pollUrl, "GET", EMPTY_BODY, identity, cancelHandle);
                 ApolloRouteStore.updateHostName(profile, status);
                 relayAnswer = status.optJSONObject("relay_answer");
@@ -266,16 +306,15 @@ public final class ApolloIceRoute implements AutoCloseable {
             ApolloRouteSelector.checkCancelled(cancelHandle);
             Method connectMethod = peerClass.getMethod(
                     "connect", String.class, String.class, String.class, String.class, long.class);
-            String path;
             try {
-                path = (String) connectMethod.invoke(
+                connectMethod.invoke(
                         bridge.peer, relayTarget, relaySessionId, relayToken, hostFingerprint, 6000L);
             } catch (InvocationTargetException nativeFailure) {
                 failed = classifyRelayConnectFailure(nativeFailure.getCause());
                 throw nativeFailure;
             }
             ApolloRouteSelector.checkCancelled(cancelHandle);
-            LimeLog.info("AuDesk UDP Relay v2 established: " + path);
+            LimeLog.info("AuDesk UDP Relay v2 established (" + routeLabel + ")");
             ready = true;
         } catch (ClassNotFoundException | NoSuchMethodException unavailable) {
             return RelayAttempt.UNAVAILABLE;
@@ -283,7 +322,7 @@ public final class ApolloIceRoute implements AutoCloseable {
             if (!ApolloRouteSelector.isCancelledOrInterrupted(cancelHandle)) {
                 Throwable cause = failure.getCause();
                 LimeLog.info("AuDesk UDP Relay v2 unavailable (" + routeLabel + "): " +
-                        (cause == null ? failure.getClass().getSimpleName() : cause.getMessage()));
+                        (cause == null ? failure : cause).getClass().getSimpleName());
             }
         } finally {
             signalingPool.evictAll();
@@ -472,6 +511,7 @@ public final class ApolloIceRoute implements AutoCloseable {
         } catch (ReflectiveOperationException error) {
             LimeLog.warning("AuDesk bridge cleanup failed");
         } finally {
+            cancelUnclaimedTicket();
             Runnable cb = onCloseCallback;
             onCloseCallback = null;
             if (cb != null) {

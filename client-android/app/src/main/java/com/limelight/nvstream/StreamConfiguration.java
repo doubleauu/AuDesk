@@ -187,6 +187,10 @@ public class StreamConfiguration {
         }
     }
 
+    public float getRefreshRateHz() {
+        return refreshRate;
+    }
+
     public int getLaunchRefreshRate() {
         if (launchRefreshRate == (int)launchRefreshRate) {
             return (int) launchRefreshRate;

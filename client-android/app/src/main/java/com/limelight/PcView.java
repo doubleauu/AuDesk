@@ -10,7 +10,6 @@ import com.limelight.binding.crypto.AndroidCryptoProvider;
 import com.limelight.computers.ComputerManagerListener;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.grid.PcGridAdapter;
-import com.limelight.grid.assets.DiskAssetLoader;
 import com.limelight.nvstream.ApolloRouteStore;
 import com.limelight.nvstream.AuDeskBridgeManager;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -350,6 +349,15 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
         // and our activity is in the foreground.
         if (managerBinder != null && !runningPolling && inForeground) {
             freezeUpdates = false;
+            runOnUiThread(() -> {
+                if (managerBinder == null || pcGridAdapter == null || shortcutHelper == null) return;
+                for (int i = pcGridAdapter.getCount() - 1; i >= 0; i--) {
+                    ComputerObject computer = (ComputerObject) pcGridAdapter.getItem(i);
+                    if (managerBinder.getComputer(computer.details.uuid) == null) {
+                        removeComputerCard(computer);
+                    }
+                }
+            });
             managerBinder.startPolling(new ComputerManagerListener() {
                 @Override
                 public void notifyComputerUpdated(final ComputerDetails details) {
@@ -357,7 +365,10 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
                         PcView.this.runOnUiThread(new Runnable() {
                             @Override
                             public void run() {
-                                updateComputer(details);
+                                if (!freezeUpdates && managerBinder != null &&
+                                        managerBinder.getComputer(details.uuid) != null) {
+                                    updateComputer(details);
+                                }
                             }
                         });
 
@@ -1003,33 +1014,21 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
     private void removeComputer(ComputerDetails details) {
         managerBinder.removeComputer(details);
 
-        new DiskAssetLoader(this).deleteAssetsForComputer(details.uuid);
-
-        // Delete hidden games preference value
-        getSharedPreferences(AppView.HIDDEN_APPS_PREF_FILENAME, MODE_PRIVATE)
-                .edit()
-                .remove(details.uuid)
-                .apply();
-
         for (int i = 0; i < pcGridAdapter.getCount(); i++) {
             ComputerObject computer = (ComputerObject) pcGridAdapter.getItem(i);
-
             if (details.equals(computer.details)) {
-                // Disable or delete shortcuts referencing this PC
-                shortcutHelper.disableComputerShortcut(details,
-                        getResources().getString(R.string.scut_deleted_pc));
-
-                pcGridAdapter.removeComputer(computer);
-                pcGridAdapter.notifyDataSetChanged();
-
-                if (pcGridAdapter.getCount() == 0) {
-                    // Show the "Discovery in progress" view
-                    noPcFoundLayout.setVisibility(View.VISIBLE);
-                }
-
+                removeComputerCard(computer);
                 break;
             }
         }
+    }
+
+    private void removeComputerCard(ComputerObject computer) {
+        shortcutHelper.disableComputerShortcut(computer.details,
+                getString(R.string.scut_deleted_pc));
+        pcGridAdapter.removeComputer(computer);
+        pcGridAdapter.notifyDataSetChanged();
+        if (pcGridAdapter.getCount() == 0) noPcFoundLayout.setVisibility(View.VISIBLE);
     }
 
     private void updateComputer(ComputerDetails details) {

@@ -279,56 +279,34 @@ public final class ApolloRouteSelector {
         List<RouteStep> steps = configuredSteps(profile, mode, fallback);
         return selectWithExecutor(steps, step -> {
             AuDeskBridgeManager.Slot streamSlot = null;
-            Selection result = null;
             try {
+                if (step == RouteStep.DIRECT) {
+                    return verifyDirectV2(profile, identity, serverCertificate, clientId, hostUuid, cancelHandle);
+                }
+                if (step == RouteStep.RELAY_IPV6 && !AuDeskBridgeManager.shouldTryRelayIpv6(profile)) return null;
+                streamSlot = AuDeskBridgeManager.acquireStreamSlot(profile.apolloCertSha256, cancelHandle);
+                if (streamSlot == null) return null;
+
+                CancelHandle slotCancel = streamSlot.cancelHandle();
+                ApolloIceRoute bridge;
                 switch (step) {
                     case P2P:
-                        streamSlot = AuDeskBridgeManager.acquireStreamSlot(profile.apolloCertSha256, cancelHandle);
-                        if (streamSlot == null) return null;
-                        result = verifyBridgedRoute(
-                                ApolloIceRoute.connectIceV2(profile, identity, streamSlot.cancelHandle()),
-                                RouteStep.P2P, identity, serverCertificate, clientId, hostUuid, streamSlot.cancelHandle());
-                        if (result != null && result.bridge != null) {
-                            if (!AuDeskBridgeManager.attachBridge(streamSlot, result.bridge)) {
-                                result.bridge.close();
-                                return null;
-                            }
-                            streamSlot = null; // Owned by result.bridge until Game closes it (#14).
-                        }
-                        return result;
-                    case DIRECT:
-                        return verifyDirectV2(profile, identity, serverCertificate, clientId, hostUuid, cancelHandle);
+                        bridge = ApolloIceRoute.connectIceV2(profile, identity, slotCancel);
+                        break;
                     case RELAY_IPV6:
-                        streamSlot = AuDeskBridgeManager.acquireStreamSlot(profile.apolloCertSha256, cancelHandle);
-                        if (streamSlot == null) return null;
-                        result = verifyBridgedRoute(
-                                AuDeskBridgeManager.connectRelayIpv6(profile, identity, streamSlot.cancelHandle()),
-                                RouteStep.RELAY_IPV6, identity, serverCertificate, clientId, hostUuid, streamSlot.cancelHandle());
-                        if (result != null && result.bridge != null) {
-                            if (!AuDeskBridgeManager.attachBridge(streamSlot, result.bridge)) {
-                                result.bridge.close();
-                                return null;
-                            }
-                            streamSlot = null;
-                        }
-                        return result;
+                        bridge = AuDeskBridgeManager.connectRelayIpv6(profile, identity, slotCancel);
+                        break;
                     case RELAY_IPV4:
-                        streamSlot = AuDeskBridgeManager.acquireStreamSlot(profile.apolloCertSha256, cancelHandle);
-                        if (streamSlot == null) return null;
-                        result = verifyBridgedRoute(
-                                ApolloIceRoute.connectRelayV2(profile, false, identity, streamSlot.cancelHandle()),
-                                RouteStep.RELAY_IPV4, identity, serverCertificate, clientId, hostUuid, streamSlot.cancelHandle());
-                        if (result != null && result.bridge != null) {
-                            if (!AuDeskBridgeManager.attachBridge(streamSlot, result.bridge)) {
-                                result.bridge.close();
-                                return null;
-                            }
-                            streamSlot = null;
-                        }
-                        return result;
+                        bridge = ApolloIceRoute.connectRelayV2(profile, false, identity, slotCancel);
+                        break;
                     default:
                         throw new AssertionError(step);
                 }
+                Selection result = verifyBridgedRoute(bridge, step, identity, serverCertificate,
+                        clientId, hostUuid, slotCancel);
+                if (result == null || !AuDeskBridgeManager.attachBridge(streamSlot, result.bridge)) return null;
+                streamSlot = null; // Closing result.bridge now releases the slot.
+                return result;
             } catch (Exception error) {
                 if (!isCancelledOrInterrupted(cancelHandle)) {
                     LimeLog.info("AuDesk " + step + " route unavailable: " + error.getClass().getSimpleName());
@@ -343,7 +321,10 @@ public final class ApolloRouteSelector {
     }
 
     static List<RouteStep> configuredSteps(ApolloRouteStore.Profile profile, RouteMode mode, boolean fallback) {
-        return configuredSteps(mode, fallback, AuDeskBridgeManager.shouldTryRelayIpv6(profile), profile.hasRelay(false));
+        List<RouteStep> steps = new ArrayList<>(planSteps(mode, fallback));
+        if (!AuDeskBridgeManager.shouldTryRelayIpv6(profile)) steps.remove(RouteStep.RELAY_IPV6);
+        if (!profile.hasRelay(false)) steps.remove(RouteStep.RELAY_IPV4);
+        return steps;
     }
 
     static List<RouteStep> configuredSteps(RouteMode mode, boolean fallback, boolean ipv6, boolean ipv4) {

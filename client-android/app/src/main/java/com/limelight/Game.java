@@ -188,6 +188,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     private int currentOrientation;
 
     public NvConnection conn;
+    private StreamConfiguration streamConfig;
     private SpinnerDialog spinner;
     private boolean displayedFailureDialog = false;
     private boolean connecting = false;
@@ -661,7 +662,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 willStreamHdr,
                 shouldInvertDecoderResolution,
                 glPrefs.glRenderer,
-                this);
+                this,
+                iceRoute);
 
         // Don't stream HDR if the decoder can't support it
         if (willStreamHdr && !decoderRenderer.isHevcMain10Hdr10Supported() && !decoderRenderer.isAv1Main10Supported()) {
@@ -736,7 +738,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             chosenFrameRate *= prefConfig.framePacingWarpFactor;
         }
 
-        StreamConfiguration config = new StreamConfiguration.Builder()
+        streamConfig = new StreamConfiguration.Builder()
                 .setResolution(
                         displayWidth,
                         displayHeight
@@ -747,7 +749,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 .setResolutionScaleFactor(prefConfig.resolutionScaleFactor)
                 .setApp(app)
                 .setEnableUltraLowLatency(prefConfig.enableUltraLowLatency)
-                .setBitrate(isMetered ? prefConfig.meteredBitrate: prefConfig.bitrate)
+                .setBitrate(isMetered ? prefConfig.meteredBitrate : prefConfig.bitrate)
                 .setEnableSops(prefConfig.enableSops)
                 .enableLocalAudioPlayback(prefConfig.playHostAudio)
                 .setMaxPacketSize(iceRoute == null ? 1392 : 1024)
@@ -765,7 +767,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         // Initialize the connection
         conn = new NvConnection(getApplicationContext(),
                 new ComputerDetails.AddressTuple(host, port),
-                httpsPort, uniqueId, config,
+                httpsPort, uniqueId, streamConfig,
                 PlatformBinding.getCryptoProvider(this), serverCert);
         controllerHandler = new ControllerHandler(this, conn, this, prefConfig);
         keyboardTranslator = new KeyboardTranslator(prefConfig);
@@ -1755,9 +1757,9 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                         selectedVideoFormat,
                         decoderRenderer.getMinDecoderLatency(),
                         decoderRenderer.getMinDecoderLatencyFullLog(),
-                        String.valueOf((prefConfig.bitrate / 1000)),
-                        displayWidth + "x" + displayHeight,
-                        prefConfig.fps + " hz",
+                        PerformanceDataTracker.formatBitrateMbps(streamConfig.getBitrate()),
+                        conn.getNegotiatedResolution(),
+                        PerformanceDataTracker.formatFrameRate(streamConfig.getRefreshRateHz()) + " hz",
                         decoderRenderer.getAverageDecoderLatency() + " ms",
                         PreferenceConfiguration.getSelectedFramePacingName(getBaseContext()),
                         formatCurrentTime(System.currentTimeMillis())

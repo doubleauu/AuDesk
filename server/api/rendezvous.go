@@ -41,18 +41,18 @@ type signalingSession struct {
 	doneCh           chan struct{}
 }
 
-type revocationEvent struct {
+type hostEvent struct {
 	seq       uint64
 	clientFP  string
+	sessionID string
 	expiresAt time.Time
 }
 
 type hostMailbox struct {
-	notify        chan struct{}
-	waiters       int
-	queue         []*signalingSession
-	nextRevokeSeq uint64
-	revocations   []revocationEvent
+	notify  chan struct{}
+	waiters int
+	queue   []*signalingSession
+	events  []hostEvent
 }
 
 type Rendezvous struct {
@@ -64,6 +64,7 @@ type Rendezvous struct {
 	nowFunc   func() time.Time
 	closed    chan struct{}
 	closeOnce sync.Once
+	eventSeq  uint64
 }
 
 func NewRendezvous(onRelease func(relaySessionID string)) *Rendezvous {
@@ -74,6 +75,7 @@ func NewRendezvous(onRelease func(relaySessionID string)) *Rendezvous {
 		onRelease: onRelease,
 		nowFunc:   time.Now,
 		closed:    make(chan struct{}),
+		eventSeq:  uint64(time.Now().UnixNano()),
 	}
 	go r.gcLoop()
 	return r
@@ -234,9 +236,9 @@ func (r *Rendezvous) RevokeClient(hostID, clientFP string) {
 		}
 	}
 	mb.queue = kept
-	mb.nextRevokeSeq++
-	mb.revocations = append(mb.revocations, revocationEvent{
-		seq:       mb.nextRevokeSeq,
+	r.eventSeq++
+	mb.events = append(mb.events, hostEvent{
+		seq:       r.eventSeq,
 		clientFP:  clientFP,
 		expiresAt: now.Add(revocationRetention),
 	})
@@ -250,10 +252,42 @@ func (r *Rendezvous) RevokeClient(hostID, clientFP string) {
 	}
 }
 
-// WaitPending waits for either a queued session or unacknowledged revocations (seq > ackRevokedSeq).
-// Revocations are retained until the Host explicitly acknowledges them on a subsequent poll or
-// until revocationRetention elapses, guaranteeing dropped HTTP responses never lose revocations (#07).
-func (r *Rendezvous) WaitPending(ctx context.Context, hostID string, timeout time.Duration, ackRevokedSeq uint64) (*protocol.PendingSession, []string, uint64) {
+// CancelSession releases an abandoned client's ticket even if the host already
+// answered it. Only that session is affected.
+func (r *Rendezvous) CancelSession(hostID, clientFP, sessionID string) bool {
+	var relayID string
+	r.mu.Lock()
+	now := r.nowFunc()
+	sess := r.sessions[sessionID]
+	if sess == nil || sess.hostID != hostID || sess.clientCertSHA256 != clientFP || !sess.deadline.After(now) {
+		r.mu.Unlock()
+		return false
+	}
+	if sess.terminalStatus == "" || sess.terminalStatus == "answered" {
+		if sess.terminalStatus == "" {
+			close(sess.doneCh)
+		}
+		sess.terminalStatus = "cancelled"
+		if sess.relayHostTicket != nil {
+			relayID = sess.relayHostTicket.SessionID
+		}
+		if sess.claimed {
+			mb := r.mailboxLocked(hostID)
+			r.eventSeq++
+			mb.events = append(mb.events, hostEvent{seq: r.eventSeq, sessionID: sessionID, expiresAt: sess.deadline})
+			r.signalMailboxLocked(mb)
+		}
+	}
+	r.mu.Unlock()
+	if relayID != "" && r.onRelease != nil {
+		r.onRelease(relayID)
+	}
+	return true
+}
+
+// WaitPending delivers queued offers and events. The host acknowledges events
+// on its next poll so a lost response does not lose a cancellation or revocation.
+func (r *Rendezvous) WaitPending(ctx context.Context, hostID string, timeout time.Duration, ackSeq uint64) protocol.PendingSessionResponse {
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -263,29 +297,22 @@ func (r *Rendezvous) WaitPending(ctx context.Context, hostID string, timeout tim
 		r.pruneLocked(now)
 		mb := r.mailboxLocked(hostID)
 
-		// Prune revocations explicitly acknowledged by the Host on this poll.
-		if ackRevokedSeq > 0 && len(mb.revocations) > 0 {
-			keptRev := mb.revocations[:0]
-			for _, ev := range mb.revocations {
-				if ev.seq > ackRevokedSeq && ev.expiresAt.After(now) {
-					keptRev = append(keptRev, ev)
-				}
+		var response protocol.PendingSessionResponse
+		keptEvents := mb.events[:0]
+		for _, ev := range mb.events {
+			if ev.seq <= ackSeq {
+				continue
 			}
-			mb.revocations = keptRev
-		}
-
-		var revoked []string
-		var maxRevSeq uint64
-		for _, ev := range mb.revocations {
-			if ev.seq > ackRevokedSeq && ev.expiresAt.After(now) {
-				revoked = append(revoked, ev.clientFP)
-				if ev.seq > maxRevSeq {
-					maxRevSeq = ev.seq
-				}
+			keptEvents = append(keptEvents, ev)
+			if ev.sessionID != "" {
+				response.CancelledSessions = append(response.CancelledSessions, ev.sessionID)
+			} else {
+				response.RevokedClients = append(response.RevokedClients, ev.clientFP)
 			}
+			response.RevokedSeq = ev.seq
 		}
+		mb.events = keptEvents
 
-		var pending *protocol.PendingSession
 		for len(mb.queue) > 0 {
 			sess := mb.queue[0]
 			mb.queue = mb.queue[1:]
@@ -293,7 +320,7 @@ func (r *Rendezvous) WaitPending(ctx context.Context, hostID string, timeout tim
 				continue
 			}
 			sess.claimed = true
-			pending = &protocol.PendingSession{
+			response.Pending = &protocol.PendingSession{
 				ID:               sess.id,
 				Mode:             sess.mode,
 				ClientCertSHA256: sess.clientCertSHA256,
@@ -302,9 +329,9 @@ func (r *Rendezvous) WaitPending(ctx context.Context, hostID string, timeout tim
 			}
 			break
 		}
-		if pending != nil || len(revoked) > 0 {
+		if response.Pending != nil || response.RevokedSeq != 0 {
 			r.mu.Unlock()
-			return pending, revoked, maxRevSeq
+			return response
 		}
 
 		// Pin mailbox while waiting so pruneLocked can NEVER delete notifyCh out from under us (P0 fix!).
@@ -324,7 +351,7 @@ func (r *Rendezvous) WaitPending(ctx context.Context, hostID string, timeout tim
 		r.mu.Unlock()
 
 		if timedOut {
-			return nil, nil, 0
+			return protocol.PendingSessionResponse{}
 		}
 	}
 }
@@ -479,16 +506,16 @@ func (r *Rendezvous) pruneLocked(now time.Time) {
 		}
 		mb.queue = kept
 
-		keptRev := mb.revocations[:0]
-		for _, ev := range mb.revocations {
+		keptEvents := mb.events[:0]
+		for _, ev := range mb.events {
 			if ev.expiresAt.After(now) {
-				keptRev = append(keptRev, ev)
+				keptEvents = append(keptEvents, ev)
 			}
 		}
-		mb.revocations = keptRev
+		mb.events = keptEvents
 
 		// Never evict a mailbox while any Host goroutine is waiting on mb.notify!
-		if mb.waiters == 0 && len(mb.queue) == 0 && len(mb.revocations) == 0 && len(mb.notify) == 0 {
+		if mb.waiters == 0 && len(mb.queue) == 0 && len(mb.events) == 0 && len(mb.notify) == 0 {
 			delete(r.mailboxes, hostID)
 		}
 	}

@@ -140,7 +140,11 @@ public class ComputerDetails {
         if (details.localAddress != null && !details.localAddress.address.startsWith("127.")) {
             this.localAddress = details.localAddress;
         }
-        if (details.remoteAddress != null) {
+        if (details.viaAuDeskBridge) {
+            // Legacy WAN/manual addresses do not belong to an AuDesk tunnel.
+            this.remoteAddress = null;
+            this.manualAddress = null;
+        } else if (details.remoteAddress != null) {
             this.remoteAddress = details.remoteAddress;
         }
         else if (this.remoteAddress != null && details.externalPort != 0) {
@@ -149,7 +153,7 @@ public class ComputerDetails {
             // port to the current remote address. We may have tried to guess it previously.
             this.remoteAddress = new AddressTuple(this.remoteAddress.address, details.externalPort);
         }
-        if (details.manualAddress != null && !isLoopback(details.manualAddress)) {
+        if (!details.viaAuDeskBridge && details.manualAddress != null && !isLoopback(details.manualAddress)) {
             this.manualAddress = details.manualAddress;
         } else if (isLoopback(this.manualAddress)) {
             this.manualAddress = null;

@@ -35,6 +35,11 @@ AuDesk connects a controlling client (Android `Artemis AU`) to one or more contr
    - Peers prefer ALPN `audesk-bridge-v2` for direct UDP media. Peers that negotiate `apollo-ice-bridge-v1` carry UDP in QUIC DATAGRAM frames.
    - `transport.ServeHost` strictly allows only Apollo's 6 local streaming ports (`TCP 47984, 47989, 48010`; `UDP 47998, 47999, 48000`) and blocks management port `47990`.
 
+## Client revocation and session cancellation
+
+- `DELETE /api/v2/hosts/{hostId}/clients/self` uses the signed v2 headers with an empty body. It returns `200` after revoking the caller's certificate for this host, releasing that client's relay allocations and notifying the host to close its tunnels. Missing authorization, including a repeat after revocation, returns `404`. Invalid signatures for authorized clients and replayed nonces return `401`.
+- `DELETE /api/v2/hosts/{hostId}/sessions/{sessionId}` uses the same signed headers with an empty body. A client may cancel only its own session before the signaling offer expires. Successful cancellation returns `200`, releases the relay allocation, and notifies the host if it has already picked up the offer. A missing, expired, or other client's session returns `404`.
+
 ## Direct UDP Media (Bridge v2)
 
 - The same packet connection carries QUIC and direct media. The relay wraps either payload in `ADRD`. ICE carries either payload on the nominated candidate pair.

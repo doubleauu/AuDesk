@@ -451,10 +451,13 @@ func ServeClient(connection *quic.Conn) error {
 func ServeClientWithCloser(connection *quic.Conn) (func(), error) {
 	return serveClientWithCloser(connection, func(port uint16) (net.Listener, error) {
 		return net.Listen("tcp4", localAddress(port))
+	}, func(port uint16) (*net.UDPConn, error) {
+		return net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
 	})
 }
 
-func serveClientWithCloser(connection *quic.Conn, listenTCP func(uint16) (net.Listener, error)) (func(), error) {
+func serveClientWithCloser(connection *quic.Conn, listenTCP func(uint16) (net.Listener, error),
+	listenUDP func(uint16) (*net.UDPConn, error)) (func(), error) {
 	ctx := connection.Context()
 	udpCtx, cancelUDP := context.WithCancel(ctx)
 	tcp := make(map[uint16]net.Listener, len(tcpPorts))
@@ -483,7 +486,7 @@ func serveClientWithCloser(connection *quic.Conn, listenTCP func(uint16) (net.Li
 		tcp[port] = listener
 	}
 	for _, port := range udpPorts {
-		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
+		socket, err := listenUDP(port)
 		if err != nil {
 			closeListeners()
 			return nil, err

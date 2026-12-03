@@ -8,6 +8,9 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -30,6 +33,18 @@ public class PerformanceDataTracker {
     private static final String FIELD_DATETIME = "Date/Time";
 
     private final ExecutorService executorService = Executors.newSingleThreadExecutor();
+
+    public static String formatBitrateMbps(int bitrateKbps) {
+        return formatDecimal(bitrateKbps / 1000.0);
+    }
+
+    public static String formatFrameRate(float frameRateHz) {
+        return formatDecimal(frameRateHz);
+    }
+
+    private static String formatDecimal(double value) {
+        return new DecimalFormat("0.###", DecimalFormatSymbols.getInstance(Locale.US)).format(value);
+    }
 
     public void savePerformanceStatistics(
             Context context,

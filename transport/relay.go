@@ -44,6 +44,7 @@ type RelaySession struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	seq         atomic.Uint64
+	traffic     outerTrafficCounters
 
 	mu            sync.Mutex
 	run           bool
@@ -129,19 +130,17 @@ func (r *RelaySession) Connect(
 	ctx, cancel := context.WithTimeout(r.ctx, timeout)
 	defer cancel()
 
-	udpAddr, err := net.ResolveUDPAddr("udp", relayAddr)
-	if err != nil {
-		resetOnErr()
-		return nil, fmt.Errorf("%w: resolve relay address: %w", ErrRelayBindFailed, err)
-	}
-	network := "udp4"
-	if udpAddr.IP != nil && udpAddr.IP.To4() == nil {
-		network = "udp6"
-	}
-	udpConn, err := net.DialUDP(network, nil, udpAddr)
+	// A connected socket surfaces asynchronous ICMP errors through Read.
+	conn, err := (&net.Dialer{}).DialContext(ctx, "udp", relayAddr)
 	if err != nil {
 		resetOnErr()
 		return nil, fmt.Errorf("%w: dial relay UDP: %w", ErrRelayBindFailed, err)
+	}
+	udpConn := conn.(*net.UDPConn)
+	udpAddr := udpConn.RemoteAddr().(*net.UDPAddr)
+	network := "udp4"
+	if udpAddr.IP.To4() == nil {
+		network = "udp6"
 	}
 	_ = udpConn.SetReadBuffer(2 * 1024 * 1024)
 	_ = udpConn.SetWriteBuffer(2 * 1024 * 1024)
@@ -158,6 +157,7 @@ func (r *RelaySession) Connect(
 		local:     hostSynth,
 		remote:    clientSynth,
 		rebindCh:  make(chan struct{}, 1),
+		traffic:   &r.traffic,
 	}
 	if initiator {
 		packet.local, packet.remote = clientSynth, hostSynth
@@ -185,6 +185,11 @@ func (r *RelaySession) Connect(
 	}
 
 	connection, qTransport, err := connectPinnedQUIC(ctx, packet, packet.remote, r.cert, remoteFingerprint, initiator)
+	if err == nil && ctx.Err() != nil {
+		_ = connection.CloseWithError(0, "ending relay handshake")
+		_ = qTransport.Close()
+		err = ctx.Err()
+	}
 	if err != nil {
 		stopKeepalive()
 		packet.closeTicket()
@@ -226,6 +231,8 @@ func (r *RelaySession) SelectedPath() string {
 	return r.selectedPath
 }
 
+func (r *RelaySession) OuterTraffic() OuterTraffic { return r.traffic.snapshot() }
+
 func (r *RelaySession) Close() {
 	r.cancel()
 	r.mu.Lock()
@@ -250,12 +257,29 @@ type relayPacketConn struct {
 	lastReadNs          atomic.Int64
 	lastRebindNs        atomic.Int64
 	rebindCh            chan struct{}
+	traffic             *outerTrafficCounters
+}
+
+func (p *relayPacketConn) read(buf []byte) (int, error) {
+	n, err := p.conn.Read(buf)
+	if p.traffic != nil {
+		p.traffic.received(n)
+	}
+	return n, err
+}
+
+func (p *relayPacketConn) write(buf []byte) (int, error) {
+	n, err := p.conn.Write(buf)
+	if p.traffic != nil {
+		p.traffic.sent(n)
+	}
+	return n, err
 }
 
 func (p *relayPacketConn) closeTicket() {
 	// Release the relay quota while the bound socket is still available.
 	frame := protocol.EncodeCloseFrame(p.role, p.sessionID, p.seq.Add(1), p.roleToken)
-	_, _ = p.conn.Write(frame[:])
+	_, _ = p.write(frame[:])
 	_ = p.conn.Close()
 }
 
@@ -263,7 +287,7 @@ func (p *relayPacketConn) writeBind() (uint64, error) {
 	seq := p.seq.Add(1)
 	frame := protocol.EncodeBindFrame(p.role, p.sessionID, seq, p.roleToken)
 	p.lastRebindNs.Store(relayNowNs())
-	_, err := p.conn.Write(frame[:])
+	_, err := p.write(frame[:])
 	return seq, err
 }
 
@@ -316,7 +340,18 @@ func (p *relayPacketConn) runKeepalive(ctx context.Context) {
 }
 
 func (p *relayPacketConn) bind(ctx context.Context) error {
-	var buf [64]byte
+	cancelled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = p.conn.SetDeadline(time.Now())
+		close(cancelled)
+	})
+	defer func() {
+		if !stop() {
+			<-cancelled
+		}
+		_ = p.conn.SetDeadline(time.Time{})
+	}()
+	var buf [protocol.RelayMaxFrameLen + 2]byte
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -330,12 +365,20 @@ func (p *relayPacketConn) bind(ctx context.Context) error {
 			deadline = ctxDeadline
 		}
 		_ = p.conn.SetReadDeadline(deadline)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		for {
-			n, err := p.conn.Read(buf[:])
+			n, err := p.read(buf[:])
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				if isMessageTooLong(err) {
 					continue
 				}
+				// Retry a silent probe only. ICMP and other socket errors
+				// must immediately return control to the route selector.
 				var netErr net.Error
 				if errors.As(err, &netErr) && netErr.Timeout() {
 					break
@@ -355,7 +398,7 @@ func (p *relayPacketConn) ReadFrom(dst []byte) (int, net.Addr, error) {
 	// Read 2 extra bytes beyond RelayMaxFrameLen to detect & discard oversized frames whole.
 	var raw [protocol.RelayMaxFrameLen + 2]byte
 	for {
-		n, err := p.conn.Read(raw[:])
+		n, err := p.read(raw[:])
 		if err != nil {
 			if isMessageTooLong(err) {
 				continue
@@ -410,7 +453,7 @@ func (p *relayPacketConn) WriteTo(payload []byte, destination net.Addr) (int, er
 	protocol.WriteDataHeader(frame[:protocol.RelayDataHeaderLen], p.sessionID)
 	copy(frame[protocol.RelayDataHeaderLen:], payload)
 	p.unackedWriteSinceNs.CompareAndSwap(0, relayNowNs())
-	if _, err := p.conn.Write(frame[:protocol.RelayDataHeaderLen+len(payload)]); err != nil {
+	if _, err := p.write(frame[:protocol.RelayDataHeaderLen+len(payload)]); err != nil {
 		return 0, err
 	}
 	return len(payload), nil

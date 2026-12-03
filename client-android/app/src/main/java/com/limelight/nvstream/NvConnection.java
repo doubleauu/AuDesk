@@ -89,6 +89,10 @@ public class NvConnection {
         return new SecureRandom().nextInt();
     }
 
+    public String getNegotiatedResolution() {
+        return context.negotiatedWidth + "x" + context.negotiatedHeight;
+    }
+
     public void stop() {
         // Interrupt any pending connection. This is thread-safe.
         MoonBridge.interruptConnection();

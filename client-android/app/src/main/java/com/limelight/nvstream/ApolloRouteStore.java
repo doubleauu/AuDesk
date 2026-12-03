@@ -52,12 +52,38 @@ public final class ApolloRouteStore {
     private static final int BASE64_URL_FLAGS = Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final MediaType JSON_MEDIA = MediaType.parse("application/json; charset=utf-8");
-
     private static volatile Context appContext;
     private static final Object LOCK = new Object();
     private static Map<String, Profile> cache;
 
     private ApolloRouteStore() {}
+
+    private static final class DeleteClient {
+        private static final OkHttpClient INSTANCE = new OkHttpClient.Builder()
+                .proxy(Proxy.NO_PROXY)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .retryOnConnectionFailure(false)
+                .callTimeout(3, TimeUnit.SECONDS)
+                .build();
+    }
+
+    public static void revokeSelfAsync(Profile profile, LimelightCryptoProvider crypto) {
+        if (profile == null) return;
+        deleteAsync(HttpUrl.parse(profile.serverUrl + "/api/v2/hosts/" + profile.hostId + "/clients/self"), crypto);
+    }
+
+    static void deleteAsync(HttpUrl endpoint, LimelightCryptoProvider crypto) {
+        if (endpoint == null || !endpoint.isHttps() || crypto == null) return;
+        new Thread(() -> {
+            try (Response ignored = DeleteClient.INSTANCE.newCall(
+                    buildSignedRequest(endpoint, "DELETE", null, crypto, true)).execute()) {
+                // Older servers and already-removed authorizations are safe to ignore.
+            } catch (Exception ignored) {
+                // Local cleanup is independent of signaling.
+            }
+        }, "AuDeskSignalingDelete").start();
+    }
 
     public static final class Profile {
         public final String serverUrl;
@@ -134,7 +160,7 @@ public final class ApolloRouteStore {
                 return formatHostPort(relayIpv4, relayPort);
             }
             HttpUrl url = HttpUrl.parse(serverUrl);
-            if (url == null || url.host().isEmpty()) return null;
+            if (url == null || url.host().contains(":")) return null;
             return formatHostPort(url.host(), relayPort);
         }
 

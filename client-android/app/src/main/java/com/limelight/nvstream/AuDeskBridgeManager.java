@@ -8,9 +8,15 @@ import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.http.PairingManager;
 
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.SocketException;
+import java.util.Enumeration;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 /**
  * Exclusive coordinator for the fixed 127.0.0.1 6-port AuDesk loopback bridge (#01, #02, #14, #24).
@@ -98,13 +104,15 @@ public final class AuDeskBridgeManager {
 
     private static final ConcurrentHashMap<String, CachedOnline> ONLINE_CACHE = new ConcurrentHashMap<>();
 
-    private static final long IPV6_RETRY_MS = 60_000L;
+    private static final long IPV6_RETRY_MS = 300_000L;
+    private static volatile BooleanSupplier localIpv6Available = AuDeskBridgeManager::hasGlobalIpv6Address;
     // Swap maps on network changes so an old in-flight attempt cannot cool down the new network.
     private static volatile ConcurrentHashMap<String, Long> ipv6RetryAfter = new ConcurrentHashMap<>();
 
     static boolean shouldTryRelayIpv6(ApolloRouteStore.Profile profile) {
         if (!profile.hasRelay(true)) return false;
         if (!profile.hasRelay(false)) return true;
+        if (!localIpv6Available.getAsBoolean()) return false;
         String target = profile.getRelayTarget(true);
         ConcurrentHashMap<String, Long> retries = ipv6RetryAfter;
         Long retryAt = retries.get(target);
@@ -112,6 +120,33 @@ public final class AuDeskBridgeManager {
         if (SystemClock.elapsedRealtime() < retryAt) return false;
         retries.remove(target, retryAt);
         return true;
+    }
+
+    private static boolean hasGlobalIpv6Address() {
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                NetworkInterface iface = interfaces.nextElement();
+                if (!iface.isUp() || iface.isLoopback()) continue;
+                Enumeration<InetAddress> addresses = iface.getInetAddresses();
+                while (addresses.hasMoreElements()) {
+                    if (isGlobalIpv6Address(addresses.nextElement())) return true;
+                }
+            }
+        } catch (SocketException | SecurityException ignored) {
+            // An unavailable inventory cannot establish that IPv6 is usable.
+        }
+        return false;
+    }
+
+    static boolean isGlobalIpv6Address(InetAddress address) {
+        // The global unicast range is 2000::/3. This also excludes mapped IPv4,
+        // link-local, site-local, unique-local, multicast and loopback addresses.
+        return address instanceof Inet6Address && (address.getAddress()[0] & 0xe0) == 0x20;
+    }
+
+    static void setLocalIpv6AvailableForTest(BooleanSupplier check) {
+        localIpv6Available = check == null ? AuDeskBridgeManager::hasGlobalIpv6Address : check;
     }
 
     static ApolloIceRoute connectRelayIpv6(ApolloRouteStore.Profile profile, LimelightCryptoProvider crypto,
@@ -332,9 +367,10 @@ public final class AuDeskBridgeManager {
         if (slot == null || bridge == null) return false;
         boolean shouldCloseNow;
         synchronized (LOCK) {
-            shouldCloseNow = slot.released || slot.preempted || activeSlot != slot;
+            shouldCloseNow = slot.released || slot.preempted || activeSlot != slot || bridge.isClosed();
             if (!shouldCloseNow) {
                 slot.bridge = bridge;
+                bridge.markAttached();
             }
         }
         if (shouldCloseNow) {
