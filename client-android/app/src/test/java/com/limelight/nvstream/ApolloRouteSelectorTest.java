@@ -88,6 +88,19 @@ public class ApolloRouteSelectorTest {
     }
 
     @Test
+    public void signalingAndLocalSetupErrorsAreNotIpv6PathFailures() {
+        for (String message : List.of("AuDesk relay session ended: busy", "AuDesk relay session ended: cancelled",
+                "AuDesk relay session ended: expired", "HTTP 403", "HTTP 503", "No relay answer from host",
+                "listen tcp4 127.0.0.1:47984: address already in use",
+                "authenticated QUIC handshake: peer QUIC certificate fingerprint mismatch")) {
+            assertFalse(message, ApolloIceRoute.classifyRelayConnectFailure(new IOException(message)).pathFailed);
+        }
+        assertFalse(ApolloIceRoute.classifyRelayConnectFailure(null).pathFailed);
+        assertTrue(ApolloIceRoute.classifyRelayConnectFailure(new IOException("relay bind failed: context deadline exceeded")).pathFailed);
+        assertTrue(ApolloIceRoute.classifyRelayConnectFailure(new IOException("authenticated QUIC handshake: context deadline exceeded")).pathFailed);
+    }
+
+    @Test
     public void preferredRouteIsFirstAndRemainingRoutesKeepTheirDefaultOrder() {
         assertPlan(RouteMode.P2P, P2P, DIRECT, RELAY_IPV6, RELAY_IPV4);
         assertPlan(RouteMode.DIRECT, DIRECT, P2P, RELAY_IPV6, RELAY_IPV4);

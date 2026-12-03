@@ -489,10 +489,12 @@ public class ServerHelper {
                 boolean quitOk = false;
                 boolean executed = false;
 
-                if (computer.activeAddress != null && !computer.viaAuDeskBridge &&
-                        !AuDeskBridgeManager.isLoopbackAddress(computer.activeAddress)) {
+                ComputerDetails.AddressTuple directAddress = computer.activeAddress;
+                boolean hasDirectAddress = directAddress != null && !computer.viaAuDeskBridge &&
+                        !AuDeskBridgeManager.isLoopbackAddress(directAddress);
+                if (hasDirectAddress) {
                     try {
-                        NvHTTP directHttp = new NvHTTP(computer.activeAddress, computer.httpsPort,
+                        NvHTTP directHttp = new NvHTTP(directAddress, computer.httpsPort,
                                 uniqueId, computer.serverCert, crypto);
                         quitOk = directHttp.quitApp();
                         executed = true;
@@ -510,7 +512,8 @@ public class ServerHelper {
                     }
                     // Hold an INTERACTIVE AuDesk lease open across the entire quitApp HTTP exchange (#02).
                     try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquire(
-                            auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, true, null)) {
+                            auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, false, null,
+                            hasDirectAddress ? directAddress : null)) {
                         if (lease == null) {
                             throw new IOException("Unable to establish AuDesk tunnel to quit app");
                         }

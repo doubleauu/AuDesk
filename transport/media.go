@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -117,19 +118,73 @@ func (w *mediaReplayWindow) commit(seq uint64) {
 
 type mediaHandler func(port uint16, payload []byte)
 
+type receivedMedia struct {
+	port    uint16
+	payload []byte
+}
+
+type mediaReceiver struct {
+	ctx            context.Context
+	high, video    chan receivedMedia
+	workersRunning atomic.Int32
+	done           chan struct{}
+}
+
+func (r *mediaReceiver) enqueue(port uint16, payload []byte) {
+	queue := r.high
+	if port == videoPort {
+		queue = r.video
+	}
+	if r.ctx.Err() != nil {
+		return
+	}
+	if len(queue) == cap(queue) {
+		if port == videoPort {
+			videoQueueDropped.Add(1)
+		}
+		return
+	}
+	select {
+	case queue <- receivedMedia{port, slices.Clone(payload)}:
+	default:
+		if port == videoPort {
+			videoQueueDropped.Add(1)
+		}
+	}
+}
+
+func (r *mediaReceiver) run(queue <-chan receivedMedia, handle mediaHandler) {
+	defer func() {
+		if r.workersRunning.Add(-1) == 0 {
+			close(r.done)
+		}
+	}()
+	for r.ctx.Err() == nil {
+		select {
+		case <-r.ctx.Done():
+			return
+		case frame := <-queue:
+			if r.ctx.Err() == nil {
+				handle(frame.port, frame.payload)
+			}
+		}
+	}
+}
+
 type directMediaChannel struct {
-	ctx      context.Context
-	base     net.PacketConn
-	remote   net.Addr
-	sendAEAD cipher.AEAD
-	recvAEAD cipher.AEAD
-	sendSalt string
-	recvSalt string
-	sendSeq  atomic.Uint64
-	replayMu sync.Mutex
-	replay   mediaReplayWindow
-	handler  atomic.Pointer[mediaHandler]
-	probeCh  chan [mediaProbeLen]byte
+	ctx       context.Context
+	base      net.PacketConn
+	remote    net.Addr
+	sendAEAD  cipher.AEAD
+	recvAEAD  cipher.AEAD
+	sendSalt  string
+	recvSalt  string
+	sendSeq   atomic.Uint64
+	replayMu  sync.Mutex
+	replay    mediaReplayWindow
+	initiator bool
+	receiver  atomic.Pointer[mediaReceiver]
+	probeCh   chan [mediaProbeLen]byte
 }
 
 func newDirectMediaChannel(ctx context.Context, base net.PacketConn, remote net.Addr, keys []byte, initiator bool) *directMediaChannel {
@@ -138,7 +193,7 @@ func newDirectMediaChannel(ctx context.Context, base net.PacketConn, remote net.
 	clientToHost, _ := chacha20poly1305.New(keys[:chacha20poly1305.KeySize])
 	hostToClient, _ := chacha20poly1305.New(keys[chacha20poly1305.KeySize:])
 	m := &directMediaChannel{
-		ctx: ctx, base: base, remote: remote, probeCh: make(chan [mediaProbeLen]byte, 8),
+		ctx: ctx, base: base, remote: remote, initiator: initiator, probeCh: make(chan [mediaProbeLen]byte, 8),
 		sendAEAD: clientToHost, recvAEAD: hostToClient, sendSalt: "ADMC", recvSalt: "ADMH",
 	}
 	if !initiator {
@@ -212,11 +267,20 @@ func (m *directMediaChannel) Send(port uint16, payload []byte) error {
 	return nil
 }
 
-// attach scopes a handler to a forwarding instance. Payloads are borrowed
-// from the receive buffer and are valid only for the duration of the call.
+// attach keeps loopback writes off the QUIC reader. The forwarding instance
+// closes its sockets on shutdown, waking any in-progress local writes.
 func (m *directMediaChannel) attach(handle mediaHandler) func() {
-	m.handler.Store(&handle)
-	return func() { m.handler.CompareAndSwap(&handle, nil) }
+	ctx, cancel := context.WithCancel(m.ctx)
+	receiver := &mediaReceiver{ctx: ctx, high: make(chan receivedMedia, 64),
+		video: make(chan receivedMedia, 16), done: make(chan struct{})}
+	receiver.workersRunning.Store(2)
+	go receiver.run(receiver.high, handle)
+	go receiver.run(receiver.video, handle)
+	m.receiver.Store(receiver)
+	return func() {
+		m.receiver.CompareAndSwap(receiver, nil)
+		cancel()
+	}
 }
 
 func (m *directMediaChannel) deliverProbe(payload []byte) {
@@ -242,7 +306,7 @@ func (m *directMediaChannel) handleIncoming(raw []byte) {
 	var nonce [chacha20poly1305.NonceSize]byte
 	copy(nonce[:4], m.recvSalt)
 	copy(nonce[4:], header[1:])
-	// The mux owns this read buffer until the callback finishes. Reusing it
+	// The mux owns this read buffer until dispatch returns. Reusing it
 	// avoids a per-packet plaintext allocation through the AEAD interface.
 	ciphertext := raw[mediaHeaderLen:]
 	plain, err := m.recvAEAD.Open(ciphertext[:0], nonce[:], ciphertext, header)
@@ -265,9 +329,9 @@ func (m *directMediaChannel) handleIncoming(raw []byte) {
 		return
 	}
 	directMediaReceived.Add(1)
-	if handle := m.handler.Load(); handle != nil {
-		(*handle)(port, payload)
-	} else if port == 0 {
+	if port == 0 && m.initiator {
 		m.deliverProbe(payload)
+	} else if receiver := m.receiver.Load(); receiver != nil {
+		receiver.enqueue(port, payload)
 	}
 }

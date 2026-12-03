@@ -30,6 +30,7 @@ const (
 	videoSlowSend     = 3 * time.Millisecond
 	videoShedTime     = 10 * time.Millisecond
 	videoPendingLimit = 8 * (2 + maxGameDatagram)
+	highBurstLimit    = 8
 )
 
 type ForwardStats struct {
@@ -72,11 +73,12 @@ type queuedVideo struct {
 }
 
 type datagramSender struct {
-	send      func([]byte) error
-	bytesSent func() uint64
-	highMu    sync.Mutex // Serialize producers during eviction.
-	highCh    chan []byte
-	videoCh   chan queuedVideo
+	send       func([]byte) error
+	cancelSend func()
+	bytesSent  func() uint64
+	highMu     sync.Mutex // Serialize producers during eviction.
+	highCh     chan []byte
+	videoCh    chan queuedVideo
 }
 
 func newDatagramSender(send func([]byte) error, bytesSent func() uint64) *datagramSender {
@@ -89,9 +91,12 @@ func newDatagramSender(send func([]byte) error, bytesSent func() uint64) *datagr
 }
 
 func quicDatagramSender(connection *quic.Conn) *datagramSender {
-	return newDatagramSender(connection.SendDatagram, func() uint64 {
+	sender := newDatagramSender(connection.SendDatagram, func() uint64 {
 		return connection.ConnectionStats().BytesSent
 	})
+	// quic-go waits for capacity or connection close when its send queue is full.
+	sender.cancelSend = func() { _ = connection.CloseWithError(0, "ending UDP forwarding") }
+	return sender
 }
 
 func (s *datagramSender) enqueue(port uint16, data []byte) {
@@ -120,16 +125,30 @@ func (s *datagramSender) enqueue(port uint16, data []byte) {
 }
 
 func (s *datagramSender) run(ctx context.Context) {
+	if s.cancelSend != nil {
+		stop := context.AfterFunc(ctx, s.cancelSend)
+		defer stop()
+	}
 	var video queuedVideo
 	var shedUntil time.Time
 	lastSent := s.bytesSent()
 	var pendingVideo uint64
+	var highBurst int
 	for ctx.Err() == nil {
-		select {
-		case data := <-s.highCh:
-			s.sendFrame(data)
-			continue
-		default:
+		if highBurst >= highBurstLimit && video.data == nil {
+			select {
+			case video = <-s.videoCh:
+			default:
+			}
+		}
+		if video.data == nil || highBurst < highBurstLimit {
+			select {
+			case data := <-s.highCh:
+				s.sendFrame(data)
+				highBurst = min(highBurst+1, highBurstLimit)
+				continue
+			default:
+			}
 		}
 		if video.data == nil {
 			select {
@@ -137,6 +156,7 @@ func (s *datagramSender) run(ctx context.Context) {
 				return
 			case data := <-s.highCh:
 				s.sendFrame(data)
+				highBurst = min(highBurst+1, highBurstLimit)
 			case video = <-s.videoCh:
 				// Recheck highCh in case both channels woke this select.
 			}
@@ -165,6 +185,7 @@ func (s *datagramSender) run(ctx context.Context) {
 			if s.sendFrame(video.data) {
 				pendingVideo += size
 			}
+			highBurst = 0
 			if completed := time.Now(); completed.Sub(started) >= videoSlowSend {
 				shedUntil = completed.Add(videoShedTime)
 			}
@@ -476,8 +497,6 @@ func serveClientWithCloser(connection *quic.Conn, listenTCP func(uint16) (net.Li
 	receive := func(port uint16, payload []byte) {
 		if target := udp[port]; target != nil {
 			target.write(payload)
-		} else if port == 0 && media != nil {
-			media.deliverProbe(payload)
 		}
 	}
 	if media != nil {

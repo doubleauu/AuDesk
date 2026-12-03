@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"io"
 	"math/rand/v2"
 	"net"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pion/stun/v4"
+	"github.com/quic-go/quic-go"
 )
 
 type mediaTestPacketConn struct {
@@ -46,12 +48,9 @@ func TestDirectMediaRoundTripAndTampering(t *testing.T) {
 	probe := bytes.Repeat([]byte{1}, mediaProbeLen)
 	payload := bytes.Repeat([]byte{0xb6}, maxGameDatagram)
 	before := GetForwardStats()
-	var delivered int
+	delivered := make(chan receivedMedia, 2)
 	defer host.attach(func(port uint16, data []byte) {
-		delivered++
-		if port != videoPort || !bytes.Equal(data, payload) {
-			t.Fatalf("unexpected decrypted media: port=%d payload length=%d", port, len(data))
-		}
+		delivered <- receivedMedia{port, data}
 	})()
 	if err := client.Send(videoPort, payload); err != nil {
 		t.Fatal(err)
@@ -64,7 +63,7 @@ func TestDirectMediaRoundTripAndTampering(t *testing.T) {
 		altered := slices.Clone(frame)
 		altered[index] ^= 1
 		host.handleIncoming(altered)
-		if host.replay != (mediaReplayWindow{}) || delivered != 0 {
+		if host.replay != (mediaReplayWindow{}) || len(delivered) != 0 {
 			t.Fatal("an unauthenticated frame changed the replay window or reached forwarding")
 		}
 	}
@@ -74,8 +73,16 @@ func TestDirectMediaRoundTripAndTampering(t *testing.T) {
 	}
 	host.handleIncoming(slices.Clone(frame))
 	host.handleIncoming(slices.Clone(frame))
-	if delivered != 1 || host.replay.maxSeq != 1 {
+	if host.replay.maxSeq != 1 {
 		t.Fatal("a valid frame must be delivered once even after tampering attempts")
+	}
+	select {
+	case got := <-delivered:
+		if got.port != videoPort || !bytes.Equal(got.payload, payload) {
+			t.Fatalf("unexpected decrypted media: port=%d payload length=%d", got.port, len(got.payload))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("decrypted media did not reach forwarding")
 	}
 	if err := host.Send(0, probe); err != nil {
 		t.Fatal(err)
@@ -95,6 +102,125 @@ func TestDirectMediaRoundTripAndTampering(t *testing.T) {
 		after.DirectMediaAuthErrors-before.DirectMediaAuthErrors != 5 ||
 		after.DirectMediaReplayDropped-before.DirectMediaReplayDropped != 1 {
 		t.Fatalf("incorrect direct media counters: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestDirectMediaReceiverDoesNotBlockQUIC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	listen := func() net.PacketConn {
+		t.Helper()
+		conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+	hostUDP, clientUDP := listen(), listen()
+	hostCert, hostFP, err := MakeEphemeralCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientCert, clientFP, err := MakeEphemeralCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	type hostResult struct {
+		conn *quic.Conn
+		err  error
+	}
+	ready := make(chan hostResult, 1)
+	hostDone := make(chan struct{})
+	go func() {
+		defer close(hostDone)
+		conn, tr, err := connectPinnedQUIC(ctx, hostUDP, clientUDP.LocalAddr(), hostCert, clientFP, false)
+		if tr != nil {
+			defer tr.Close()
+		}
+		ready <- hostResult{conn, err}
+		<-ctx.Done()
+	}()
+	defer func() { cancel(); <-hostDone }()
+	clientConn, clientTransport, err := connectPinnedQUIC(ctx, clientUDP, hostUDP.LocalAddr(), clientCert, hostFP, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientTransport.Close()
+	host := <-ready
+	if host.err != nil {
+		t.Fatal(host.err)
+	}
+	clientMedia, hostMedia := lookupDirectMedia(clientConn), lookupDirectMedia(host.conn)
+	started := make(chan struct{}, 1)
+	control := make(chan []byte, 1)
+	detach := hostMedia.attach(func(port uint16, payload []byte) {
+		switch port {
+		case videoPort:
+			started <- struct{}{}
+			<-host.conn.Context().Done() // Simulate a write stalled until its socket closes.
+		case 47999:
+			control <- payload
+		case 0:
+			_ = hostMedia.Send(0, payload)
+		}
+	})
+	defer detach()
+	receiver := hostMedia.receiver.Load()
+	if err := clientMedia.Send(videoPort, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("video did not enter the blocked handler")
+	}
+	before := GetForwardStats().VideoQueueDropped
+	for range cap(receiver.video) + 8 {
+		if err := clientMedia.Send(videoPort, []byte{2}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := clientMedia.Send(47999, []byte{3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := WaitDatagram(clientConn); err != nil {
+		t.Fatalf("probe stalled behind video: %v", err)
+	}
+	select {
+	case data := <-control:
+		if !bytes.Equal(data, []byte{3}) {
+			t.Fatal("control payload did not survive reuse of the mux buffer")
+		}
+	case <-ctx.Done():
+		t.Fatal("control media stalled behind video")
+	}
+	if GetForwardStats().VideoQueueDropped <= before {
+		t.Fatal("overflow video was not dropped")
+	}
+	stream, err := clientConn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = stream.SetWriteDeadline(time.Now().Add(time.Second))
+	if _, err := stream.Write([]byte("control")); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	remote, err := host.conn.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = remote.SetReadDeadline(time.Now().Add(time.Second))
+	if data, err := io.ReadAll(remote); err != nil || string(data) != "control" {
+		t.Fatalf("QUIC stream stalled or corrupted: %q (%v)", data, err)
+	}
+	_ = host.conn.CloseWithError(0, "test complete")
+	select {
+	case <-receiver.done:
+	case <-ctx.Done():
+		t.Fatal("media workers did not stop when the connection closed")
 	}
 }
 

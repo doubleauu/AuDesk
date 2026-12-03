@@ -119,6 +119,7 @@ func (r *RelayClient) Connect(relayAddr, sessionIDHex, tokenHex, hostFingerprint
 		time.Duration(timeoutMillis)*time.Millisecond,
 	)
 	if err != nil {
+		// Android obtains a new ticket for each route attempt.
 		r.session.Close()
 		return "", err
 	}

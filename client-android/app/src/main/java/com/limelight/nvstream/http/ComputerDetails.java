@@ -13,8 +13,8 @@ public class ComputerDetails {
     }
 
     public static class AddressTuple {
-        public String address;
-        public int port;
+        public final String address;
+        public final int port;
 
         public AddressTuple(String address, int port) {
             if (address == null) {
@@ -145,7 +145,7 @@ public class ComputerDetails {
             // If we have a remote address already (perhaps via STUN) but our updated details
             // don't have a new one (because GFE doesn't send one), propagate the external
             // port to the current remote address. We may have tried to guess it previously.
-            this.remoteAddress.port = details.externalPort;
+            this.remoteAddress = new AddressTuple(this.remoteAddress.address, details.externalPort);
         }
         if (details.manualAddress != null && !isLoopback(details.manualAddress)) {
             this.manualAddress = details.manualAddress;

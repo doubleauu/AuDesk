@@ -152,6 +152,107 @@ func TestDatagramSenderReservesQUICCapacityForControl(t *testing.T) {
 	}
 }
 
+func TestDatagramSenderProgressAndBlockedSendCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const control uint16 = 47999
+	sent := make(chan uint16, highBurstLimit+3)
+	blocked := make(chan struct{})
+	release := make(chan struct{})
+	var sender *datagramSender
+	controlCount := 0
+	sender = newDatagramSender(func(frame []byte) error {
+		port := binary.BigEndian.Uint16(frame)
+		sent <- port
+		if port == control {
+			controlCount++
+			// Keep the high queue ready throughout the test.
+			sender.enqueue(control, frame)
+			if controlCount == highBurstLimit+1 {
+				close(blocked)
+				<-release
+				return context.Canceled
+			}
+		}
+		return nil
+	}, func() uint64 { return 0 })
+	sender.cancelSend = func() { close(release) }
+	sender.enqueue(control, portHeader(control))
+	sender.enqueue(videoPort, portHeader(videoPort))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sender.run(ctx)
+	}()
+	select {
+	case <-blocked:
+	case <-time.After(time.Second):
+		t.Fatal("control traffic did not make progress")
+	}
+	for i := range highBurstLimit + 2 {
+		want := control
+		if i == highBurstLimit {
+			want = videoPort
+		}
+		select {
+		case got := <-sent:
+			if got != want {
+				t.Fatalf("send %d: got port %d, want %d", i, got, want)
+			}
+		default:
+			t.Fatalf("missing send %d", i)
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not release blocked datagram send")
+	}
+}
+
+func TestRelayFirstWriteAfterIdleStartsSilenceWindow(t *testing.T) {
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	peer := server.LocalAddr().(*net.UDPAddr)
+	conn, err := net.DialUDP("udp4", nil, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	packet := &relayPacketConn{conn: conn, role: protocol.RelayRoleClient, seq: new(atomic.Uint64), remote: peer}
+	packet.lastRebindNs.Store(relayNowNs())
+	packet.noteRead()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		packet.runKeepalive(ctx)
+	}()
+	defer func() { cancel(); <-done }()
+	time.Sleep(220 * time.Millisecond)
+	started := time.Now()
+	if _, err := packet.WriteTo([]byte{1}, peer); err != nil {
+		t.Fatal(err)
+	}
+	_ = server.SetReadDeadline(started.Add(time.Second))
+	var frame [protocol.RelayMaxFrameLen]byte
+	n, _, err := server.ReadFromUDP(frame[:])
+	if err != nil || string(frame[:min(n, 4)]) != "ADRD" {
+		t.Fatalf("first frame was not data: %q (%v)", frame[:min(n, 4)], err)
+	}
+	n, _, err = server.ReadFromUDP(frame[:])
+	if err != nil || string(frame[:min(n, 4)]) != "ADR2" {
+		t.Fatalf("unanswered data did not trigger rebind: %q (%v)", frame[:min(n, 4)], err)
+	}
+	if elapsed := time.Since(started); elapsed < relayRebindSilence {
+		t.Fatalf("first write triggered rebind after %s", elapsed)
+	}
+}
+
 func TestRelayFastNATRebind(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -377,36 +478,44 @@ func TestRelayCarriesAuthenticatedQUICAndFallbackAfterQUICFailure(t *testing.T) 
 		})
 	}
 
-	t.Run("retry succeeds on second target after first target ACK then QUIC failure", func(t *testing.T) {
-		// Regression test for review #15: first target completes Relay ACK,
-		// then QUIC fails (bad peer / timeout); same RelaySession must remain
-		// reusable on a second target with the same announced certificate!
-		sid1, hostTok1, _, err := relSrv.Allocate(30 * time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
+	t.Run("post-bind failures release quota and require a fresh ticket", func(t *testing.T) {
 		hostSess, err := NewRelaySession()
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer hostSess.Close()
 
-		// Attempt 1: ACK succeeds against relSrv, no client joins so QUIC times out.
-		_, err = hostSess.Connect(relayAddr4, sid1, hostTok1, strings.Repeat("a", 64), protocol.RelayRoleHost, 350*time.Millisecond)
-		if err == nil || errors.Is(err, ErrRelayBindFailed) {
-			t.Fatalf("expected post-bind QUIC error, got %v", err)
-		}
-
-		// Attempt 2: Reuse the SAME hostSess (same fingerprint!) against a working peer.
-		sid2, hostTok2, clientTok2, err := relSrv.Allocate(30 * time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
 		clientSess, err := NewRelaySession()
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer clientSess.Close()
+		for i := range 5 {
+			sid, hostToken, _, err := relSrv.AllocateFor("quota-test-host", clientSess.Fingerprint(), 0)
+			if err != nil {
+				t.Fatalf("allocation %d: %v", i, err)
+			}
+			_, err = hostSess.Connect(relayAddr4, sid, hostToken, clientSess.Fingerprint(), protocol.RelayRoleHost, 200*time.Millisecond)
+			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrRelayBindFailed) {
+				t.Fatalf("attempt %d: expected post-bind QUIC deadline, got %v", i, err)
+			}
+			deadline := time.Now().Add(250 * time.Millisecond)
+			for relSrv.Stats().ActiveSessions != 0 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if active := relSrv.Stats().ActiveSessions; active != 0 {
+				t.Fatalf("attempt %d left %d active relay sessions", i, active)
+			}
+			_, err = hostSess.Connect(relayAddr4, sid, hostToken, clientSess.Fingerprint(), protocol.RelayRoleHost, 200*time.Millisecond)
+			if err == nil || errors.Is(err, ErrRelayBindFailed) {
+				t.Fatalf("attempt %d reused the closed ticket: %v", i, err)
+			}
+		}
+
+		sid2, hostTok2, clientTok2, err := relSrv.AllocateFor("quota-test-host", clientSess.Fingerprint(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		hostDone := make(chan error, 1)
 		go func() {

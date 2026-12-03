@@ -45,7 +45,7 @@ public final class AuDeskBridgeManager {
                                   LimelightCryptoProvider crypto,
                                   ApolloRouteSelector.CancelHandle cancelHandle);
 
-        ApolloIceRoute connectRelay(ApolloRouteStore.Profile profile,
+        ApolloIceRoute.RelayAttempt connectRelay(ApolloRouteStore.Profile profile,
                                     boolean ipv6,
                                     LimelightCryptoProvider crypto,
                                     ApolloRouteSelector.CancelHandle cancelHandle);
@@ -67,11 +67,11 @@ public final class AuDeskBridgeManager {
         }
 
         @Override
-        public ApolloIceRoute connectRelay(ApolloRouteStore.Profile profile,
+        public ApolloIceRoute.RelayAttempt connectRelay(ApolloRouteStore.Profile profile,
                                            boolean ipv6,
                                            LimelightCryptoProvider crypto,
                                            ApolloRouteSelector.CancelHandle cancelHandle) {
-            return ApolloIceRoute.connectRelayV2(profile, ipv6, crypto, cancelHandle);
+            return ApolloIceRoute.attemptRelayV2(profile, ipv6, crypto, cancelHandle);
         }
     };
 
@@ -103,7 +103,7 @@ public final class AuDeskBridgeManager {
 
     static boolean shouldTryRelayIpv6(ApolloRouteStore.Profile profile) {
         if (!profile.hasRelay(true)) return false;
-        if (profile.relayIpv4.isEmpty()) return true;
+        if (!profile.hasRelay(false)) return true;
         String target = profile.getRelayTarget(true);
         ConcurrentHashMap<String, Long> retries = ipv6RetryAfter;
         Long retryAt = retries.get(target);
@@ -116,16 +116,16 @@ public final class AuDeskBridgeManager {
     static ApolloIceRoute connectRelayIpv6(ApolloRouteStore.Profile profile, LimelightCryptoProvider crypto,
                                            ApolloRouteSelector.CancelHandle cancelHandle) {
         ConcurrentHashMap<String, Long> retries = ipv6RetryAfter;
-        ApolloIceRoute bridge = transport.connectRelay(profile, true, crypto, cancelHandle);
+        ApolloIceRoute.RelayAttempt attempt = transport.connectRelay(profile, true, crypto, cancelHandle);
         String target = profile.getRelayTarget(true);
         if (target != null && !ApolloRouteSelector.isCancelledOrInterrupted(cancelHandle)) {
-            if (bridge != null) {
+            if (attempt.bridge != null) {
                 retries.remove(target);
-            } else if (!profile.relayIpv4.isEmpty()) {
+            } else if (attempt.pathFailed && profile.hasRelay(false)) {
                 retries.put(target, SystemClock.elapsedRealtime() + IPV6_RETRY_MS);
             }
         }
-        return bridge;
+        return attempt.bridge;
     }
 
     public static final class Slot {
@@ -244,12 +244,22 @@ public final class AuDeskBridgeManager {
                                 Priority priority,
                                 boolean allowIce,
                                 ApolloRouteSelector.CancelHandle cancelHandle) {
+        return acquire(profile, crypto, priority, allowIce, cancelHandle, null);
+    }
+
+    public static Lease acquire(ApolloRouteStore.Profile profile,
+                                LimelightCryptoProvider crypto,
+                                Priority priority,
+                                boolean allowIce,
+                                ApolloRouteSelector.CancelHandle cancelHandle,
+                                ComputerDetails.AddressTuple skipLanAddress) {
         if (profile == null || ApolloRouteSelector.isCancelledOrInterrupted(cancelHandle)) {
             return null;
         }
         // 1. Prefer verified LAN direct first (zero loopback port contention).
         ComputerDetails.AddressTuple lanAddr = transport.discoverLan(profile, crypto, cancelHandle);
-        if (lanAddr != null && !ApolloRouteSelector.isCancelledOrInterrupted(cancelHandle)) {
+        if (lanAddr != null && !lanAddr.equals(skipLanAddress) &&
+                !ApolloRouteSelector.isCancelledOrInterrupted(cancelHandle)) {
             return new Lease(lanAddr, DEFAULT_HTTPS_PORT, null, "直连", null);
         }
 
@@ -273,7 +283,7 @@ public final class AuDeskBridgeManager {
         try {
             ApolloRouteSelector.CancelHandle sc = slot.cancelHandle;
             // 3. Try ICE P2P first when allowed (#24), then Relay IPv6, then Relay IPv4.
-            boolean iceOnly = profile.relayIpv4.isEmpty() && profile.relayIpv6.isEmpty();
+            boolean iceOnly = !profile.hasRelay(true) && !profile.hasRelay(false);
             if ((allowIce || iceOnly) && !ApolloRouteSelector.isCancelledOrInterrupted(sc)) {
                 bridge = transport.connectIce(profile, crypto, sc);
             }
@@ -281,7 +291,7 @@ public final class AuDeskBridgeManager {
                 bridge = connectRelayIpv6(profile, crypto, sc);
             }
             if (bridge == null && profile.hasRelay(false) && !ApolloRouteSelector.isCancelledOrInterrupted(sc)) {
-                bridge = transport.connectRelay(profile, false, crypto, sc);
+                bridge = transport.connectRelay(profile, false, crypto, sc).bridge;
             }
             if (bridge == null || slot.preempted || ApolloRouteSelector.isCancelledOrInterrupted(sc)) {
                 if (bridge != null) bridge.close();

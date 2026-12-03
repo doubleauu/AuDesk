@@ -10,8 +10,10 @@ import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 import com.limelight.LimeLog;
 import com.limelight.binding.PlatformBinding;
@@ -55,11 +57,20 @@ public class ComputerManagerService extends Service {
     private static final int INITIAL_POLL_TRIES = 2;
     private static final int EMPTY_LIST_THRESHOLD = 3;
     private static final int POLL_DATA_TTL_MS = 30000;
-    private static final ComputerDetails POLL_DEFERRED_BUSY = new ComputerDetails();
+    static final class PollResult {
+        final ComputerDetails details;
+        final String remoteCert;
 
-    private enum PollOutcome {
-        ONLINE, OFFLINE, BUSY_DEFERRED
+        PollResult(ComputerDetails details, String remoteCert) {
+            this.details = details;
+            this.remoteCert = remoteCert;
+        }
+
+        PollResult(ComputerDetails details) {
+            this(details, null);
+        }
     }
+    private static final PollResult POLL_DEFERRED_BUSY = new PollResult(null);
 
     private final ComputerManagerBinder binder = new ComputerManagerBinder();
 
@@ -68,10 +79,13 @@ public class ComputerManagerService extends Service {
 
     private IdentityManager idManager;
     private final LinkedList<PollingTuple> pollingTuples = new LinkedList<>();
-    private ComputerManagerListener listener = null;
+    private volatile ComputerManagerListener listener;
     private final AtomicInteger activePolls = new AtomicInteger(0);
-    private boolean pollingActive = false;
+    private volatile boolean pollingActive;
     private final Lock defaultNetworkLock = new ReentrantLock();
+    private final AtomicLong networkGeneration = new AtomicLong();
+    // Serializes network resets with result commits and listener publication. No network I/O holds it.
+    private final Object pollStateLock = new Object();
 
     private ConnectivityManager.NetworkCallback networkCallback;
 
@@ -95,87 +109,68 @@ public class ComputerManagerService extends Service {
         }
     };
 
-    // Returns true if the details object was modified
-    private boolean runPoll(ComputerDetails details, boolean newPc, int offlineCount) throws InterruptedException {
+    // The caller holds the tuple's network lock for existing computers.
+    boolean runPoll(ComputerDetails details, boolean newPc, int offlineCount, long generation) throws InterruptedException {
         if (!getLocalDatabaseReference()) {
             return false;
         }
 
-        final int pollTriesBeforeOffline = details.state == ComputerDetails.State.UNKNOWN ?
-                INITIAL_POLL_TRIES : OFFLINE_POLL_TRIES;
-
         activePolls.incrementAndGet();
-
-        // Poll the machine
         try {
-            PollOutcome outcome = pollComputerOutcome(details);
-            if (outcome == PollOutcome.BUSY_DEFERRED) {
-                // Loopback bridge is actively held by a foreground interactive/stream operation (#02, #14):
-                // never count this as an offline attempt or close AppView!
-                releaseLocalDatabaseReference();
-                return true;
+            ComputerDetails candidate;
+            synchronized (pollStateLock) {
+                candidate = new ComputerDetails(details);
             }
-            if (outcome != PollOutcome.ONLINE) {
+            PollResult result = parallelPollPc(candidate);
+            if (result == POLL_DEFERRED_BUSY) return true;
+            if (result == null) {
+                int pollTriesBeforeOffline = candidate.state == ComputerDetails.State.UNKNOWN ?
+                        INITIAL_POLL_TRIES : OFFLINE_POLL_TRIES;
                 if (!newPc && offlineCount < pollTriesBeforeOffline) {
-                    // Return without calling the listener
-                    releaseLocalDatabaseReference();
                     return false;
                 }
-
-                details.state = ComputerDetails.State.OFFLINE;
+                candidate.state = ComputerDetails.State.OFFLINE;
+            } else {
+                candidate.update(result.details);
+                if (newPc && candidate.remoteAddress == null && candidate.activeAddress != null &&
+                        !AuDeskBridgeManager.isLoopbackAddress(candidate.activeAddress) &&
+                        dbManager.getComputerByUUID(candidate.uuid) == null) {
+                    try {
+                        if (InetAddress.getByName(candidate.activeAddress.address).isSiteLocalAddress()) {
+                            populateExternalAddress(candidate);
+                        }
+                    } catch (UnknownHostException ignored) {}
+                }
             }
-        } catch (InterruptedException e) {
-            releaseLocalDatabaseReference();
-            throw e;
+            synchronized (pollStateLock) {
+                if (networkGeneration.get() != generation || Thread.currentThread().isInterrupted()) return false;
+                if (candidate.state == ComputerDetails.State.ONLINE) {
+                    ComputerDetails saved = dbManager.getComputerByUUID(candidate.uuid);
+                    if (!newPc && saved == null) return false;
+                    // Merge partial discoveries with any saved addresses before persisting.
+                    if (saved != null) {
+                        saved.update(candidate);
+                        dbManager.updateComputer(saved);
+                    } else {
+                        dbManager.updateComputer(candidate);
+                    }
+                    if (result != null) AuDeskBridgeManager.recordRemoteOnline(result.remoteCert, result.details);
+                }
+                details.update(candidate);
+                if (!newPc) publishSnapshot(details);
+                return true;
+            }
         } finally {
             activePolls.decrementAndGet();
+            releaseLocalDatabaseReference();
         }
+    }
 
-        // If it's online, update our persistent state
-        if (details.state == ComputerDetails.State.ONLINE) {
-            ComputerDetails existingComputer = dbManager.getComputerByUUID(details.uuid);
-
-            // Check if it's in the database because it could have been
-            // removed after this was issued
-            if (!newPc && existingComputer == null) {
-                // It's gone
-                releaseLocalDatabaseReference();
-                return false;
-            }
-
-            // If we already have an entry for this computer in the DB, we must
-            // combine the existing data with this new data (which may be partially available
-            // due to detecting the PC via mDNS) without the saved external address. If we
-            // write to the DB without doing this first, we can overwrite our existing data.
-            if (existingComputer != null) {
-                existingComputer.update(details);
-                dbManager.updateComputer(existingComputer);
-            }
-            else {
-                try {
-                    // If the active address is a site-local address (RFC 1918),
-                    // then use STUN to populate the external address field if
-                    // it's not set already.
-                    if (details.remoteAddress == null && details.activeAddress != null &&
-                            !AuDeskBridgeManager.isLoopbackAddress(details.activeAddress)) {
-                        InetAddress addr = InetAddress.getByName(details.activeAddress.address);
-                        if (addr.isSiteLocalAddress()) {
-                            populateExternalAddress(details);
-                        }
-                    }
-                } catch (UnknownHostException ignored) {}
-
-                dbManager.updateComputer(details);
-            }
+    private void publishSnapshot(ComputerDetails details) {
+        ComputerManagerListener current = listener;
+        if (current != null) {
+            current.notifyComputerUpdated(new ComputerDetails(details));
         }
-
-        // Don't call the listener if this is a failed lookup of a new PC
-        if ((!newPc || details.state == ComputerDetails.State.ONLINE) && listener != null) {
-            listener.notifyComputerUpdated(details);
-        }
-
-        releaseLocalDatabaseReference();
-        return true;
     }
 
     private Thread createPollingThread(final PollingTuple tuple) {
@@ -188,13 +183,18 @@ public class ComputerManagerService extends Service {
                     try {
                         // Only allow one request to the machine at a time
                         synchronized (tuple.networkLock) {
-                            // Check if this poll has modified the details
-                            if (!runPoll(tuple.computer, false, offlineCount)) {
-                                LimeLog.warning(tuple.computer.name + " is offline (try " + offlineCount + ")");
-                                offlineCount++;
-                            } else {
-                                tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
-                                offlineCount = 0;
+                            long generation = networkGeneration.get();
+                            boolean applied = runPoll(tuple.computer, false, offlineCount, generation);
+                            synchronized (pollStateLock) {
+                                if (networkGeneration.get() != generation) {
+                                    offlineCount = 0;
+                                } else if (!applied) {
+                                    LimeLog.warning(tuple.computer.name + " is offline (try " + offlineCount + ")");
+                                    offlineCount++;
+                                } else {
+                                    tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
+                                    offlineCount = 0;
+                                }
                             }
                         }
 
@@ -221,8 +221,8 @@ public class ComputerManagerService extends Service {
             // Start mDNS autodiscovery too
             discoveryBinder.startDiscovery(MDNS_QUERY_PERIOD_MS);
 
-            synchronized (pollingTuples) {
-                for (PollingTuple tuple : pollingTuples) {
+            synchronized (pollStateLock) {
+                for (PollingTuple tuple : snapshotTuples()) {
                     // Enforce the poll data TTL
                     if (SystemClock.elapsedRealtime() - tuple.lastSuccessfulPollMs > POLL_DATA_TTL_MS) {
                         LimeLog.info("Timing out polled state for "+tuple.computer.name);
@@ -230,12 +230,11 @@ public class ComputerManagerService extends Service {
                     }
 
                     // Report this computer initially
-                    listener.notifyComputerUpdated(tuple.computer);
+                    publishSnapshot(tuple.computer);
 
                     // This polling thread might already be there
-                    if (tuple.thread == null) {
-                        tuple.thread = createPollingThread(tuple);
-                        tuple.thread.start();
+                    synchronized (pollingTuples) {
+                        startPollingThreadLocked(tuple);
                     }
                 }
             }
@@ -326,22 +325,15 @@ public class ComputerManagerService extends Service {
         }
 
         public void invalidateStateForComputer(String uuid) {
-            // Never acquire tuple.networkLock while holding pollingTuples (prevents lock-order inversion deadlock!).
-            PollingTuple target = null;
-            synchronized (pollingTuples) {
-                for (PollingTuple tuple : pollingTuples) {
-                    if (uuid.equals(tuple.computer.uuid)) {
-                        target = tuple;
-                        break;
-                    }
-                }
-            }
+            PollingTuple target = findTuple(uuid);
             if (target != null) {
                 synchronized (target.networkLock) {
-                    target.computer.state = ComputerDetails.State.UNKNOWN;
-                    ApolloRouteStore.Profile p = ApolloRouteStore.findForComputer(target.computer);
-                    if (p != null) {
-                        AuDeskBridgeManager.invalidateOnlineCache(p.apolloCertSha256);
+                    synchronized (pollStateLock) {
+                        target.computer.state = ComputerDetails.State.UNKNOWN;
+                        ApolloRouteStore.Profile p = ApolloRouteStore.findForComputer(target.computer);
+                        if (p != null) {
+                            AuDeskBridgeManager.invalidateOnlineCache(p.apolloCertSha256);
+                        }
                     }
                 }
             }
@@ -478,33 +470,59 @@ public class ComputerManagerService extends Service {
         };
     }
 
-    void addTuple(ComputerDetails details) {
+    private List<PollingTuple> snapshotTuples() {
+        synchronized (pollingTuples) {
+            return new LinkedList<>(pollingTuples);
+        }
+    }
+
+    private PollingTuple findTuple(String uuid) {
         synchronized (pollingTuples) {
             for (PollingTuple tuple : pollingTuples) {
-                // Check if this is the same computer
-                if (tuple.computer.uuid.equals(details.uuid)) {
-                    // Update the saved computer with potentially new details
-                    tuple.computer.update(details);
+                if (uuid.equals(tuple.computer.uuid)) return tuple;
+            }
+            return null;
+        }
+    }
 
-                    // Start a polling thread if polling is active
-                    if (pollingActive && tuple.thread == null) {
-                        tuple.thread = createPollingThread(tuple);
-                        tuple.thread.start();
-                    }
+    private void startPollingThreadLocked(PollingTuple tuple) {
+        if (pollingActive && tuple.thread == null) {
+            tuple.thread = createPollingThread(tuple);
+            tuple.thread.start();
+        }
+    }
 
-                    // Found an entry so we're done
-                    return;
+    private ComputerDetails saveAndPublishTuple(String uuid, long generation, boolean notify,
+                                                Supplier<ComputerDetails> prepare) {
+        PollingTuple existing;
+        synchronized (pollStateLock) {
+            if (networkGeneration.get() != generation) return null;
+            existing = findTuple(uuid);
+            if (existing == null) {
+                ComputerDetails details = prepare.get();
+                if (details == null) return null;
+                PollingTuple created = new PollingTuple(new ComputerDetails(details), null);
+                synchronized (pollingTuples) {
+                    pollingTuples.add(created);
+                    startPollingThreadLocked(created);
                 }
+                if (notify) publishSnapshot(created.computer);
+                return details;
             }
+        }
 
-            // If we got here, we didn't find an entry
-            PollingTuple tuple = new PollingTuple(details, null);
-            if (pollingActive) {
-                tuple.thread = createPollingThread(tuple);
-            }
-            pollingTuples.add(tuple);
-            if (tuple.thread != null) {
-                tuple.thread.start();
+        // Drop the collection and state locks before waiting for an in-flight poll.
+        synchronized (existing.networkLock) {
+            synchronized (pollStateLock) {
+                if (networkGeneration.get() != generation || findTuple(uuid) != existing) return null;
+                ComputerDetails details = prepare.get();
+                if (details == null) return null;
+                existing.computer.update(details);
+                synchronized (pollingTuples) {
+                    startPollingThreadLocked(existing);
+                }
+                if (notify) publishSnapshot(existing.computer);
+                return new ComputerDetails(existing.computer);
             }
         }
     }
@@ -514,20 +532,22 @@ public class ComputerManagerService extends Service {
 
         // We cannot use runPoll() here because it will attempt to persist the state of the machine
         // in the database, which would be bad because we don't have our pinned cert loaded yet.
-        if (pollComputer(fakeDetails)) {
+        long generation = networkGeneration.get();
+        PollResult first = parallelPollPc(new ComputerDetails(fakeDetails));
+        if (first != null && first != POLL_DEFERRED_BUSY) {
             // See if we have record of this PC to pull its pinned cert
-            synchronized (pollingTuples) {
-                for (PollingTuple tuple : pollingTuples) {
-                    if (tuple.computer.uuid.equals(fakeDetails.uuid)) {
-                        fakeDetails.serverCert = tuple.computer.serverCert;
-                        break;
-                    }
-                }
+            synchronized (pollStateLock) {
+                if (networkGeneration.get() != generation) return false;
+                fakeDetails.update(first.details);
+                PollingTuple tuple = findTuple(fakeDetails.uuid);
+                if (tuple != null) fakeDetails.serverCert = tuple.computer.serverCert;
             }
 
             // Poll again, possibly with the pinned cert, to get accurate pairing information.
             // This will insert the host into the database too.
-            runPoll(fakeDetails, true, 0);
+            if (!runPoll(fakeDetails, true, 0, generation)) return false;
+        } else {
+            return false;
         }
 
         // If the machine is reachable, it was successful
@@ -535,8 +555,7 @@ public class ComputerManagerService extends Service {
             LimeLog.info("New PC ("+fakeDetails.name+") is UUID "+fakeDetails.uuid);
 
             // Start a polling thread for this machine
-            addTuple(fakeDetails);
-            return true;
+            return saveAndPublishTuple(fakeDetails.uuid, generation, true, () -> fakeDetails) != null;
         }
         else {
             return false;
@@ -550,6 +569,7 @@ public class ComputerManagerService extends Service {
     private ComputerDetails addAuDeskComputerBlocking(ComputerDetails.AddressTuple probeAddr, boolean isBridged,
                                                       String certSha256) {
         if (probeAddr == null) return null;
+        long generation = networkGeneration.get();
         ComputerDetails seed = new ComputerDetails();
         ComputerDetails polled = tryPollIp(seed, probeAddr);
         if (polled == null || polled.uuid == null) {
@@ -557,13 +577,11 @@ public class ComputerManagerService extends Service {
         }
 
         // Preserve any already-pinned cert for this UUID and re-poll for accurate pairState.
-        synchronized (pollingTuples) {
-            for (PollingTuple tuple : pollingTuples) {
-                if (tuple.computer.uuid != null && tuple.computer.uuid.equals(polled.uuid)) {
-                    seed.uuid = tuple.computer.uuid;
-                    seed.serverCert = tuple.computer.serverCert;
-                    break;
-                }
+        synchronized (pollStateLock) {
+            PollingTuple tuple = findTuple(polled.uuid);
+            if (tuple != null) {
+                seed.uuid = tuple.computer.uuid;
+                seed.serverCert = tuple.computer.serverCert;
             }
         }
         if (seed.serverCert != null) {
@@ -587,96 +605,65 @@ public class ComputerManagerService extends Service {
             polled.manualAddress = probeAddr;
         }
 
-        if (!getLocalDatabaseReference()) {
-            return null;
-        }
-        boolean dbSaved;
+        ComputerDetails result = polled;
+        return saveAndPublishTuple(result.uuid, generation, true, () -> persistAuDeskComputer(result, certSha256));
+    }
+
+    private ComputerDetails persistAuDeskComputer(ComputerDetails polled, String certSha256) {
+        if (!getLocalDatabaseReference()) return null;
         try {
             ComputerDetails existing = dbManager.getComputerByUUID(polled.uuid);
             if (existing != null) {
                 existing.update(polled);
-                dbSaved = dbManager.updateComputer(existing);
                 polled = existing;
-            } else {
-                dbSaved = dbManager.updateComputer(polled);
             }
+            if (!dbManager.updateComputer(polled)) {
+                LimeLog.warning("Failed to persist AuDesk computer to SQLite DB: " + polled.uuid);
+                return null;
+            }
+            if (certSha256 != null) {
+                ApolloRouteStore.markPcAdded(this, certSha256, polled.uuid);
+                if (polled.viaAuDeskBridge) AuDeskBridgeManager.recordRemoteOnline(certSha256, polled);
+            }
+            return polled;
         } finally {
             releaseLocalDatabaseReference();
         }
-        if (!dbSaved) {
-            LimeLog.warning("Failed to persist AuDesk computer to SQLite DB: " + polled.uuid);
-            return null;
-        }
-
-        if (certSha256 != null) {
-            ApolloRouteStore.markPcAdded(this, certSha256, polled.uuid);
-            if (polled.viaAuDeskBridge) {
-                AuDeskBridgeManager.recordRemoteOnline(certSha256, polled);
-            }
-        }
-        addTuple(polled);
-        if (listener != null) {
-            listener.notifyComputerUpdated(polled);
-        }
-        return polled;
     }
 
     public boolean commitPairedComputer(String uuid, java.security.cert.X509Certificate serverCert, boolean viaAuDeskBridge) {
         if (uuid == null || serverCert == null) return false;
-        // Release pollingTuples BEFORE acquiring tuple.networkLock to eliminate lock-order inversion!
-        PollingTuple matched = null;
-        synchronized (pollingTuples) {
-            for (PollingTuple tuple : pollingTuples) {
-                if (uuid.equals(tuple.computer.uuid)) {
-                    matched = tuple;
-                    break;
+        PollingTuple matched = findTuple(uuid);
+        if (matched == null) return false;
+
+        synchronized (matched.networkLock) {
+            synchronized (pollStateLock) {
+                if (findTuple(uuid) != matched || !getLocalDatabaseReference()) return false;
+                ComputerDetails candidate = new ComputerDetails(matched.computer);
+                candidate.serverCert = serverCert;
+                candidate.pairState = PairingManager.PairState.PAIRED;
+                candidate.state = ComputerDetails.State.ONLINE;
+                if (viaAuDeskBridge) {
+                    candidate.viaAuDeskBridge = true;
+                    candidate.activeAddress = null;
+                }
+                try {
+                    ComputerDetails existing = dbManager.getComputerByUUID(uuid);
+                    if (existing != null) {
+                        existing.update(candidate);
+                        candidate = existing;
+                    }
+                    if (!dbManager.updateComputer(candidate)) {
+                        LimeLog.warning("Failed to persist paired serverCert to SQLite DB: " + uuid);
+                        return false;
+                    }
+                    matched.computer.update(candidate);
+                    return true;
+                } finally {
+                    releaseLocalDatabaseReference();
                 }
             }
         }
-        if (matched == null) return false;
-
-        ComputerDetails candidate;
-        synchronized (matched.networkLock) {
-            candidate = new ComputerDetails(matched.computer);
-            candidate.serverCert = serverCert;
-            candidate.pairState = PairingManager.PairState.PAIRED;
-            candidate.state = ComputerDetails.State.ONLINE;
-            if (viaAuDeskBridge) {
-                candidate.viaAuDeskBridge = true;
-                candidate.activeAddress = null;
-            }
-        }
-
-        if (!getLocalDatabaseReference()) {
-            return false;
-        }
-        boolean dbSaved;
-        try {
-            ComputerDetails existing = dbManager.getComputerByUUID(uuid);
-            if (existing != null) {
-                existing.update(candidate);
-                dbSaved = dbManager.updateComputer(existing);
-            } else {
-                dbSaved = dbManager.updateComputer(candidate);
-            }
-        } finally {
-            releaseLocalDatabaseReference();
-        }
-        if (!dbSaved) {
-            LimeLog.warning("Failed to persist paired serverCert to SQLite DB: " + uuid);
-            return false;
-        }
-
-        synchronized (matched.networkLock) {
-            matched.computer.serverCert = serverCert;
-            matched.computer.pairState = PairingManager.PairState.PAIRED;
-            matched.computer.state = ComputerDetails.State.ONLINE;
-            if (viaAuDeskBridge) {
-                matched.computer.viaAuDeskBridge = true;
-                matched.computer.activeAddress = null;
-            }
-        }
-        return true;
     }
 
     public void removeComputer(ComputerDetails computer) {
@@ -684,25 +671,23 @@ public class ComputerManagerService extends Service {
             return;
         }
 
-        // Remove it from the database
-        dbManager.deleteComputer(computer);
-
-        synchronized (pollingTuples) {
-            // Remove the computer from the computer list
-            for (PollingTuple tuple : pollingTuples) {
-                if (tuple.computer.uuid.equals(computer.uuid)) {
+        try {
+            synchronized (pollStateLock) {
+                dbManager.deleteComputer(computer);
+                PollingTuple tuple = findTuple(computer.uuid);
+                if (tuple == null) return;
+                synchronized (pollingTuples) {
                     if (tuple.thread != null) {
                         // Interrupt the thread on this entry
                         tuple.thread.interrupt();
                         tuple.thread = null;
                     }
                     pollingTuples.remove(tuple);
-                    break;
                 }
             }
+        } finally {
+            releaseLocalDatabaseReference();
         }
-
-        releaseLocalDatabaseReference();
     }
 
     private boolean getLocalDatabaseReference() {
@@ -803,11 +788,11 @@ public class ComputerManagerService extends Service {
         tuple.pollingThread.start();
     }
 
-    ComputerDetails parallelPollPc(ComputerDetails details) throws InterruptedException {
+    PollResult parallelPollPc(ComputerDetails details) throws InterruptedException {
         ApolloRouteStore.Profile v2Profile = ApolloRouteStore.findForComputer(details);
         if (v2Profile != null) {
             ComputerDetails cached = AuDeskBridgeManager.getCachedRemoteOnline(v2Profile.apolloCertSha256, details.uuid);
-            if (cached != null) return cached;
+            if (cached != null) return new PollResult(cached);
         }
         ParallelPollTuple localInfo = new ParallelPollTuple(details.localAddress, details);
         ParallelPollTuple manualInfo = new ParallelPollTuple(details.manualAddress, details);
@@ -831,7 +816,7 @@ public class ComputerManagerService extends Service {
 
                 if (localInfo.returnedDetails != null) {
                     localInfo.returnedDetails.activeAddress = localInfo.address;
-                    return localInfo.returnedDetails;
+                    return new PollResult(localInfo.returnedDetails);
                 }
             }
 
@@ -843,7 +828,7 @@ public class ComputerManagerService extends Service {
 
                 if (manualInfo.returnedDetails != null) {
                     manualInfo.returnedDetails.activeAddress = manualInfo.address;
-                    return manualInfo.returnedDetails;
+                    return new PollResult(manualInfo.returnedDetails);
                 }
             }
 
@@ -855,7 +840,7 @@ public class ComputerManagerService extends Service {
 
                 if (remoteInfo.returnedDetails != null) {
                     remoteInfo.returnedDetails.activeAddress = remoteInfo.address;
-                    return remoteInfo.returnedDetails;
+                    return new PollResult(remoteInfo.returnedDetails);
                 }
             }
 
@@ -867,7 +852,7 @@ public class ComputerManagerService extends Service {
 
                 if (ipv6Info.returnedDetails != null) {
                     ipv6Info.returnedDetails.activeAddress = ipv6Info.address;
-                    return ipv6Info.returnedDetails;
+                    return new PollResult(ipv6Info.returnedDetails);
                 }
             }
         } finally {
@@ -891,7 +876,7 @@ public class ComputerManagerService extends Service {
                     result.viaAuDeskBridge = false;
                     result.activeAddress = lanAddr;
                     result.externalPort = details.externalPort;
-                    return result;
+                    return new PollResult(result);
                 }
             }
             // The LAN probe above already ran, including its HTTP identity check.
@@ -913,8 +898,7 @@ public class ComputerManagerService extends Service {
                         result.remoteAddress = null;
                         result.httpsPort = lease.httpsPort;
                         result.externalPort = details.externalPort;
-                        AuDeskBridgeManager.recordRemoteOnline(v2Profile.apolloCertSha256, result);
-                        return result;
+                        return new PollResult(result, v2Profile.apolloCertSha256);
                     }
                 }
             }
@@ -932,7 +916,7 @@ public class ComputerManagerService extends Service {
                     result.localAddress = null;
                     result.remoteAddress = null;
                     result.externalPort = details.externalPort;
-                    return result;
+                    return new PollResult(result);
                 }
             }
         }
@@ -940,27 +924,17 @@ public class ComputerManagerService extends Service {
         return null;
     }
 
-    private PollOutcome pollComputerOutcome(ComputerDetails details) throws InterruptedException {
-        // Poll all addresses in parallel to speed up the process
-        LimeLog.info("Starting parallel poll for "+details.name+" ("+details.localAddress +", "+details.remoteAddress +", "+details.manualAddress+", "+details.ipv6Address+")");
-        ComputerDetails polledDetails = parallelPollPc(details);
-        if (polledDetails == POLL_DEFERRED_BUSY) {
-            LimeLog.info("Parallel poll for "+details.name+" deferred (AuDesk bridge active)");
-            return PollOutcome.BUSY_DEFERRED;
+    long resetNetworkState(ComputerDetails.State state) {
+        synchronized (pollStateLock) {
+            long generation = networkGeneration.incrementAndGet();
+            AuDeskBridgeManager.invalidateAllOnlineCache();
+            for (PollingTuple tuple : snapshotTuples()) {
+                tuple.lastSuccessfulPollMs = 0;
+                tuple.computer.state = state;
+                publishSnapshot(tuple.computer);
+            }
+            return generation;
         }
-        LimeLog.info("Parallel poll for "+details.name+" returned address: "+ (polledDetails != null && polledDetails.viaAuDeskBridge ? "<audesk-tunnel>" : details.activeAddress));
-
-        if (polledDetails != null) {
-            details.update(polledDetails);
-            return PollOutcome.ONLINE;
-        }
-        else {
-            return PollOutcome.OFFLINE;
-        }
-    }
-
-    private boolean pollComputer(ComputerDetails details) throws InterruptedException {
-        return pollComputerOutcome(details) == PollOutcome.ONLINE;
     }
 
     @Override
@@ -983,7 +957,7 @@ public class ComputerManagerService extends Service {
 
         for (ComputerDetails computer : dbManager.getAllComputers()) {
             // Add tuples for each computer
-            addTuple(computer);
+            saveAndPublishTuple(computer.uuid, networkGeneration.get(), false, () -> computer);
         }
 
         releaseLocalDatabaseReference();
@@ -994,29 +968,13 @@ public class ComputerManagerService extends Service {
                 @Override
                 public void onAvailable(Network network) {
                     LimeLog.info("Resetting PC state for new available network");
-                    AuDeskBridgeManager.invalidateAllOnlineCache();
-                    synchronized (pollingTuples) {
-                        for (PollingTuple tuple : pollingTuples) {
-                            tuple.computer.state = ComputerDetails.State.UNKNOWN;
-                            if (listener != null) {
-                                listener.notifyComputerUpdated(tuple.computer);
-                            }
-                        }
-                    }
+                    resetNetworkState(ComputerDetails.State.UNKNOWN);
                 }
 
                 @Override
                 public void onLost(Network network) {
                     LimeLog.info("Offlining PCs due to network loss");
-                    AuDeskBridgeManager.invalidateAllOnlineCache();
-                    synchronized (pollingTuples) {
-                        for (PollingTuple tuple : pollingTuples) {
-                            tuple.computer.state = ComputerDetails.State.OFFLINE;
-                            if (listener != null) {
-                                listener.notifyComputerUpdated(tuple.computer);
-                            }
-                        }
-                    }
+                    resetNetworkState(ComputerDetails.State.OFFLINE);
                 }
             };
 
@@ -1084,42 +1042,31 @@ public class ComputerManagerService extends Service {
             return thread != null && !thread.isInterrupted();
         }
 
-        private PollingTuple getPollingTuple(ComputerDetails details) {
-            synchronized (pollingTuples) {
-                for (PollingTuple tuple : pollingTuples) {
-                    if (details.uuid.equals(tuple.computer.uuid)) {
-                        return tuple;
-                    }
-                }
-            }
-
-            return null;
-        }
-
         public void start() {
             thread = new Thread() {
                 @Override
                 public void run() {
                     int emptyAppListResponses = 0;
                     do {
-                        // Can't poll if it's not online or paired
-                        if (computer.state != ComputerDetails.State.ONLINE ||
-                                computer.pairState != PairingManager.PairState.PAIRED) {
-                            if (listener != null) {
-                                listener.notifyComputerUpdated(computer);
+                        long generation;
+                        PollingTuple tuple;
+                        ComputerDetails seed;
+                        synchronized (pollStateLock) {
+                            generation = networkGeneration.get();
+                            tuple = computer.uuid == null ? null : findTuple(computer.uuid);
+                            seed = new ComputerDetails(tuple == null ? computer : tuple.computer);
+                            if (seed.state != ComputerDetails.State.ONLINE ||
+                                    seed.pairState != PairingManager.PairState.PAIRED) {
+                                publishSnapshot(seed);
+                                continue;
                             }
-                            continue;
                         }
 
-                        // Can't poll if there's no UUID yet
-                        if (computer.uuid == null) {
-                            continue;
-                        }
-
-                        PollingTuple tuple = getPollingTuple(computer);
+                        if (seed.uuid == null) continue;
 
                         try {
-                            String appList = fetchAppListRaw(computer, tuple);
+                            String appList = fetchAppListRaw(seed, tuple, generation);
+                            if (networkGeneration.get() != generation) continue;
 
                             List<NvApp> list = NvHTTP.getAppListByReader(new StringReader(appList));
                             if (list.isEmpty()) {
@@ -1145,14 +1092,12 @@ public class ComputerManagerService extends Service {
                                     emptyAppListResponses = 0;
                                 }
 
-                                // Update the computer
-                                computer.rawAppList = appList;
-                                receivedAppList = true;
-
-                                // Notify that the app list has been updated
-                                // and ensure that the thread is still active
-                                if (listener != null && thread != null) {
-                                    listener.notifyComputerUpdated(computer);
+                                synchronized (pollStateLock) {
+                                    if (networkGeneration.get() != generation || thread == null) continue;
+                                    ComputerDetails current = tuple == null ? computer : tuple.computer;
+                                    current.rawAppList = appList;
+                                    receivedAppList = true;
+                                    publishSnapshot(current);
                                 }
                             }
                             else if (appList.isEmpty()) {
@@ -1170,16 +1115,18 @@ public class ComputerManagerService extends Service {
             thread.start();
         }
 
-        private String fetchAppListRaw(ComputerDetails computer, PollingTuple tuple) throws IOException, XmlPullParserException {
+        private String fetchAppListRaw(ComputerDetails computer, PollingTuple tuple, long generation) throws IOException {
             com.limelight.nvstream.http.LimelightCryptoProvider crypto =
                     PlatformBinding.getCryptoProvider(ComputerManagerService.this);
             ApolloRouteStore.Profile auDeskProfile = ApolloRouteStore.findForComputer(computer);
 
             // 1. Try direct address if present and not marked bridged/loopback.
-            if (computer.activeAddress != null && !computer.viaAuDeskBridge &&
-                    !AuDeskBridgeManager.isLoopbackAddress(computer.activeAddress)) {
+            ComputerDetails.AddressTuple directAddress = computer.activeAddress;
+            boolean hasDirectAddress = directAddress != null && !computer.viaAuDeskBridge &&
+                    !AuDeskBridgeManager.isLoopbackAddress(directAddress);
+            if (hasDirectAddress) {
                 try {
-                    NvHTTP directHttp = new NvHTTP(computer.activeAddress, computer.httpsPort,
+                    NvHTTP directHttp = new NvHTTP(directAddress, computer.httpsPort,
                             idManager.getUniqueId(), computer.serverCert, crypto);
                     if (tuple != null) {
                         synchronized (tuple.networkLock) {
@@ -1201,7 +1148,8 @@ public class ComputerManagerService extends Service {
 
             // 2. Acquire an INTERACTIVE AuDesk route lease and hold it open until the full XML response is read (#02).
             try (AuDeskBridgeManager.Lease lease = AuDeskBridgeManager.acquire(
-                    auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, false, null)) {
+                    auDeskProfile, crypto, AuDeskBridgeManager.Priority.INTERACTIVE, false, null,
+                    hasDirectAddress ? directAddress : null)) {
                 if (lease == null) {
                     throw new IOException("Unable to acquire AuDesk tunnel for app list");
                 }
@@ -1222,7 +1170,11 @@ public class ComputerManagerService extends Service {
                     raw = tunnelHttp.getAppListRaw();
                 }
                 if (lease.isBridged()) {
-                    AuDeskBridgeManager.recordRemoteOnline(auDeskProfile.apolloCertSha256, computer);
+                    synchronized (pollStateLock) {
+                        if (networkGeneration.get() == generation) {
+                            AuDeskBridgeManager.recordRemoteOnline(auDeskProfile.apolloCertSha256, computer);
+                        }
+                    }
                 }
                 return raw;
             }
@@ -1241,7 +1193,7 @@ public class ComputerManagerService extends Service {
 }
 
 class PollingTuple {
-    public Thread thread;
+    public volatile Thread thread;
     public final ComputerDetails computer;
     public final Object networkLock;
     public long lastSuccessfulPollMs;

@@ -20,7 +20,6 @@ const (
 	relayRebindCheck       = 25 * time.Millisecond
 	relayRebindMinGap      = 100 * time.Millisecond
 	relayRebindSilence     = 150 * time.Millisecond
-	relayRecentWrite       = time.Second
 )
 
 var (
@@ -46,11 +45,12 @@ type RelaySession struct {
 	cancel      context.CancelFunc
 	seq         atomic.Uint64
 
-	mu           sync.Mutex
-	run          bool
-	quic         *quic.Conn
-	selectedPath string
-	closeDone    chan struct{}
+	mu            sync.Mutex
+	run           bool
+	quic          *quic.Conn
+	selectedPath  string
+	closeDone     chan struct{}
+	closedTickets map[protocol.RelaySessionID]struct{}
 }
 
 func NewRelaySession() (*RelaySession, error) {
@@ -80,8 +80,8 @@ func (r *RelaySession) Fingerprint() string {
 
 // Connect binds to the VPS UDP relay using an HMAC-authenticated monotonic
 // sequence frame, waits for matching ACK, and runs the mutually pinned QUIC
-// handshake. If Connect fails at any stage (including QUIC after bind ACK),
-// resources are released and r remains reusable for a fallback address family.
+// handshake. Only pre-ACK failures permit retrying the same ticket. After a
+// post-bind failure, a fresh ticket can still use this session's certificate.
 func (r *RelaySession) Connect(
 	relayAddr string,
 	sessionIDHex string,
@@ -103,6 +103,14 @@ func (r *RelaySession) Connect(
 	}
 
 	r.mu.Lock()
+	if err := r.ctx.Err(); err != nil {
+		r.mu.Unlock()
+		return nil, err
+	}
+	if _, closed := r.closedTickets[sessionID]; closed {
+		r.mu.Unlock()
+		return nil, errors.New("relay ticket already closed")
+	}
 	if r.run {
 		r.mu.Unlock()
 		return nil, errors.New("relay session already in use")
@@ -179,8 +187,14 @@ func (r *RelaySession) Connect(
 	connection, qTransport, err := connectPinnedQUIC(ctx, packet, packet.remote, r.cert, remoteFingerprint, initiator)
 	if err != nil {
 		stopKeepalive()
-		_ = udpConn.Close()
-		resetOnErr()
+		packet.closeTicket()
+		r.mu.Lock()
+		if r.closedTickets == nil {
+			r.closedTickets = make(map[protocol.RelaySessionID]struct{})
+		}
+		r.closedTickets[sessionID] = struct{}{}
+		r.run = false
+		r.mu.Unlock()
 		return nil, err
 	}
 
@@ -201,11 +215,7 @@ func (r *RelaySession) Connect(
 		}
 		stopKeepalive()
 		_ = qTransport.Close()
-		// Send an authenticated ADCL frame so the VPS relay releases our quota slot immediately (#22).
-		closeSeq := r.seq.Add(1)
-		closeFrame := protocol.EncodeCloseFrame(role, sessionID, closeSeq, roleToken)
-		_, _ = udpConn.Write(closeFrame[:])
-		_ = udpConn.Close()
+		packet.closeTicket()
 	}()
 	return connection, nil
 }
@@ -230,16 +240,23 @@ func (r *RelaySession) Close() {
 }
 
 type relayPacketConn struct {
-	conn          *net.UDPConn
-	sessionID     protocol.RelaySessionID
-	role          byte
-	roleToken     protocol.RelayToken
-	seq           *atomic.Uint64
-	local, remote *net.UDPAddr
-	lastWriteNs   atomic.Int64
-	lastReadNs    atomic.Int64
-	lastRebindNs  atomic.Int64
-	rebindCh      chan struct{}
+	conn                *net.UDPConn
+	sessionID           protocol.RelaySessionID
+	role                byte
+	roleToken           protocol.RelayToken
+	seq                 *atomic.Uint64
+	local, remote       *net.UDPAddr
+	unackedWriteSinceNs atomic.Int64
+	lastReadNs          atomic.Int64
+	lastRebindNs        atomic.Int64
+	rebindCh            chan struct{}
+}
+
+func (p *relayPacketConn) closeTicket() {
+	// Release the relay quota while the bound socket is still available.
+	frame := protocol.EncodeCloseFrame(p.role, p.sessionID, p.seq.Add(1), p.roleToken)
+	_, _ = p.conn.Write(frame[:])
+	_ = p.conn.Close()
 }
 
 func (p *relayPacketConn) writeBind() (uint64, error) {
@@ -269,7 +286,6 @@ func (p *relayPacketConn) runKeepalive(ctx context.Context) {
 			return
 		}
 
-		write := p.lastWriteNs.Load()
 		if read := p.lastReadNs.Load(); read > lastRead {
 			lastRead = read
 			nextRetry = 0
@@ -280,8 +296,8 @@ func (p *relayPacketConn) runKeepalive(ctx context.Context) {
 		if sinceBind < relayRebindMinGap {
 			continue
 		}
-		silent := write > lastRead && time.Duration(now-write) < relayRecentWrite &&
-			time.Duration(now-lastRead) >= relayRebindSilence
+		since := p.unackedWriteSinceNs.Load()
+		silent := since > 0 && time.Duration(now-since) >= relayRebindSilence
 		if hintPending || (silent && now >= nextRetry) {
 			hintPending = false
 			if _, err := p.writeBind(); err == nil {
@@ -360,7 +376,7 @@ func (p *relayPacketConn) ReadFrom(dst []byte) (int, net.Addr, error) {
 		}
 		if id, _, ok := protocol.DecodeAckFrame(raw[:n]); ok {
 			if id == p.sessionID {
-				p.lastReadNs.Store(relayNowNs())
+				p.noteRead()
 			}
 			continue
 		}
@@ -368,7 +384,7 @@ func (p *relayPacketConn) ReadFrom(dst []byte) (int, net.Addr, error) {
 		if !ok || id != p.sessionID {
 			continue
 		}
-		p.lastReadNs.Store(relayNowNs())
+		p.noteRead()
 		// Never silently truncate a QUIC packet if caller buffer is smaller than payload.
 		if len(payload) > len(dst) {
 			continue
@@ -376,6 +392,11 @@ func (p *relayPacketConn) ReadFrom(dst []byte) (int, net.Addr, error) {
 		copy(dst, payload)
 		return len(payload), p.remote, nil
 	}
+}
+
+func (p *relayPacketConn) noteRead() {
+	p.unackedWriteSinceNs.Store(0)
+	p.lastReadNs.Store(relayNowNs())
 }
 
 func (p *relayPacketConn) WriteTo(payload []byte, destination net.Addr) (int, error) {
@@ -388,7 +409,7 @@ func (p *relayPacketConn) WriteTo(payload []byte, destination net.Addr) (int, er
 	var frame [protocol.RelayMaxFrameLen]byte
 	protocol.WriteDataHeader(frame[:protocol.RelayDataHeaderLen], p.sessionID)
 	copy(frame[protocol.RelayDataHeaderLen:], payload)
-	p.lastWriteNs.Store(relayNowNs())
+	p.unackedWriteSinceNs.CompareAndSwap(0, relayNowNs())
 	if _, err := p.conn.Write(frame[:protocol.RelayDataHeaderLen+len(payload)]); err != nil {
 		return 0, err
 	}

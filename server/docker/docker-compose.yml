@@ -3,6 +3,8 @@ services:
     build:
       context: ../..
       dockerfile: server/docker/Dockerfile
+      args:
+        AUDESK_GIT_REV: "${AUDESK_GIT_REV:-dev}"
     image: audesk-server:latest
     container_name: audesk-server
     restart: unless-stopped

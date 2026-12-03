@@ -1,33 +1,43 @@
 package com.limelight.nvstream;
 
+import android.app.Activity;
 import android.content.Context;
 
 import androidx.test.core.app.ApplicationProvider;
 
 import com.limelight.nvstream.ApolloRouteStore.Profile;
+import com.limelight.nvstream.ApolloIceRoute.RelayAttempt;
 import com.limelight.nvstream.AuDeskBridgeManager.Lease;
 import com.limelight.nvstream.AuDeskBridgeManager.Priority;
 import com.limelight.nvstream.AuDeskBridgeManager.Slot;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
+import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.PairingManager;
+import com.limelight.computers.ComputerManagerService.ComputerManagerBinder;
+import com.limelight.utils.ServerHelper;
 
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 
-import java.time.Duration;
 import org.robolectric.shadows.ShadowSystemClock;
 
+import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.*;
+import static org.mockito.Mockito.mock;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 33, shadows = {com.limelight.shadows.ShadowMoonBridge.class,
@@ -90,8 +100,8 @@ public class AuDeskBridgeManagerTest {
                 }
             }
             @Override
-            public ApolloIceRoute connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
-                return null;
+            public RelayAttempt connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                return RelayAttempt.UNAVAILABLE;
             }
         }, 30_000L);
 
@@ -130,8 +140,8 @@ public class AuDeskBridgeManagerTest {
                 }
             }
             @Override
-            public ApolloIceRoute connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
-                return null;
+            public RelayAttempt connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                return RelayAttempt.UNAVAILABLE;
             }
         }, 30_000L);
 
@@ -168,8 +178,8 @@ public class AuDeskBridgeManagerTest {
                 }
             }
             @Override
-            public ApolloIceRoute connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
-                return null;
+            public RelayAttempt connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                return RelayAttempt.UNAVAILABLE;
             }
         }, 30_000L);
 
@@ -212,16 +222,16 @@ public class AuDeskBridgeManagerTest {
                 return null;
             }
             @Override
-            public ApolloIceRoute connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+            public RelayAttempt connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
                 order.add(ipv6 ? "RELAY_V6" : "RELAY_V4");
                 if (!ipv6) {
                     try {
-                        return ApolloIceRoute.createForTest(v4Peer, ApolloIceRoute.LABEL_RELAY_IPV4);
+                        return new RelayAttempt(ApolloIceRoute.createForTest(v4Peer, ApolloIceRoute.LABEL_RELAY_IPV4), false);
                     } catch (Exception e) {
                         throw new RuntimeException(e);
                     }
                 }
-                return null;
+                return RelayAttempt.UNAVAILABLE;
             }
         }, 30_000L);
 
@@ -235,7 +245,8 @@ public class AuDeskBridgeManagerTest {
 
     @Test
     public void controlAndStreamShareIpv6CooldownUntilExpiryOrNetworkChange() {
-        AtomicBoolean failIpv4 = new AtomicBoolean();
+        Profile hostnameFallback = testProfile.withEndpoints(3478, 3479, "", testProfile.relayIpv6);
+        AtomicBoolean relayPathFails = new AtomicBoolean(true);
         List<String> attempts = new ArrayList<>();
         AuDeskBridgeManager.setTransportForTest(new AuDeskBridgeManager.Transport() {
             public ComputerDetails.AddressTuple discoverLan(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
@@ -246,52 +257,123 @@ public class AuDeskBridgeManagerTest {
                 attempts.add("ICE");
                 return null;
             }
-            public ApolloIceRoute connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+            public RelayAttempt connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
                 attempts.add(ipv6 ? "IPv6" : "IPv4");
-                if (ipv6 || failIpv4.get()) return null;
+                if (ipv6) {
+                    return relayPathFails.get() ? RelayAttempt.PATH_FAILED :
+                            ApolloIceRoute.classifyRelayConnectFailure(new IOException("AuDesk relay session ended: busy"));
+                }
                 try {
-                    return ApolloIceRoute.createForTest(new FakePeer(), ApolloIceRoute.LABEL_RELAY_IPV4);
+                    return new RelayAttempt(ApolloIceRoute.createForTest(new FakePeer(), ApolloIceRoute.LABEL_RELAY_IPV4), false);
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
             }
         }, 30_000L);
-        try (Lease first = AuDeskBridgeManager.acquire(testProfile, null, Priority.INTERACTIVE, false, null)) {
+        assertEquals("audesk.example.com:3479", hostnameFallback.getRelayTarget(false));
+        try (Lease first = AuDeskBridgeManager.acquire(hostnameFallback, null, Priority.INTERACTIVE, false, null)) {
             assertNotNull(first);
         }
         assertEquals(List.of("LAN", "IPv6", "IPv4"), attempts);
         assertEquals(List.of(ApolloRouteSelector.RouteStep.P2P, ApolloRouteSelector.RouteStep.DIRECT,
                         ApolloRouteSelector.RouteStep.RELAY_IPV4),
-                ApolloRouteSelector.configuredSteps(testProfile, ApolloRouteSelector.RouteMode.AUTO, true));
+                ApolloRouteSelector.configuredSteps(hostnameFallback, ApolloRouteSelector.RouteMode.AUTO, true));
         assertEquals(List.of(ApolloRouteSelector.RouteStep.RELAY_IPV6),
-                ApolloRouteSelector.configuredSteps(testProfile, ApolloRouteSelector.RouteMode.RELAY_IPV6, false));
+                ApolloRouteSelector.configuredSteps(hostnameFallback, ApolloRouteSelector.RouteMode.RELAY_IPV6, false));
 
         ShadowSystemClock.advanceBy(Duration.ofMillis(59_999));
         attempts.clear();
         // Polling already did LAN discovery; only the remote leg remains.
-        try (Lease poll = AuDeskBridgeManager.acquireRemote(testProfile, null, Priority.BACKGROUND, false, null)) {
+        try (Lease poll = AuDeskBridgeManager.acquireRemote(hostnameFallback, null, Priority.BACKGROUND, false, null)) {
             assertNotNull(poll);
         }
         assertEquals(List.of("IPv4"), attempts);
         ShadowSystemClock.advanceBy(Duration.ofMillis(1));
-        assertTrue(AuDeskBridgeManager.shouldTryRelayIpv6(testProfile));
-        AuDeskBridgeManager.connectRelayIpv6(testProfile, null, null);
-        assertFalse(AuDeskBridgeManager.shouldTryRelayIpv6(testProfile));
+        assertTrue(AuDeskBridgeManager.shouldTryRelayIpv6(hostnameFallback));
+        AuDeskBridgeManager.connectRelayIpv6(hostnameFallback, null, null);
+        assertFalse(AuDeskBridgeManager.shouldTryRelayIpv6(hostnameFallback));
         AuDeskBridgeManager.invalidateAllOnlineCache();
-        assertTrue(AuDeskBridgeManager.shouldTryRelayIpv6(testProfile));
+        assertTrue(AuDeskBridgeManager.shouldTryRelayIpv6(hostnameFallback));
 
+        // A busy signaling attempt produces UNAVAILABLE and leaves IPv6 in the stream plan.
+        relayPathFails.set(false);
         attempts.clear();
-        failIpv4.set(true);
-        assertNull(AuDeskBridgeManager.acquire(testProfile, null, Priority.INTERACTIVE, false, null));
-        assertEquals(List.of("LAN", "IPv6", "IPv4"), attempts);
-        attempts.clear();
-        failIpv4.set(false);
-        Profile iceOnly = testProfile.withEndpoints(3478, 3479, "", "");
-        try (Lease lease = AuDeskBridgeManager.acquire(iceOnly, null, Priority.INTERACTIVE, false, null)) {
-            assertNotNull(lease);
+        try (Lease afterBusy = AuDeskBridgeManager.acquire(hostnameFallback, null, Priority.INTERACTIVE, false, null)) {
+            assertNotNull(afterBusy);
         }
-        // Existing profiles may still use the signaling hostname as the final relay target.
-        assertEquals(List.of("LAN", "ICE", "IPv4"), attempts);
+        assertEquals(List.of("LAN", "IPv6", "IPv4"), attempts);
+        assertTrue(ApolloRouteSelector.configuredSteps(hostnameFallback, ApolloRouteSelector.RouteMode.AUTO, true)
+                .contains(ApolloRouteSelector.RouteStep.RELAY_IPV6));
+    }
+
+    @Test
+    public void fastControlUsesHostnameRelayAndSkipsOnlyTheFailedLanAddress() {
+        List<String> attempts = new ArrayList<>();
+        ComputerDetails.AddressTuple discovered = new ComputerDetails.AddressTuple("192.0.2.1", 47989);
+        AuDeskBridgeManager.setTransportForTest(new AuDeskBridgeManager.Transport() {
+            public ComputerDetails.AddressTuple discoverLan(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                attempts.add("LAN");
+                return discovered;
+            }
+            public ApolloIceRoute connectIce(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                attempts.add("ICE");
+                return null;
+            }
+            public RelayAttempt connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                attempts.add(p.getRelayTarget(ipv6));
+                try {
+                    return new RelayAttempt(ApolloIceRoute.createForTest(new FakePeer(), ApolloIceRoute.LABEL_RELAY_IPV4), false);
+                } catch (Exception e) {
+                    throw new AssertionError(e);
+                }
+            }
+        }, 30_000L);
+        Profile hostnameOnly = testProfile.withEndpoints(3478, 3479, "", "");
+        try (Lease lease = AuDeskBridgeManager.acquire(hostnameOnly, null, Priority.INTERACTIVE, false, null,
+                new ComputerDetails.AddressTuple(discovered.address, discovered.port))) {
+            assertNotNull(lease);
+            assertTrue(lease.isBridged());
+        }
+        assertEquals(List.of("LAN", "audesk.example.com:3479"), attempts);
+        attempts.clear();
+        try (Lease lease = AuDeskBridgeManager.acquire(hostnameOnly, null, Priority.INTERACTIVE, false, null,
+                new ComputerDetails.AddressTuple(discovered.address, discovered.port + 1))) {
+            assertNotNull(lease);
+            assertEquals(discovered, lease.address);
+            assertFalse(lease.isBridged());
+        }
+        assertEquals(List.of("LAN"), attempts);
+    }
+
+    @Test
+    public void quitAppUsesLanThenRelayWithoutTryingIce() throws Exception {
+        Profile hostnameOnly = testProfile.withEndpoints(3478, 3479, "", "");
+        ApolloRouteStore.saveProfile(context, hostnameOnly);
+        List<String> attempts = new ArrayList<>();
+        AuDeskBridgeManager.setTransportForTest(new AuDeskBridgeManager.Transport() {
+            public ComputerDetails.AddressTuple discoverLan(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                attempts.add("LAN");
+                return null;
+            }
+            public ApolloIceRoute connectIce(Profile p, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                attempts.add("ICE");
+                return null;
+            }
+            public RelayAttempt connectRelay(Profile p, boolean ipv6, LimelightCryptoProvider c, ApolloRouteSelector.CancelHandle ch) {
+                attempts.add(p.getRelayTarget(ipv6));
+                return RelayAttempt.UNAVAILABLE;
+            }
+        }, 30_000L);
+        ComputerDetails computer = new ComputerDetails();
+        computer.uuid = hostnameOnly.apolloUuid;
+        computer.name = hostnameOnly.hostName;
+        CountDownLatch complete = new CountDownLatch(1);
+        try (var controller = Robolectric.buildActivity(Activity.class).setup()) {
+            ServerHelper.doQuit(controller.get(), computer, new NvApp("Test app"),
+                    mock(ComputerManagerBinder.class), complete::countDown);
+            assertTrue(complete.await(5, TimeUnit.SECONDS));
+        }
+        assertEquals(List.of("LAN", "audesk.example.com:3479"), attempts);
     }
 
     @Test

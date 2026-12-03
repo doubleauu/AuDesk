@@ -27,6 +27,7 @@ var (
 type HealthResponse struct {
 	Status    string `json:"status"`
 	Version   string `json:"version"`
+	Revision  string `json:"revision"`
 	STUNPort  int    `json:"stun_port"`
 	RelayPort int    `json:"relay_port"`
 }

@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,6 +20,22 @@ import (
 	"audesk/server/store"
 	"audesk/server/stun"
 )
+
+var buildRev string // Set via -ldflags when the build context omits VCS metadata.
+
+func resolveRevision(linked string, info *debug.BuildInfo) string {
+	if linked != "" {
+		return linked
+	}
+	if info != nil {
+		for _, setting := range info.Settings {
+			if setting.Key == "vcs.revision" && setting.Value != "" {
+				return setting.Value
+			}
+		}
+	}
+	return "dev"
+}
 
 func envOr(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
@@ -142,8 +159,11 @@ func main() {
 		advRelay = *publicRelayPort
 	}
 
+	buildInfo, _ := debug.ReadBuildInfo()
+	revision := resolveRevision(buildRev, buildInfo)
 	handler := api.NewServer(api.Config{
 		PublicURL:         *publicURL,
+		Revision:          revision,
 		STUNPort:          advSTUN,
 		RelayPort:         advRelay,
 		RelayIPv4:         cleanV4,
@@ -163,7 +183,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("AuDesk server v%s HTTP API listening on %s (adv stun=%d relay=%d)", protocol.Version, *httpAddr, advSTUN, advRelay)
+		log.Printf("AuDesk server v%s revision=%s HTTP API listening on %s (adv stun=%d relay=%d)", protocol.Version, revision, *httpAddr, advSTUN, advRelay)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}

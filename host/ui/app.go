@@ -137,7 +137,7 @@ func (a *App) GetDashboard() DashboardState {
 			Agent: core.AgentStatus{
 				Config: pubCfg,
 			},
-			Apollo:        syswin.DetectApolloStatus(),
+			Apollo:        syswin.DetectApolloStatus(false),
 			LANInterfaces: ifNames,
 			PipeName:      a.pipeName,
 		},

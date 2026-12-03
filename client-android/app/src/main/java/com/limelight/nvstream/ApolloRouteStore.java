@@ -115,10 +115,7 @@ public final class ApolloRouteStore {
         }
 
         public boolean hasRelay(boolean ipv6) {
-            if (ipv6) return !relayIpv6.isEmpty();
-            if (!relayIpv4.isEmpty()) return true;
-            HttpUrl url = HttpUrl.parse(serverUrl);
-            return url != null && !url.host().isEmpty();
+            return getRelayTarget(ipv6) != null;
         }
 
         public String getRelayTarget(boolean ipv6) {

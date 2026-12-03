@@ -747,7 +747,7 @@ func (a *Agent) acceptRelay(ctx context.Context, cfg HostConfig, pending *protoc
 		}
 		lastErr = err
 		if !errors.Is(err, transport.ErrRelayBindFailed) {
-			// After bind, both address families share the same relay session.
+			// A post-bind failure closes the shared ticket across both address families.
 			break
 		}
 	}

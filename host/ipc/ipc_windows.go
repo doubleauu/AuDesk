@@ -155,9 +155,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 			names = append(names, c.Name)
 		}
 	}
+	status := s.agent.Snapshot()
 	writeJSON(w, http.StatusOK, StatusPayload{
-		Agent:         s.agent.Snapshot(),
-		Apollo:        syswin.DetectApolloStatus(),
+		Agent:         status,
+		Apollo:        syswin.DetectApolloStatus(status.SandboxMode),
 		LANInterfaces: names,
 		PipeName:      s.pipeName,
 	})
@@ -174,7 +175,7 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(req.ApolloCertSHA256) == "" {
-		if fp, err := syswin.ReadApolloCertFingerprint(""); err == nil {
+		if fp, err := syswin.ReadApolloCertFingerprint("", s.agent.Snapshot().SandboxMode); err == nil {
 			req.ApolloCertSHA256 = fp
 		}
 	}

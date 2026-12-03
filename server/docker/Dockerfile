@@ -11,9 +11,12 @@ COPY protocol ./protocol
 COPY transport ./transport
 COPY server ./server
 
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/audesk-server ./server/cmd/audesk-server
+ARG AUDESK_GIT_REV=dev
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.buildRev=${AUDESK_GIT_REV}" -o /out/audesk-server ./server/cmd/audesk-server
 
 FROM alpine:3.21
+ARG AUDESK_GIT_REV=dev
+LABEL org.opencontainers.image.revision=$AUDESK_GIT_REV
 RUN apk add --no-cache ca-certificates tzdata && \
     addgroup -g 10001 audesk && \
     adduser -D -H -u 10001 -G audesk audesk && \

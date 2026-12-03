@@ -21,6 +21,7 @@ import (
 
 type Config struct {
 	PublicURL         string
+	Revision          string
 	STUNPort          int
 	RelayPort         int
 	RelayIPv4         string
@@ -104,6 +105,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, protocol.HealthResponse{
 		Status:    "ok",
 		Version:   protocol.Version,
+		Revision:  s.cfg.Revision,
 		STUNPort:  s.cfg.STUNPort,
 		RelayPort: s.cfg.RelayPort,
 	})

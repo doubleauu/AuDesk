@@ -9,6 +9,7 @@ import com.limelight.nvstream.http.LimelightCryptoProvider;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.Proxy;
 import java.nio.charset.StandardCharsets;
@@ -170,17 +171,38 @@ public final class ApolloIceRoute implements AutoCloseable {
                                                 boolean preferIpv6,
                                                 LimelightCryptoProvider identity,
                                                 ApolloRouteSelector.CancelHandle cancelHandle) {
-        if (profile == null || ApolloRouteSelector.isCancelledOrInterrupted(cancelHandle)) return null;
+        return attemptRelayV2(profile, preferIpv6, identity, cancelHandle).bridge;
+    }
+
+    static final class RelayAttempt {
+        static final RelayAttempt UNAVAILABLE = new RelayAttempt(null, false);
+        static final RelayAttempt PATH_FAILED = new RelayAttempt(null, true);
+
+        final ApolloIceRoute bridge;
+        final boolean pathFailed;
+
+        RelayAttempt(ApolloIceRoute bridge, boolean pathFailed) {
+            this.bridge = bridge;
+            this.pathFailed = pathFailed;
+        }
+    }
+
+    static RelayAttempt attemptRelayV2(ApolloRouteStore.Profile profile,
+                                      boolean preferIpv6,
+                                      LimelightCryptoProvider identity,
+                                      ApolloRouteSelector.CancelHandle cancelHandle) {
+        if (profile == null || ApolloRouteSelector.isCancelledOrInterrupted(cancelHandle)) return RelayAttempt.UNAVAILABLE;
         String fallbackTarget = profile.getRelayTarget(preferIpv6);
-        if (fallbackTarget == null || fallbackTarget.isEmpty()) return null;
+        if (fallbackTarget == null) return RelayAttempt.UNAVAILABLE;
 
         HttpUrl sessionsUrl = HttpUrl.parse(profile.serverUrl + "/api/v2/hosts/" + profile.hostId + "/sessions");
-        if (sessionsUrl == null || !sessionsUrl.isHttps()) return null;
+        if (sessionsUrl == null || !sessionsUrl.isHttps()) return RelayAttempt.UNAVAILABLE;
 
         ApolloIceRoute bridge = null;
         ConnectionPool signalingPool = new ConnectionPool();
         Runnable unregister = () -> {};
         boolean ready = false;
+        RelayAttempt failed = RelayAttempt.UNAVAILABLE;
         String routeLabel = preferIpv6 ? LABEL_RELAY_IPV6 : LABEL_RELAY_IPV4;
         try {
             Class<?> bindings = Class.forName(MOBILE_CLASS);
@@ -240,13 +262,19 @@ public final class ApolloIceRoute implements AutoCloseable {
             ApolloRouteSelector.checkCancelled(cancelHandle);
             Method connectMethod = peerClass.getMethod(
                     "connect", String.class, String.class, String.class, String.class, long.class);
-            String path = (String) connectMethod.invoke(
-                    bridge.peer, relayTarget, relaySessionId, relayToken, hostFingerprint, 6000L);
+            String path;
+            try {
+                path = (String) connectMethod.invoke(
+                        bridge.peer, relayTarget, relaySessionId, relayToken, hostFingerprint, 6000L);
+            } catch (InvocationTargetException nativeFailure) {
+                failed = classifyRelayConnectFailure(nativeFailure.getCause());
+                throw nativeFailure;
+            }
             ApolloRouteSelector.checkCancelled(cancelHandle);
             LimeLog.info("AuDesk UDP Relay v2 established: " + path);
             ready = true;
         } catch (ClassNotFoundException | NoSuchMethodException unavailable) {
-            return null;
+            return RelayAttempt.UNAVAILABLE;
         } catch (Exception | LinkageError failure) {
             if (!ApolloRouteSelector.isCancelledOrInterrupted(cancelHandle)) {
                 Throwable cause = failure.getCause();
@@ -256,12 +284,27 @@ public final class ApolloIceRoute implements AutoCloseable {
         } finally {
             signalingPool.evictAll();
             unregister.run();
-            if (!ready || ApolloRouteSelector.isCancelledOrInterrupted(cancelHandle)) {
+            boolean cancelled = ApolloRouteSelector.isCancelledOrInterrupted(cancelHandle);
+            if (!ready || cancelled) {
                 if (bridge != null) bridge.close();
                 ready = false;
             }
+            if (cancelled) failed = RelayAttempt.UNAVAILABLE;
         }
-        return ready ? bridge : null;
+        return ready ? new RelayAttempt(bridge, false) : failed;
+    }
+
+    static RelayAttempt classifyRelayConnectFailure(Throwable cause) {
+        // gomobile exposes Go errors as messages. These prefixes identify the
+        // native relay path and exclude local listener setup and signaling.
+        String message = cause == null ? null : cause.getMessage();
+        if (message != null && !message.endsWith("context canceled") && (message.startsWith("relay bind failed:") ||
+                (message.startsWith("authenticated QUIC handshake:") &&
+                        !message.contains("peer QUIC certificate")) ||
+                message.equals("UDP datagram echo probe did not return"))) {
+            return RelayAttempt.PATH_FAILED;
+        }
+        return RelayAttempt.UNAVAILABLE;
     }
 
     /** Legacy v1 build-time ICE signaling fallback (only used if BuildConfig URL is set). */

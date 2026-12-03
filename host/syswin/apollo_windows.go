@@ -39,11 +39,12 @@ const (
 )
 
 var (
-	ErrStreamActive        = errors.New("an Apollo streaming session is currently active")
-	ErrStreamStateUnknown  = errors.New("cannot determine Apollo stream activity safely")
+	ErrStreamActive       = errors.New("an Apollo streaming session is currently active")
+	ErrStreamStateUnknown = errors.New("cannot determine Apollo stream activity safely")
 
 	modIphlpapi             = windows.NewLazySystemDLL("iphlpapi.dll")
 	procGetExtendedUdpTable = modIphlpapi.NewProc("GetExtendedUdpTable")
+	procGetExtendedTCPTable = modIphlpapi.NewProc("GetExtendedTcpTable")
 )
 
 type ApolloStatus struct {
@@ -69,11 +70,11 @@ func IsElevated() bool {
 	return windows.GetCurrentProcessToken().IsElevated()
 }
 
-func DetectApolloStatus() ApolloStatus {
+func DetectApolloStatus(allowLoopbackFallback bool) ApolloStatus {
 	dir := ApolloInstallDir()
 	_, exeErr := os.Stat(filepath.Join(dir, "sunshine.exe"))
 	state, ports, _ := ProbeStreamActivity()
-	certFP, _ := ReadApolloCertFingerprint(dir)
+	certFP, _ := ReadApolloCertFingerprint(dir, allowLoopbackFallback)
 
 	return ApolloStatus{
 		Installed:      exeErr == nil,
@@ -89,37 +90,13 @@ func DetectApolloStatus() ApolloStatus {
 }
 
 func QueryServiceState(serviceName string) string {
-	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	status, err := queryServiceProcess(serviceName)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return "missing"
+	}
 	if err != nil {
 		return "unknown"
 	}
-	defer windows.CloseServiceHandle(scm)
-
-	namePtr, err := windows.UTF16PtrFromString(serviceName)
-	if err != nil {
-		return "unknown"
-	}
-	svc, err := windows.OpenService(scm, namePtr, windows.SERVICE_QUERY_STATUS)
-	if err != nil {
-		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
-			return "missing"
-		}
-		return "unknown"
-	}
-	defer windows.CloseServiceHandle(svc)
-
-	var status windows.SERVICE_STATUS_PROCESS
-	var needed uint32
-	if err := windows.QueryServiceStatusEx(
-		svc,
-		windows.SC_STATUS_PROCESS_INFO,
-		(*byte)(unsafe.Pointer(&status)),
-		uint32(unsafe.Sizeof(status)),
-		&needed,
-	); err != nil {
-		return "unknown"
-	}
-
 	switch status.CurrentState {
 	case windows.SERVICE_RUNNING:
 		return "running"
@@ -134,6 +111,35 @@ func QueryServiceState(serviceName string) string {
 	default:
 		return "unknown"
 	}
+}
+
+func queryServiceProcess(serviceName string) (windows.SERVICE_STATUS_PROCESS, error) {
+	var status windows.SERVICE_STATUS_PROCESS
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return status, err
+	}
+	defer windows.CloseServiceHandle(scm)
+
+	namePtr, err := windows.UTF16PtrFromString(serviceName)
+	if err != nil {
+		return status, err
+	}
+	svc, err := windows.OpenService(scm, namePtr, windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return status, err
+	}
+	defer windows.CloseServiceHandle(svc)
+
+	var needed uint32
+	err = windows.QueryServiceStatusEx(
+		svc,
+		windows.SC_STATUS_PROCESS_INFO,
+		(*byte)(unsafe.Pointer(&status)),
+		uint32(unsafe.Sizeof(status)),
+		&needed,
+	)
+	return status, err
 }
 
 // ProbeStreamActivity returns a tri-state result (StreamActive / StreamIdle / StreamUnknown)
@@ -206,15 +212,20 @@ func ActiveStreamUDPPorts() ([]uint16, error) {
 	return ports, err
 }
 
-func ReadApolloCertFingerprint(installDir string) (string, error) {
+func ReadApolloCertFingerprint(installDir string, allowLoopbackFallback bool) (string, error) {
 	if installDir == "" {
 		installDir = ApolloInstallDir()
 	}
+	return readApolloCertFingerprint(installDir, allowLoopbackFallback, os.ReadFile, verifiedLoopbackApolloCert)
+}
+
+func readApolloCertFingerprint(installDir string, allowLoopbackFallback bool,
+	readFile func(string) ([]byte, error), probe func() (string, error)) (string, error) {
 	candidates := []string{
 		filepath.Join(installDir, "config", "credentials", "cacert.pem"),
 		filepath.Join(installDir, "config", "sunshine_cert.pem"),
 	}
-	if rawConf, err := os.ReadFile(filepath.Join(installDir, "config", "sunshine.conf")); err == nil {
+	if rawConf, err := readFile(filepath.Join(installDir, "config", "sunshine.conf")); err == nil {
 		for _, line := range strings.Split(string(rawConf), "\n") {
 			line = strings.TrimSpace(line)
 			if strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
@@ -236,7 +247,7 @@ func ReadApolloCertFingerprint(installDir string) (string, error) {
 
 	sawPermissionErr := false
 	for _, path := range candidates {
-		raw, err := os.ReadFile(path)
+		raw, err := readFile(path)
 		if err != nil {
 			if errors.Is(err, os.ErrPermission) {
 				sawPermissionErr = true
@@ -254,15 +265,80 @@ func ReadApolloCertFingerprint(installDir string) (string, error) {
 		sum := sha256.Sum256(cert.Raw)
 		return hex.EncodeToString(sum[:]), nil
 	}
-	// In non-elevated sandbox mode, Apollo's credentials\cacert.pem may be ACL-locked
-	// to SYSTEM/Administrators. Only when we observed a real permission error AND
-	// ApolloService is confirmed running, read the same public leaf cert via loopback TLS.
-	if sawPermissionErr && QueryServiceState(ApolloServiceName) == "running" {
-		if fp, err := probeLoopbackApolloCert("127.0.0.1:47984"); err == nil {
-			return fp, nil
-		}
+	if allowLoopbackFallback && sawPermissionErr {
+		return probe()
 	}
 	return "", errors.New("Apollo public certificate not found")
+}
+
+func verifiedLoopbackApolloCert() (string, error) {
+	owner, err := apolloLoopbackListenerPID()
+	if err != nil {
+		return "", err
+	}
+	fingerprint, err := probeLoopbackApolloCert("127.0.0.1:47984")
+	if err != nil {
+		return "", err
+	}
+	if current, err := apolloLoopbackListenerPID(); err != nil || current != owner {
+		return "", errors.New("Apollo loopback listener changed during certificate probe")
+	}
+	return fingerprint, nil
+}
+
+func apolloLoopbackListenerPID() (uint32, error) {
+	status, err := queryServiceProcess(ApolloServiceName)
+	if err != nil {
+		return 0, fmt.Errorf("query Apollo service process: %w", err)
+	}
+	if status.CurrentState != windows.SERVICE_RUNNING || status.ProcessId == 0 {
+		return 0, errors.New("ApolloService has no running process")
+	}
+	const tcpTableOwnerPIDListener = 3
+	size := uint32(0)
+	var table []byte
+	for range 4 {
+		result, _, _ := procGetExtendedTCPTable.Call(
+			uintptr(unsafe.Pointer(unsafe.SliceData(table))), uintptr(unsafe.Pointer(&size)),
+			0, windows.AF_INET, tcpTableOwnerPIDListener, 0,
+		)
+		switch result {
+		case 0:
+			if uint64(size) > uint64(len(table)) {
+				return 0, errors.New("GetExtendedTcpTable returned invalid size")
+			}
+			return status.ProcessId, verifyApolloLoopbackListener(table[:size], status.ProcessId)
+		case uintptr(windows.ERROR_INSUFFICIENT_BUFFER):
+			table = make([]byte, size)
+		default:
+			return 0, fmt.Errorf("GetExtendedTcpTable: %w", syscall.Errno(result))
+		}
+	}
+	return 0, errors.New("TCP listener table changed during lookup")
+}
+
+func verifyApolloLoopbackListener(table []byte, servicePID uint32) error {
+	const rowSize = 24 // MIB_TCPROW_OWNER_PID
+	if len(table) < 4 || uint64(binary.LittleEndian.Uint32(table[:4])) > uint64((len(table)-4)/rowSize) {
+		return errors.New("GetExtendedTcpTable returned a truncated table")
+	}
+	found := false
+	for i := range int(binary.LittleEndian.Uint32(table[:4])) {
+		row := table[4+i*rowSize:][:rowSize]
+		address := [4]byte(row[4:8])
+		if binary.BigEndian.Uint16(row[8:10]) != 47984 ||
+			(address != [4]byte{127, 0, 0, 1} && address != [4]byte{}) {
+			continue
+		}
+		if servicePID == 0 || binary.LittleEndian.Uint32(row[20:24]) != servicePID {
+			return errors.New("Apollo loopback listener is not owned by ApolloService")
+		}
+		found = true
+	}
+	if !found {
+		return errors.New("Apollo loopback listener was not found")
+	}
+	return nil
 }
 
 func probeLoopbackApolloCert(addr string) (string, error) {

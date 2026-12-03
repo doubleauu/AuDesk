@@ -140,6 +140,7 @@ func TestEndToEndEnrollPairLanRelayAndRevoke(t *testing.T) {
 
 	srv := NewServer(Config{
 		PublicURL:        "https://audesk.example.com",
+		Revision:         "test-revision",
 		STUNPort:         stunSrv.Addr4().Port,
 		RelayPort:        relSrv.Addr4().Port,
 		RelayIPv4:        "127.0.0.1",
@@ -153,7 +154,9 @@ func TestEndToEndEnrollPairLanRelayAndRevoke(t *testing.T) {
 
 	// 1. Health check.
 	var health protocol.HealthResponse
-	if code := doHostJSON(t, httpSrv.URL, "GET", "/healthz", "", nil, &health); code != http.StatusOK || health.Status != "ok" {
+	if code := doHostJSON(t, httpSrv.URL, "GET", "/healthz", "", nil, &health); code != http.StatusOK ||
+		health.Status != "ok" || health.Version != protocol.Version || health.Revision != "test-revision" ||
+		health.STUNPort != stunSrv.Addr4().Port || health.RelayPort != relSrv.Addr4().Port {
 		t.Fatalf("healthz failed: code=%d %+v", code, health)
 	}
 

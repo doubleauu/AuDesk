@@ -1,6 +1,7 @@
 # AuDesk（中英文对照 / Bilingual Documentation）
 
-**AuDesk** 是一套基于 Apollo 串流构建的自托管、免 WireGuard 远程控制套件，三个核心端与共享协议/传输层统一维护在同一仓库中。  
+**AuDesk** 是一套基于 Apollo 串流构建的自托管、免 WireGuard 远程控制套件，三个核心端与共享协议/传输层统一维护在同一仓库中。
+
 **AuDesk** is a self-hosted, WireGuard-free remote control suite built on top of Apollo streaming. All three projects and the shared protocol/transport layers live in this monorepo.
 
 ---
@@ -8,8 +9,8 @@
 ## 核心模块 / Architecture & Modules
 
 1. **`server/` (`audesk-server`)**
-   - **中文**：单一非特权 Go Docker 容器（UID `10001`、`cap_drop: ALL`、`no-new-privileges`），集成多宿主机注册与凭据轮换、一次性二维码配对（`audesk://pair?v=2`）、局域网路由发布/发现、ICE 信令、RFC 5389 STUN（`UDP 3478`）以及单端口双栈加密 QUIC UDP 中继（`UDP 3479`，线协议 `audesk-relay-v2`）。
-   - **English**: Single unprivileged Go Docker container (UID `10001`, `cap_drop: ALL`, `no-new-privileges`) combining multi-host enrollment & credential rotation, one-time QR pairing (`audesk://pair?v=2`), LAN route publication/discovery, ICE signaling, RFC 5389 STUN (`UDP 3478`), and a single-port dual-stack encrypted-QUIC UDP relay (`UDP 3479`, wire protocol `audesk-relay-v2`).
+   - **中文**：单一非特权 Go Docker 容器（UID `10001`、`cap_drop: ALL`、`no-new-privileges`），集成多宿主机注册与凭据轮换、一次性二维码配对（`audesk://pair?v=2`）、局域网路由发布/发现、ICE 信令、RFC 5389 STUN（`UDP 3478`）以及单端口双栈 UDP 中继（`UDP 3479`，线协议 `audesk-relay-v2`）。
+   - **English**: Single unprivileged Go Docker container (UID `10001`, `cap_drop: ALL`, `no-new-privileges`) combining multi-host enrollment & credential rotation, one-time QR pairing (`audesk://pair?v=2`), LAN route publication/discovery, ICE signaling, RFC 5389 STUN (`UDP 3478`), and a single-port dual-stack UDP relay (`UDP 3479`, wire protocol `audesk-relay-v2`).
 
 2. **`host/` (`AuDesk Host`)**
    - **中文**：Windows 被控端套件：
@@ -24,12 +25,19 @@
      - `host/installer`: Unified PowerShell install/uninstall scripts (`Install-AuDeskHost.ps1` / `Uninstall-AuDeskHost.ps1`) and Inno Setup script (`AudeskHost.iss`) with zero-mutation preflight checks.
 
 3. **`client-android/` (`Artemis AU` 通用 APK / Generic APK)**
-   - **中文**：Android 主控端，使用 `-PgenericBuild=true` 构建，**编译期零私密地址/指纹/中继 IP**；支持多宿主机运行时存储（`ApolloRouteStore`）、独占式 6 端口本地环回桥协调器（`AuDeskBridgeManager`）、内置相机扫码与 `audesk://pair?v=2` 深链绑定（连网前人工确认 + 证书指纹钉扎），并通过加密 QUIC-over-UDP-Relay 彻底替代 WireGuard。
-   - **English**: Android controlling client built with `-PgenericBuild=true` (**zero compile-time private URLs, host fingerprints, or relay IPs**), featuring runtime multi-host storage (`ApolloRouteStore`), an exclusive 6-port loopback bridge coordinator (`AuDeskBridgeManager`), in-app camera QR scanning & `audesk://pair?v=2` deep-link binding (pre-network confirmation + certificate pinning), and encrypted QUIC-over-UDP-Relay fallback replacing WireGuard.
+   - **中文**：Android 主控端，使用 `-PgenericBuild=true` 构建，**编译期零私密地址/指纹/中继 IP**。支持多宿主机运行时存储（`ApolloRouteStore`）、独占式 6 端口本地环回桥协调器（`AuDeskBridgeManager`）、内置相机扫码与 `audesk://pair?v=2` 深链绑定（连网前人工确认及证书指纹钉扎）。
+   - **English**: Android controlling client built with `-PgenericBuild=true` (**zero compile-time private URLs, host fingerprints, or relay IPs**), featuring runtime multi-host storage (`ApolloRouteStore`), an exclusive 6-port loopback bridge coordinator (`AuDeskBridgeManager`), in-app camera QR scanning and `audesk://pair?v=2` deep-link binding (pre-network confirmation and certificate pinning).
 
 4. **`protocol/` & `transport/`**
-   - **中文**：共享 Go v2 协议、ICE + UDP 中继 QUIC 传输层（`audesk-relay-v2`，严格仅转发 Apollo 所需的 6 个串流/配对端口，强制阻断 `47990` 管理后台端口）以及 Android ARM64 `gomobile` 绑定（`transport/mobile` -> `audesk-transport-0.2.0-arm64.aar`）。
-   - **English**: Shared Go v2 protocol, ICE + UDP Relay QUIC transport (`audesk-relay-v2`, strictly forwarding only Apollo's 6 streaming/pairing ports while blocking management port `47990`), and Android ARM64 `gomobile` bindings (`transport/mobile` -> `audesk-transport-0.2.0-arm64.aar`).
+   - **中文**：共享 Go v2 协议、ICE 与 UDP 中继传输层，以及 Android ARM64 `gomobile` 绑定（`transport/mobile` → `audesk-transport-0.2.0-arm64.aar`）。桥接仅转发 Apollo 所需的六个端口。
+   - **English**: Shared Go v2 protocol, ICE and UDP relay transport, and Android ARM64 `gomobile` bindings (`transport/mobile` → `audesk-transport-0.2.0-arm64.aar`). The bridge forwards only Apollo's six required ports.
+
+## 媒体与路由 / Media and Routing
+
+- **中文**：双方协商 `audesk-bridge-v2` 后，TCP 继续使用 QUIC 流，UDP 媒体经 Direct AEAD 旁路传输，使用 ChaCha20-Poly1305、私有 `0x0D` 分流标记及 2048 包抗重放窗口。与 v1 端点协商时，UDP 媒体通过 QUIC DATAGRAM 转发。详见[协议说明](docs/PROTOCOL.md#direct-udp-media-bridge-v2)。
+- **English**: When both endpoints negotiate `audesk-bridge-v2`, TCP uses QUIC streams and UDP media takes the Direct AEAD bypass with ChaCha20-Poly1305, a private `0x0D` demultiplexing marker, and a 2048-packet replay window. With a v1 peer, UDP media uses QUIC DATAGRAM. See the [protocol documentation](docs/PROTOCOL.md#direct-udp-media-bridge-v2).
+- **中文**：中继接到新 NAT 地址发来的数据时，可用 `ADRN` 提示端点快速发送经过认证的重绑定请求。Android 控制面操作（添加、在线轮询、配对、解除配对、应用列表和退出应用）优先走已验证 LAN，再走 Relay。自动串流依次尝试 ICE、LAN、IPv6 Relay 和 IPv4 Relay。
+- **English**: The relay can send an `ADRN` hint when data arrives from a new NAT address so the endpoint can quickly send an authenticated rebind. Android control-plane operations (add, online polling, pair, unpair, app list, and quit) prefer verified LAN, then Relay. Automatic streaming tries ICE, LAN, IPv6 Relay, then IPv4 Relay.
 
 ---
 
@@ -39,7 +47,7 @@
 | --- | --- | --- | --- |
 | `443` → `127.0.0.1:8080` | TCP (HTTPS) | 控制面反代入口（注册、配对、ICE 信令、吊销） | HTTPS control plane behind reverse proxy (enrollment, pairing, ICE signaling, revocation) |
 | `3478` | UDP | RFC 5389 STUN 公网地址探测 | RFC 5389 STUN NAT traversal |
-| `3479` | UDP | 双栈 IPv4/IPv6 加密 QUIC UDP 中继（`audesk-relay-v2`） | Dual-stack IPv4/IPv6 encrypted-QUIC UDP relay (`audesk-relay-v2`) |
+| `3479` | UDP | 双栈 IPv4/IPv6 中继，转发 QUIC 和 Direct AEAD（`audesk-relay-v2`） | Dual-stack IPv4/IPv6 relay for QUIC and Direct AEAD (`audesk-relay-v2`) |
 | `49017` | UDP (LAN) | 宿主机原生局域网发现探测端口 | Host native LAN discovery probe/response port |
 | `47984, 47989, 48010` / `47998–48000` | TCP / UDP (Tunnel) | 隧道白名单转发的 6 个 Apollo 端口；**`47990` 管理端口强制阻断** | Strictly allowlisted 6 Apollo ports over tunnel; **management port `47990` is always blocked** |
 
@@ -54,6 +62,9 @@ cd server/docker
 cp .env.example .env
 # 编辑 .env，填写外网域名（AUDESK_PUBLIC_URL）及可选公网中继 IP
 # Edit .env with your external HTTPS domain (AUDESK_PUBLIC_URL) and optional public relay IPs
+
+# 将当前提交写入 OCI 标签、启动日志和 /healthz / Stamp the current revision in the OCI label, startup log, and /healthz
+export AUDESK_GIT_REV="$(git rev-parse HEAD)"
 
 # 模式 A：复用已有 Nginx / OpenResty HTTPS 反向代理（默认仅监听 127.0.0.1:8080）
 # Mode A: Behind an existing Nginx / OpenResty HTTPS reverse proxy (binds 127.0.0.1:8080 by default)
@@ -119,8 +130,8 @@ gomobile bind -target=android/arm64 -androidapi 24 -javapkg com.limelight.ice -o
 .\client-android\scripts\build-generic-apk.ps1
 ```
 
-- **中文**：脚本会自动运行 Android 全量单元测试、强制启用 `-PgenericBuild=true`（若注入任何 `apolloRoute*` 私密属性将直接中断构建）、验证 `testOnly=false` 与签名、校验 `libgojni.so` 中的 `audesk-relay-v2` 标记与 DEX 符号，并输出签名通用安装包（如 `dist/Artemis-AU-20.2.6.7-generic-arm64.apk`）。只需安装一次，即可通过扫码或 `audesk://pair?v=2` 链接动态绑定任意多台 Windows 宿主机。
-- **English**: The script runs the full Android unit test suite, enforces `-PgenericBuild=true` (failing the build if any private `apolloRoute*` property is injected), verifies `testOnly=false`, APK signature, `audesk-relay-v2` inside `libgojni.so`, and DEX descriptors, then outputs a signed generic ARM64 APK (e.g., `dist/Artemis-AU-20.2.6.7-generic-arm64.apk`). Install once and bind any number of Windows hosts via QR code or `audesk://pair?v=2` deep link.
+- **中文**：脚本会自动运行 Android 全量单元测试、强制启用 `-PgenericBuild=true`（若注入任何 `apolloRoute*` 私密属性将直接中断构建）、验证 `testOnly=false` 与签名、校验 `libgojni.so` 中的 `audesk-relay-v2` 标记与 DEX 符号，并输出签名通用安装包（如 `dist/Artemis-AU-20.2.6.10-generic-arm64.apk`）。只需安装一次，即可通过扫码或 `audesk://pair?v=2` 链接动态绑定任意多台 Windows 宿主机。
+- **English**: The script runs the full Android unit test suite, enforces `-PgenericBuild=true` (failing the build if any private `apolloRoute*` property is injected), verifies `testOnly=false`, APK signature, `audesk-relay-v2` inside `libgojni.so`, and DEX descriptors, then outputs a signed generic ARM64 APK (e.g., `dist/Artemis-AU-20.2.6.10-generic-arm64.apk`). Install once and bind any number of Windows hosts via QR code or `audesk://pair?v=2` deep link.
 
 ---
 
