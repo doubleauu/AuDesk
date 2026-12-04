@@ -103,8 +103,18 @@ try {
     $remoteTag = Invoke-ReleaseCommand git ls-remote --exit-code "git@github.com:$Repository.git" "refs/tags/$Tag^{}"
     if (($remoteTag -split '\s+')[0] -ne $target) { throw 'The remote annotated tag does not match HEAD.' }
     $assets = @($names + 'SHA256SUMS.txt' | ForEach-Object { Join-Path $OutputDirectory $_ })
-    $release = & gh release view $Tag --repo $Repository --json isDraft 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    $savedErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $release = @(& gh release view $Tag --repo $Repository --json isDraft 2>&1)
+        $viewExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $savedErrorAction
+    }
+    if ($viewExit -ne 0) {
+        if (($release -join [Environment]::NewLine) -notmatch '\brelease not found\b') {
+            throw 'GitHub could not confirm whether the release exists.'
+        }
         Invoke-ReleaseCommand gh release create $Tag --repo $Repository --verify-tag --draft --title "AuDesk $Tag" --notes-file $NotesFile
     } elseif (!(($release | ConvertFrom-Json).isDraft)) {
         throw 'This tag already has a published release.'
