@@ -13,6 +13,7 @@
 #define OfficialApolloVersion "v0.4.6"
 #define OfficialApolloFileName "Apollo-0.4.6.exe"
 #define OfficialApolloUrl "https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe"
+#define OfficialApolloCnbUrl "https://cnb.cool/doubleauu/AuDesk/-/releases/download/deps-v1/Apollo-0.4.6.exe"
 #define OfficialApolloSha256 "42b2aefaacb3474511517a56b96ee9f0517f30ac38b5dd2fda9fd5b478f5021a"
 
 [Setup]
@@ -75,6 +76,7 @@ const
   OfficialApolloVersion  = '{#OfficialApolloVersion}';
   OfficialApolloFileName = '{#OfficialApolloFileName}';
   OfficialApolloUrl      = '{#OfficialApolloUrl}';
+  OfficialApolloCnbUrl   = '{#OfficialApolloCnbUrl}';
   OfficialApolloSha256   = '{#OfficialApolloSha256}';
 
 var
@@ -231,8 +233,8 @@ begin
     wpSelectTasks,
     'Apollo Download Source / Apollo 安装源设置',
     'Optional mirror URL or local installer for official Apollo ' + OfficialApolloVersion + ' / 可选自定义镜像或本地安装包',
-    'Leave both fields blank to download official Apollo ' + OfficialApolloVersion + ' from GitHub (SHA-256 verified).' + #13#10 +
-    '两项均留空将直接从 GitHub 官方源下载并强制校验 SHA-256。'
+    'Leave both fields blank to download official Apollo ' + OfficialApolloVersion + ' (GitHub with CNB China mirror fallback, SHA-256 verified).' + #13#10 +
+    '两项均留空将优先从官方源下载，失败时自动回退至 CNB 中国大陆镜像（强制校验官方 SHA-256）。'
   );
   ApolloSourcePage.Add('Custom HTTPS mirror URL (optional) / 自定义 HTTPS 镜像地址（可选）：', False);
   ApolloSourcePage.Add('Local ' + OfficialApolloFileName + ' path (optional) / 本地安装包路径（离线兜底，可选）：', False);
@@ -277,7 +279,10 @@ end;
 
 function PrepareApolloBeforeInstall: Boolean;
 var
-  MirrorUrl, LocalPath, DownloadUrl, DownloadedPath, ActualSha, ErrText: String;
+  MirrorUrl, LocalPath, DownloadedPath, ActualSha, ErrText, MirrorMode: String;
+  CandidateUrls: array of String;
+  I: Integer;
+  DownloadOk: Boolean;
 begin
   Result := True;
   ApolloPreparedAttempted := True;
@@ -314,6 +319,7 @@ begin
         Exit;
       end;
       Result := False;
+      ApolloPreparedAttempted := False;
       Exit;
     end;
 
@@ -340,6 +346,7 @@ begin
         Exit;
       end;
       Result := False;
+      ApolloPreparedAttempted := False;
       Exit;
     end;
 
@@ -348,7 +355,6 @@ begin
     Exit;
   end;
 
-  DownloadUrl := OfficialApolloUrl;
   if MirrorUrl <> '' then
   begin
     if not IsValidHttpsUrl(MirrorUrl) then
@@ -361,57 +367,95 @@ begin
         ApolloWarningMsg := ErrText;
         Exit;
       end;
-      MsgBox('自定义镜像地址必须是有效的 https:// 地址，请返回修改或留空使用官方源。', mbError, MB_OK);
+      MsgBox('自定义镜像地址必须是有效的 https:// 地址，请返回修改或留空使用默认双源下载。', mbError, MB_OK);
       Result := False;
+      ApolloPreparedAttempted := False;
       Exit;
     end;
-    DownloadUrl := MirrorUrl;
+    SetArrayLength(CandidateUrls, 1);
+    CandidateUrls[0] := MirrorUrl;
+  end
+  else
+  begin
+    MirrorMode := Lowercase(Trim(ExpandConstant('{param:APOLLOMIRROR|auto}')));
+    if MirrorMode = 'cnb' then
+    begin
+      SetArrayLength(CandidateUrls, 2);
+      CandidateUrls[0] := OfficialApolloCnbUrl;
+      CandidateUrls[1] := OfficialApolloUrl;
+    end
+    else if MirrorMode = 'github' then
+    begin
+      SetArrayLength(CandidateUrls, 1);
+      CandidateUrls[0] := OfficialApolloUrl;
+    end
+    else
+    begin
+      SetArrayLength(CandidateUrls, 2);
+      CandidateUrls[0] := OfficialApolloUrl;
+      CandidateUrls[1] := OfficialApolloCnbUrl;
+    end;
   end;
 
   DownloadedPath := ExpandConstant('{tmp}\') + OfficialApolloFileName;
-  DeleteFile(DownloadedPath);
+  DownloadOk := False;
+  ErrText := '';
 
-  ApolloDownloadPage.Clear;
-  ApolloDownloadPage.Add(DownloadUrl, OfficialApolloFileName, OfficialApolloSha256);
   ApolloDownloadPage.Show;
   try
-    try
-      ApolloDownloadPage.Download;
-      if not VerifyApolloSha256(DownloadedPath, ActualSha) then
-        RaiseException('Downloaded Apollo installer SHA-256 mismatch.');
-      PreparedApolloInstaller := DownloadedPath;
-      Log('Downloaded and SHA-256 verified official Apollo installer from ' + DownloadUrl);
-    except
+    for I := 0 to GetArrayLength(CandidateUrls) - 1 do
+    begin
       DeleteFile(DownloadedPath);
-      ErrText := GetExceptionMessage;
-      Log('Apollo download/verification failed: ' + ErrText);
-      if WizardSilent then
-      begin
-        ApolloInstallSkipped := True;
-        ApolloWarningMsg := 'Official Apollo download failed (' + ErrText + '); continued with AuDesk Host installation.';
-        Result := True;
-      end
-      else
-      begin
-        if MsgBox(
-          '官方 Apollo ' + OfficialApolloVersion + ' 在线下载或 SHA-256 校验失败：' + #13#10 + ErrText + #13#10#13#10 +
-          '点击“是”跳过 Apollo 并继续安装 AuDesk Host（稍后可手动安装官方 Apollo）；' + #13#10 +
-          '点击“否”返回调整自定义镜像地址或选择本地安装包。',
-          mbConfirmation, MB_YESNO
-        ) = IDYES then
-        begin
-          ApolloInstallSkipped := True;
-          ApolloWarningMsg := '已跳过官方 Apollo 下载失败并完成 AuDesk Host 安装，稍后请手动安装官方 Apollo。';
-          Result := True;
-        end
-        else
-        begin
-          Result := False;
-        end;
+      ApolloDownloadPage.Clear;
+      ApolloDownloadPage.Add(CandidateUrls[I], OfficialApolloFileName, OfficialApolloSha256);
+      try
+        Log('Attempting official Apollo download from: ' + CandidateUrls[I]);
+        ApolloDownloadPage.Download;
+        if not VerifyApolloSha256(DownloadedPath, ActualSha) then
+          RaiseException('Downloaded Apollo installer SHA-256 mismatch.');
+        PreparedApolloInstaller := DownloadedPath;
+        DownloadOk := True;
+        Log('Downloaded and SHA-256 verified official Apollo installer from ' + CandidateUrls[I]);
+        Break;
+      except
+        DeleteFile(DownloadedPath);
+        if ErrText <> '' then
+          ErrText := ErrText + #13#10;
+        ErrText := ErrText + CandidateUrls[I] + ' -> ' + GetExceptionMessage;
+        Log('Apollo download/verification failed for ' + CandidateUrls[I] + ': ' + GetExceptionMessage);
       end;
     end;
   finally
     ApolloDownloadPage.Hide;
+  end;
+
+  if not DownloadOk then
+  begin
+    if WizardSilent then
+    begin
+      ApolloInstallSkipped := True;
+      ApolloWarningMsg := 'Official Apollo download failed (' + ErrText + '); continued with AuDesk Host installation.';
+      Result := True;
+    end
+    else
+    begin
+      if MsgBox(
+        '官方 Apollo ' + OfficialApolloVersion + ' 在线下载或 SHA-256 校验失败（已尝试所有内置下载源）：' + #13#10 + ErrText + #13#10#13#10 +
+        '点击“是”跳过 Apollo 并继续安装 AuDesk Host（稍后可手动安装官方 Apollo）；' + #13#10 +
+        '点击“否”返回调整自定义镜像地址或选择本地安装包。',
+        mbConfirmation, MB_YESNO
+      ) = IDYES then
+      begin
+        ApolloInstallSkipped := True;
+        ApolloWarningMsg := '已跳过官方 Apollo 下载失败并完成 AuDesk Host 安装，稍后请手动安装官方 Apollo。';
+        Result := True;
+      end
+      else
+      begin
+        Result := False;
+        ApolloPreparedAttempted := False;
+      end;
+    end;
   end;
 end;
 

@@ -48,6 +48,14 @@
 
 两项均未配置时，CI 会生成带 `-unsigned.apk` 后缀的未签名包；仅配置其中一项时会中止构建以防误发布。
 
+### CNB 中国大陆镜像自动同步
+
+仓库配置了 [.github/workflows/sync-cnb.yml](../.github/workflows/sync-cnb.yml) 与 [scripts/sync-cnb-release.py](../scripts/sync-cnb-release.py)。在仓库 Actions Secrets 中配置 `CNB_TOKEN`（拥有 `repo-code:rw`、`repo-contents:rw` 权限）后：
+
+- 推送 `main` 分支或 `v*` 标签会自动同步代码到 `https://cnb.cool/doubleauu/AuDesk`；
+- GitHub Release 发布或编辑时会自动将三端发布包与 `SHA256SUMS.txt` 同步至 CNB 对应 Release；
+- 第三方固定依赖（`gost_3.3.3_linux_amd64.tar.gz` 与 `Apollo-0.4.6.exe`）托管在 CNB `deps-v1` 预发布标签中，VPS 脚本与 Windows 安装器均内置官方 SHA-256 强制校验。
+
 ## 下载校验
 
 - **Linux**：`sha256sum -c SHA256SUMS.txt`

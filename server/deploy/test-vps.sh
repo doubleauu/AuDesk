@@ -6,15 +6,22 @@ source ./uninstall-vps.sh
 
 "${PYTHON:-python3}" -B network_test.py
 
-parse_args --https caddy --public-url 'https://[2001:db8::1]:8443' --https-port 8443 --ip-https --version v0.2.0 --release-repo doubleauu/AuDesk
-[[ $https == caddy && $public_url == 'https://[2001:db8::1]:8443' && $https_port == 8443 && $ip_https == 1 && $release_version == v0.2.0 && $version_explicit == 1 && $release_repo == doubleauu/AuDesk ]]
+parse_args --https caddy --public-url 'https://[2001:db8::1]:8443' --https-port 8443 --ip-https --mirror cnb --version v0.2.0 --release-repo doubleauu/AuDesk --cnb-repo doubleauu/AuDesk
+[[ $https == caddy && $public_url == 'https://[2001:db8::1]:8443' && $https_port == 8443 && $ip_https == 1 && $mirror == cnb && $release_version == v0.2.0 && $version_explicit == 1 && $release_repo == doubleauu/AuDesk && $cnb_repo == doubleauu/AuDesk ]]
 if (parse_args --https-port --ip-https) 2>/dev/null; then die 'Accepted a missing flag value'; fi
 if (parse_args --unknown) 2>/dev/null; then die 'Accepted an unknown flag'; fi
 
-[[ $(release_download_base doubleauu/AuDesk latest) == 'https://github.com/doubleauu/AuDesk/releases/latest/download' ]]
-[[ $(release_download_base doubleauu/AuDesk v0.2.0) == 'https://github.com/doubleauu/AuDesk/releases/download/v0.2.0' ]]
-if (release_download_base 'invalid/repo/extra' latest) 2>/dev/null; then die 'Accepted invalid release repo'; fi
-if (release_download_base doubleauu/AuDesk '0.2.0') 2>/dev/null; then die 'Accepted invalid release version'; fi
+[[ $(mirror_source_order auto) == 'github cnb' ]]
+[[ $(mirror_source_order cnb) == 'cnb github' ]]
+[[ $(mirror_source_order github) == 'github' ]]
+if (mirror_source_order invalid) 2>/dev/null; then die 'Accepted invalid mirror policy'; fi
+
+[[ $(release_download_base github doubleauu/AuDesk latest) == 'https://github.com/doubleauu/AuDesk/releases/latest/download' ]]
+[[ $(release_download_base github doubleauu/AuDesk v0.2.0) == 'https://github.com/doubleauu/AuDesk/releases/download/v0.2.0' ]]
+[[ $(release_download_base cnb doubleauu/AuDesk latest) == 'https://cnb.cool/doubleauu/AuDesk/-/releases/latest/download' ]]
+[[ $(release_download_base cnb doubleauu/AuDesk v0.2.0) == 'https://cnb.cool/doubleauu/AuDesk/-/releases/download/v0.2.0' ]]
+if (release_download_base github 'invalid/repo/extra' latest) 2>/dev/null; then die 'Accepted invalid release repo'; fi
+if (release_download_base cnb doubleauu/AuDesk '0.2.0') 2>/dev/null; then die 'Accepted invalid release version'; fi
 
 # Verify embedded network validator matches network.py and works when piped without sibling files.
 "${PYTHON:-python3}" -c '
@@ -74,12 +81,49 @@ trap 'rm -rf -- "$tmp"' EXIT
   }
   dl_dir="$tmp/dl"
   mkdir -p "$dl_dir"
-  downloaded=$(download_release_server doubleauu/AuDesk latest "$dl_dir" '')
+  downloaded=$(download_release_server doubleauu/AuDesk latest "$dl_dir" '' github doubleauu/AuDesk)
   [[ $downloaded == "$dl_dir/audesk-server-linux-amd64" ]]
   cmp -s "$payload" "$downloaded"
-  if (download_release_server doubleauu/AuDesk latest "$dl_dir" 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff') 2>/dev/null; then
+  if (download_release_server doubleauu/AuDesk latest "$dl_dir" 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff' github doubleauu/AuDesk) 2>/dev/null; then
     die 'Accepted mismatched release SHA-256'
   fi
+
+  # Verify automatic fallback from unreachable GitHub to CNB mirror for both server and pinned GOST archive.
+  gost_payload="$tmp/sample-gost.tar.gz"
+  printf 'fake-gost-archive\n' > "$gost_payload"
+  gost_good_sha=$(sha256sum < "$gost_payload")
+  gost_good_sha=${gost_good_sha%% *}
+  curl() {
+    local out='' url=''
+    while (($#)); do
+      if [[ $1 == -o ]]; then out=$2; shift 2; else url=$1; shift; fi
+    done
+    case "$url" in
+      https://cnb.cool/doubleauu/AuDesk/-/releases/latest/download/SHA256SUMS.txt) cp "$tmp/manifest.txt" "$out" ;;
+      https://cnb.cool/doubleauu/AuDesk/-/releases/latest/download/audesk-server-linux-amd64) cp "$payload" "$out" ;;
+      https://cnb.cool/doubleauu/AuDesk/-/releases/download/deps-v1/gost_3.3.3_linux_amd64.tar.gz) cp "$gost_payload" "$out" ;;
+      *) return 28 ;;
+    esac
+  }
+  downloaded_cnb=$(download_release_server doubleauu/AuDesk latest "$dl_dir" '' auto doubleauu/AuDesk)
+  cmp -s "$payload" "$downloaded_cnb"
+  downloaded_gost=$(download_gost_archive 3.3.3 amd64 "$gost_good_sha" "$dl_dir" auto doubleauu/AuDesk)
+  cmp -s "$gost_payload" "$downloaded_gost"
+
+  # Tampered CNB mirror for GOST must be rejected and fall back to verified GitHub official archive.
+  curl() {
+    local out='' url=''
+    while (($#)); do
+      if [[ $1 == -o ]]; then out=$2; shift 2; else url=$1; shift; fi
+    done
+    case "$url" in
+      https://cnb.cool/doubleauu/AuDesk/-/releases/download/deps-v1/gost_3.3.3_linux_amd64.tar.gz) printf 'tampered' > "$out" ;;
+      https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_amd64.tar.gz) cp "$gost_payload" "$out" ;;
+      *) return 22 ;;
+    esac
+  }
+  recovered_gost=$(download_gost_archive 3.3.3 amd64 "$gost_good_sha" "$dl_dir" cnb doubleauu/AuDesk)
+  cmp -s "$gost_payload" "$recovered_gost"
 )
 
 (

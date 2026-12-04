@@ -22,7 +22,11 @@ Supported systems: **Debian 11 / 12 / 13** and **Ubuntu 20.04 / 22.04 / 24.04** 
 **Option A: Automatic IP HTTPS without a domain (zero flags)**
 
 ```bash
+# Default (GitHub with automatic CNB China mirror fallback)
 curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy/deploy-vps.sh | sudo bash
+
+# Mainland China direct mirror (CNB, no proxy required)
+curl -fsSL https://cnb.cool/doubleauu/AuDesk/-/git/raw/main/server/deploy/deploy-vps.sh | sudo bash -s -- --mirror cnb
 ```
 
 **Option B: With your own domain name (DNS pointed to the VPS)**
@@ -63,6 +67,7 @@ sudo cat /var/lib/audesk/enroll-token.txt
 
 Append flags after `sudo bash -s --`:
 
+- `--mirror auto|cnb|github` — release and GOST download source policy (default `auto`, falling back to CNB automatically; use `cnb` for mainland China VPSes)
 - `--https-port 8443` — use a custom HTTPS port for the control plane
 - `--wg-port 3479` — change the WireGuard UDP listen port
 - `--ipv4 none` or `--ipv6 none` — disable an address family (use `--bind-ipv6 <addr>` if the local interface IPv6 differs from the advertised address)
@@ -83,9 +88,9 @@ Add `-s -- --purge` to remove keys and enrollment state as well.
 
 ### 2. Install the Windows Host
 
-1. Download and run **`AuDesk-Host-Setup.exe`** from [GitHub Releases](https://github.com/doubleauu/AuDesk/releases/latest) (bundles the host service, Apollo hooks, tray console, and signed official WireGuard binaries).
+1. Download and run **`AuDesk-Host-Setup.exe`** from [GitHub Releases](https://github.com/doubleauu/AuDesk/releases/latest) or the [CNB China Mirror](https://cnb.cool/doubleauu/AuDesk/-/releases) (bundles the host service, Apollo hooks, tray console, and signed official WireGuard binaries).
 2. **Automatic [Apollo](https://github.com/ClassicOldSong/Apollo) handling**:
-   - On a **fresh PC without Apollo**, the wizard defaults to downloading and installing official Apollo v0.4.6 with strict SHA-256 verification (supports a custom HTTPS mirror or an offline local `Apollo-0.4.6.exe` placed beside the installer; if offline, you can skip Apollo and still finish installing AuDesk Host).
+   - On a **fresh PC without Apollo**, the wizard defaults to downloading and installing official Apollo v0.4.6 with strict pinned SHA-256 verification (GitHub primary with automatic CNB China mirror fallback; also supports a custom HTTPS mirror or an offline local `Apollo-0.4.6.exe` placed beside the installer; if offline, you can skip Apollo and still finish installing AuDesk Host).
    - On a PC where **Apollo is already installed**, the wizard skips Apollo automatically without touching your existing Apollo setup.
 3. Open the AuDesk tray console, enter your **VPS HTTPS URL**, **enrollment token**, and a **host name**, then save (the Apollo certificate fingerprint is detected automatically).
 4. Wait until the WireGuard card shows a recent handshake (you can switch between Auto, IPv4, and IPv6 endpoints anytime), then generate a **pairing QR code**.
@@ -94,7 +99,7 @@ Add `-s -- --purge` to remove keys and enrollment state as well.
 
 ### 3. Install the Android Client
 
-1. Download and install the latest **`Artemis-AU-*-generic-arm64.apk`** from [GitHub Releases](https://github.com/doubleauu/AuDesk/releases/latest).
+1. Download and install the latest **`Artemis-AU-*-generic-arm64.apk`** from [GitHub Releases](https://github.com/doubleauu/AuDesk/releases/latest) or the [CNB China Mirror](https://cnb.cool/doubleauu/AuDesk/-/releases).
 2. Scan the QR code from the Windows tray console (or paste the `audesk://pair?v=2...` invite link), then finish the one-time Apollo PIN pairing.
 3. Choose your preferred route mode anytime in the app: **Auto**, **LAN Only**, **IPv6 Relay**, or **IPv4 Relay**.
 

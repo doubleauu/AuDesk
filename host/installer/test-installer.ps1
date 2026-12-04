@@ -46,6 +46,7 @@ foreach ($pair in @(
     @{ Define = 'OfficialApolloVersion';  Value = $Script:OfficialApolloVersion },
     @{ Define = 'OfficialApolloFileName'; Value = $Script:OfficialApolloFileName },
     @{ Define = 'OfficialApolloUrl';      Value = $Script:OfficialApolloUrl },
+    @{ Define = 'OfficialApolloCnbUrl';   Value = $Script:OfficialApolloCnbUrl },
     @{ Define = 'OfficialApolloSha256';   Value = $Script:OfficialApolloSha256 }
 )) {
     $escaped = [regex]::Escape($pair.Value)
@@ -206,6 +207,47 @@ try {
             -InstallerRunner { throw 'Must never execute on download failure.' }
     }
     Assert-True (@(Get-ChildItem -LiteralPath $netTemp -ErrorAction SilentlyContinue).Count -eq 0) 'Failed network download must not leave partial files.'
+
+    # Primary unreachable -> automatic fallback to verified mirror succeeds
+    $fbApolloDir = Join-Path $tempRoot 'fallback-apollo-1'
+    $fbTemp = Join-Path $tempRoot 'fb-temp-1'
+    $res3f = Invoke-ApolloInstallation `
+        -ApolloDir $fbApolloDir `
+        -DownloadUrl "http://127.0.0.1:$deadPort/Apollo-0.4.6.exe" `
+        -FallbackDownloadUrl "${prefix}good/Apollo-0.4.6.exe" `
+        -ExpectedSha256 $goodSha `
+        -TempDir $fbTemp `
+        -TimeoutSec 3 `
+        -AllowLoopbackHttpForTest `
+        -ServiceProbe { $false } `
+        -UninstallKeyProbe { $false } `
+        -InstallerRunner {
+            param($ExePath, $Flag)
+            New-Item -ItemType Directory -Force -Path $fbApolloDir | Out-Null
+            Set-Content -LiteralPath (Join-Path $fbApolloDir 'sunshine.exe') -Value 'mock' -Encoding Ascii
+            return 0
+        }
+    Assert-True ($res3f.Status -eq 'Installed' -and $res3f.Installed) 'Fallback download must succeed when primary is unreachable.'
+
+    # Primary tampered -> rejected & automatic fallback to verified mirror succeeds
+    $fbApolloDir2 = Join-Path $tempRoot 'fallback-apollo-2'
+    $fbTemp2 = Join-Path $tempRoot 'fb-temp-2'
+    $res3g = Invoke-ApolloInstallation `
+        -ApolloDir $fbApolloDir2 `
+        -DownloadUrl "${prefix}bad/Apollo-0.4.6.exe" `
+        -FallbackDownloadUrl "${prefix}good/Apollo-0.4.6.exe" `
+        -ExpectedSha256 $goodSha `
+        -TempDir $fbTemp2 `
+        -AllowLoopbackHttpForTest `
+        -ServiceProbe { $false } `
+        -UninstallKeyProbe { $false } `
+        -InstallerRunner {
+            param($ExePath, $Flag)
+            New-Item -ItemType Directory -Force -Path $fbApolloDir2 | Out-Null
+            Set-Content -LiteralPath (Join-Path $fbApolloDir2 'sunshine.exe') -Value 'mock' -Encoding Ascii
+            return 0
+        }
+    Assert-True ($res3g.Status -eq 'Installed' -and $res3g.Installed) 'Tampered primary must be rejected and fall back to verified mirror.'
 
     # Local explicit installer fallback (offline)
     $localApolloDir = Join-Path $tempRoot 'local-apollo'

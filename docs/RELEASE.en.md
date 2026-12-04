@@ -48,6 +48,14 @@ Configure both secrets under **Settings → Secrets and variables → Actions** 
 
 When both secrets are unset, CI emits an `-unsigned.apk` artifact. Setting only one secret fails the Android job to prevent misconfiguration.
 
+### Automatic CNB China Mirror Sync
+
+[.github/workflows/sync-cnb.yml](../.github/workflows/sync-cnb.yml) and [scripts/sync-cnb-release.py](../scripts/sync-cnb-release.py) mirror code and releases to `https://cnb.cool/doubleauu/AuDesk` whenever the `CNB_TOKEN` Actions secret (`repo-code:rw`, `repo-contents:rw`) is configured:
+
+- Pushes to `main` and `v*` tags mirror automatically to CNB;
+- Published or edited GitHub Releases mirror all release assets and `SHA256SUMS.txt` to CNB;
+- Pinned third-party dependencies (`gost_3.3.3_linux_amd64.tar.gz` and `Apollo-0.4.6.exe`) are mirrored under CNB tag `deps-v1` and always verified against hardcoded official SHA-256 digests.
+
 ## Verifying Downloads
 
 - **Linux**: `sha256sum -c SHA256SUMS.txt`

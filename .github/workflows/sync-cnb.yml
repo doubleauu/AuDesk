@@ -1,0 +1,103 @@
+name: Sync mirror to CNB
+
+on:
+  push:
+    branches: ['main']
+    tags: ['v*']
+  release:
+    types: ['published', 'edited']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional release tag (e.g. v0.2.0) to sync assets to CNB
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-cnb
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      CNB_REPO: doubleauu/AuDesk
+    steps:
+      - name: Check CNB mirror secret
+        id: guard
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          if [[ -z "$CNB_TOKEN" ]]; then
+            echo '::notice::CNB_TOKEN secret is not configured; skipping CNB mirror sync.'
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.guard.outputs.enabled == 'true'
+        with:
+          fetch-depth: 0
+
+      - name: Push main branch and v* tags to CNB
+        if: steps.guard.outputs.enabled == 'true'
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          set -euo pipefail
+          basic=$(printf 'cnb:%s' "$CNB_TOKEN" | base64 -w 0)
+          echo "::add-mask::$basic"
+          git -c "http.https://cnb.cool/.extraheader=Authorization: Basic $basic" \
+            push "https://cnb.cool/${CNB_REPO}.git" "refs/remotes/origin/main:refs/heads/main"
+          mapfile -t tags < <(git tag -l 'v*')
+          if ((${#tags[@]})); then
+            git -c "http.https://cnb.cool/.extraheader=Authorization: Basic $basic" \
+              push "https://cnb.cool/${CNB_REPO}.git" "${tags[@]/#/refs/tags/}"
+          fi
+
+      - name: Sync GitHub Release assets to CNB
+        if: >
+          steps.guard.outputs.enabled == 'true' &&
+          (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          gh release view "$RELEASE_TAG" --json name,body,isPrerelease,isDraft > "$tmp/release.json"
+          if [[ $(jq -r .isDraft "$tmp/release.json") == true ]]; then
+            echo 'Release is still a draft; skipping CNB release asset sync.'
+            exit 0
+          fi
+          title=$(jq -r '.name // ""' "$tmp/release.json")
+          jq -r '.body // ""' "$tmp/release.json" > "$tmp/body.md"
+          is_pre=$(jq -r .isPrerelease "$tmp/release.json")
+
+          mkdir -p "$tmp/assets"
+          gh release download "$RELEASE_TAG" --dir "$tmp/assets"
+          shopt -s nullglob
+          files=("$tmp/assets"/*)
+          if ((${#files[@]} == 0)); then
+            echo 'No release assets found to sync.'
+            exit 0
+          fi
+          args=(
+            --repo "$CNB_REPO"
+            --tag "$RELEASE_TAG"
+            --title "${title:-AuDesk $RELEASE_TAG}"
+            --body-file "$tmp/body.md"
+          )
+          if [[ $is_pre == true ]]; then
+            args+=(--prerelease --make-latest false)
+          else
+            args+=(--make-latest true)
+          fi
+          python3 scripts/sync-cnb-release.py "${args[@]}" "${files[@]}"

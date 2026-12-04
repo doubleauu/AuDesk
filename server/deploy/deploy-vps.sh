@@ -3,6 +3,7 @@ usage() {
   cat <<'EOF'
 Usage: deploy-vps.sh [options]
        curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy/deploy-vps.sh | sudo bash
+       curl -fsSL https://cnb.cool/doubleauu/AuDesk/-/git/raw/main/server/deploy/deploy-vps.sh | sudo bash -s -- --mirror cnb
        curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy/deploy-vps.sh | sudo bash -s -- --domain remote.example.com
 
   --https caddy|proxy        HTTPS mode (default: caddy)
@@ -10,8 +11,10 @@ Usage: deploy-vps.sh [options]
   --public-url HTTPS_ORIGIN  HTTPS origin with optional port; put IPv6 in brackets
   --ip-https                 Require a Let's Encrypt shortlived public IP certificate
   --https-port PORT          Caddy HTTPS port (default: URL port or 443)
-  --version latest|vX.Y.Z    GitHub Release version to download (default: latest)
+  --mirror auto|cnb|github   Release & GOST download source policy (default: auto)
+  --version latest|vX.Y.Z    Release version to download (default: latest)
   --release-repo OWNER/REPO  GitHub repository for release downloads (default: doubleauu/AuDesk)
+  --cnb-repo OWNER/REPO      CNB mirror repository (default: doubleauu/AuDesk)
   --server FILE              Local Linux audesk-server binary (overrides release download)
   --server-sha256 HASH       SHA-256 for audesk-server (default: SHA256SUMS.txt or FILE.sha256)
   --gost-archive FILE        Local GOST 3.x .tar.gz (requires --gost-sha256)
@@ -31,15 +34,17 @@ parse_args() {
     case "$1" in
       --show-token) show_token=1; shift ;;
       --ip-https) ip_https=1; shift ;;
-      --https|--domain|--public-url|--https-port|--version|--release-repo|--server|--server-sha256|--gost-archive|--gost-sha256|--ipv4|--ipv6|--bind-ipv6|--wg-cidr|--wg-port)
+      --https|--domain|--public-url|--https-port|--mirror|--version|--release-repo|--cnb-repo|--server|--server-sha256|--gost-archive|--gost-sha256|--ipv4|--ipv6|--bind-ipv6|--wg-cidr|--wg-port)
         [[ $# -ge 2 && $2 != --* ]] || die "Missing value for $1"
         case "$1" in
           --https) https=$2 ;;
           --domain) domain=$2 ;;
           --public-url) public_url=$2 ;;
           --https-port) https_port=$2 ;;
+          --mirror) mirror=$2 ;;
           --version) release_version=$2; version_explicit=1 ;;
           --release-repo) release_repo=$2 ;;
+          --cnb-repo) cnb_repo=$2 ;;
           --server) server=$2; server_explicit=1 ;;
           --server-sha256) server_sha=$2 ;;
           --gost-archive) gost_archive=$2 ;;
@@ -106,16 +111,50 @@ verify_sha() {
   [[ ${actual%% *} == "${expected,,}" ]] || die 'SHA-256 mismatch.'
 }
 
+check_sha_quiet() {
+  local file=$1 expected=$2 actual
+  [[ -f $file && $expected =~ ^[a-fA-F0-9]{64}$ ]] || return 1
+  actual=$(sha256sum < "$file")
+  [[ ${actual%% *} == "${expected,,}" ]]
+}
+
+mirror_source_order() {
+  case "$1" in
+    auto) printf 'github cnb\n' ;;
+    cnb) printf 'cnb github\n' ;;
+    github) printf 'github\n' ;;
+    *) die 'Invalid --mirror (expected auto, cnb, or github).' ;;
+  esac
+}
+
 release_download_base() {
-  local repo=$1 version=$2
-  [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die 'Invalid --release-repo (expected OWNER/REPO).'
-  if [[ $version == latest ]]; then
-    printf 'https://github.com/%s/releases/latest/download\n' "$repo"
-  elif [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-    printf 'https://github.com/%s/releases/download/%s\n' "$repo" "$version"
+  local source repo version
+  if (($# == 2)); then
+    source=github repo=$1 version=$2
   else
+    source=$1 repo=$2 version=$3
+  fi
+  [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die 'Invalid repository slug (expected OWNER/REPO).'
+  if [[ $version != latest && ! $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
     die 'Invalid --version (expected latest or vX.Y.Z).'
   fi
+  case "$source" in
+    github)
+      if [[ $version == latest ]]; then
+        printf 'https://github.com/%s/releases/latest/download\n' "$repo"
+      else
+        printf 'https://github.com/%s/releases/download/%s\n' "$repo" "$version"
+      fi
+      ;;
+    cnb)
+      if [[ $version == latest ]]; then
+        printf 'https://cnb.cool/%s/-/releases/latest/download\n' "$repo"
+      else
+        printf 'https://cnb.cool/%s/-/releases/download/%s\n' "$repo" "$version"
+      fi
+      ;;
+    *) die "Unsupported release source: $source" ;;
+  esac
 }
 
 extract_manifest_sha256() {
@@ -150,25 +189,94 @@ resolve_local_sha256() {
 }
 
 download_release_server() {
-  local repo=$1 version=$2 out_dir=$3 explicit_sha=${4:-} base manifest_file binary_file expected_sha
+  local gh_repo=$1 version=$2 out_dir=$3 explicit_sha=${4:-} mirror_mode=${5:-auto} cnb_slug=${6:-$gh_repo}
+  local source repo base manifest_file binary_file expected_sha order
   case "$(uname -m)" in
     x86_64) ;;
     *) die 'Automatic audesk-server downloads are provided for AMD64. For other architectures use --server.' ;;
   esac
-  base=$(release_download_base "$repo" "$version")
+  order=$(mirror_source_order "$mirror_mode")
   binary_file="$out_dir/audesk-server-linux-amd64"
-  expected_sha=$explicit_sha
-  if [[ -z $expected_sha ]]; then
-    manifest_file="$out_dir/SHA256SUMS.txt"
-    curl --proto '=https' -fSL --retry 3 --max-time 60 -o "$manifest_file" "$base/SHA256SUMS.txt" ||
-      die 'Failed to download SHA256SUMS.txt from GitHub Releases.'
-    expected_sha=$(extract_manifest_sha256 "$manifest_file" 'audesk-server-linux-amd64') ||
-      die 'audesk-server-linux-amd64 entry missing from SHA256SUMS.txt.'
+  manifest_file="$out_dir/SHA256SUMS.txt"
+
+  for source in $order; do
+    repo=$gh_repo
+    if [[ $source == cnb ]]; then repo=$cnb_slug; fi
+    base=$(release_download_base "$source" "$repo" "$version")
+    rm -f -- "$binary_file" "$manifest_file"
+    expected_sha=$explicit_sha
+    if [[ -z $expected_sha ]]; then
+      if ! curl --proto '=https' -fSL --connect-timeout 10 --retry 2 --max-time 60 -o "$manifest_file" "$base/SHA256SUMS.txt"; then
+        printf 'Warning: failed to download SHA256SUMS.txt from %s, trying fallback if available.\n' "$source" >&2
+        continue
+      fi
+      if ! expected_sha=$(extract_manifest_sha256 "$manifest_file" 'audesk-server-linux-amd64'); then
+        printf 'Warning: audesk-server-linux-amd64 missing in SHA256SUMS.txt from %s.\n' "$source" >&2
+        continue
+      fi
+    fi
+    if ! curl --proto '=https' -fSL --connect-timeout 10 --retry 2 --max-time 180 -o "$binary_file" "$base/audesk-server-linux-amd64"; then
+      printf 'Warning: failed to download audesk-server-linux-amd64 from %s, trying fallback if available.\n' "$source" >&2
+      rm -f -- "$binary_file"
+      continue
+    fi
+    if check_sha_quiet "$binary_file" "$expected_sha"; then
+      printf '%s\n' "$binary_file"
+      return 0
+    fi
+    printf 'Warning: SHA-256 mismatch for audesk-server-linux-amd64 from %s.\n' "$source" >&2
+    rm -f -- "$binary_file"
+  done
+  die 'Failed to download and verify audesk-server-linux-amd64 from all configured sources.'
+}
+
+download_gost_archive() {
+  local gost_ver=$1 arch=$2 expected_sha=$3 out_dir=$4 mirror_mode=${5:-auto} cnb_slug=${6:-doubleauu/AuDesk}
+  local asset archive source url order
+  asset="gost_${gost_ver}_linux_${arch}.tar.gz"
+  archive="$out_dir/$asset"
+  order=$(mirror_source_order "$mirror_mode")
+
+  for source in $order; do
+    case "$source" in
+      github) url="https://github.com/go-gost/gost/releases/download/v${gost_ver}/${asset}" ;;
+      cnb)
+        [[ $cnb_slug =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die 'Invalid --cnb-repo (expected OWNER/REPO).'
+        url="https://cnb.cool/${cnb_slug}/-/releases/download/deps-v1/${asset}"
+        ;;
+    esac
+    rm -f -- "$archive"
+    if ! curl --proto '=https' -fSL --connect-timeout 10 --retry 2 --max-time 180 -o "$archive" "$url"; then
+      printf 'Warning: failed to download %s from %s, trying fallback if available.\n' "$asset" "$source" >&2
+      rm -f -- "$archive"
+      continue
+    fi
+    if check_sha_quiet "$archive" "$expected_sha"; then
+      printf '%s\n' "$archive"
+      return 0
+    fi
+    printf 'Warning: SHA-256 mismatch for %s from %s.\n' "$asset" "$source" >&2
+    rm -f -- "$archive"
+  done
+  die "Failed to download and verify ${asset} against the pinned official SHA-256."
+}
+
+detect_public_ip() {
+  local family=$1 url ip
+  local -a endpoints=()
+  if [[ $family == 4 ]]; then
+    endpoints=(https://api64.ipify.org https://4.ipw.cn)
+  else
+    endpoints=(https://api64.ipify.org https://6.ipw.cn)
   fi
-  curl --proto '=https' -fSL --retry 3 --max-time 180 -o "$binary_file" "$base/audesk-server-linux-amd64" ||
-    die 'Failed to download audesk-server-linux-amd64 from GitHub Releases.'
-  verify_sha "$binary_file" "$expected_sha"
-  printf '%s\n' "$binary_file"
+  for url in "${endpoints[@]}"; do
+    ip=$(curl "-${family}fsS" --connect-timeout 4 --max-time 6 "$url" 2>/dev/null | tr -d '[:space:]' || true)
+    if [[ -n $ip ]]; then
+      printf '%s\n' "$ip"
+      return 0
+    fi
+  done
+  return 0
 }
 
 validate_network() {
@@ -322,7 +430,7 @@ umask 077
 [[ ${1:-} != -h && ${1:-} != --help ]] || { usage; exit 0; }
 https='' domain='' public_url='' https_port='' ip_https=0 ipv4=auto ipv6=auto bind_ipv6=''
 wg_cidr=10.78.0.1/16 wg_port=51820 gost_archive='' gost_sha='' server='' server_sha='' show_token=0
-server_explicit=0 version_explicit=0 release_version=latest release_repo=doubleauu/AuDesk
+server_explicit=0 version_explicit=0 mirror=auto release_version=latest release_repo=doubleauu/AuDesk cnb_repo=doubleauu/AuDesk
 script_dir=''
 if [[ -n ${BASH_SOURCE[0]:-} && -f ${BASH_SOURCE[0]} ]]; then
   script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -344,6 +452,7 @@ elif [[ -z $https ]]; then
   https=caddy
 fi
 [[ $https == proxy || $https == caddy ]] || { usage >&2; die 'Select an HTTPS mode.'; }
+mirror_source_order "$mirror" >/dev/null
 [[ $wg_port =~ ^[1-9][0-9]{0,4}$ ]] && ((wg_port <= 65535)) || die 'Invalid WireGuard UDP port.'
 [[ $(id -u) == 0 ]] || die 'Run as root.'
 [[ $(uname -s) == Linux && -d /run/systemd/system ]] || die 'A running Linux systemd instance is required.'
@@ -366,7 +475,8 @@ elif ((!version_explicit)) && [[ -n $script_dir && -f "$script_dir/../../dist/au
   fi
   verify_sha "$server" "$server_sha"
 else
-  release_download_base "$release_repo" "$release_version" >/dev/null
+  release_download_base github "$release_repo" "$release_version" >/dev/null
+  release_download_base cnb "$cnb_repo" "$release_version" >/dev/null
   need_server_download=1
 fi
 if [[ -n $gost_archive ]]; then verify_sha "$gost_archive" "$gost_sha"; fi
@@ -390,10 +500,10 @@ ensure_packages() {
 }
 ensure_packages curl ca-certificates python3
 if ((need_server_download)); then
-  server=$(download_release_server "$release_repo" "$release_version" "$tmp" "$server_sha")
+  server=$(download_release_server "$release_repo" "$release_version" "$tmp" "$server_sha" "$mirror" "$cnb_repo")
 fi
-if [[ $ipv4 == auto ]]; then ipv4=$(curl -4fsS --max-time 5 https://api64.ipify.org || true); fi
-if [[ $ipv6 == auto ]]; then ipv6=$(curl -6fsS --max-time 5 https://api64.ipify.org || true); fi
+if [[ $ipv4 == auto ]]; then ipv4=$(detect_public_ip 4); fi
+if [[ $ipv6 == auto ]]; then ipv6=$(detect_public_ip 6); fi
 if [[ $ipv4 == none ]]; then ipv4=''; fi
 if [[ $ipv6 == none ]]; then ipv6=''; fi
 if [[ -z $bind_ipv6 ]]; then bind_ipv6=$ipv6; fi
@@ -423,11 +533,7 @@ if [[ -z $gost_archive ]]; then
     x86_64) arch=amd64; gost_sha=f4c1255dc892a7014c0ad6e5f1c3573108f7bea4403f04f21873406ab58aa666 ;;
     *) die 'Automatic GOST downloads are provided for AMD64. For other architectures use --gost-archive.' ;;
   esac
-  asset="gost_${gost_version}_linux_${arch}.tar.gz"
-  gost_archive="$tmp/$asset"
-  curl --proto '=https' -fSL --retry 3 --max-time 180 -o "$gost_archive" \
-    "https://github.com/go-gost/gost/releases/download/v${gost_version}/$asset"
-  verify_sha "$gost_archive" "$gost_sha"
+  gost_archive=$(download_gost_archive "$gost_version" "$arch" "$gost_sha" "$tmp" "$mirror" "$cnb_repo")
 fi
 tar -xOzf "$gost_archive" gost > "$tmp/gost"
 chmod 0700 "$tmp/gost"

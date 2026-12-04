@@ -22,7 +22,11 @@ AuDesk 是一套面向 [Apollo](https://github.com/ClassicOldSong/Apollo) 串流
 **方式一：无域名纯 IP 自动 HTTPS（最简单，复制即跑）**
 
 ```bash
+# 国际源（GitHub，失败自动回退 CNB 大陆镜像）
 curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy/deploy-vps.sh | sudo bash
+
+# 中国大陆免代理直连（CNB 镜像，优先拉取大陆源）
+curl -fsSL https://cnb.cool/doubleauu/AuDesk/-/git/raw/main/server/deploy/deploy-vps.sh | sudo bash -s -- --mirror cnb
 ```
 
 **方式二：使用自己的域名（需提前解析到 VPS）**
@@ -36,6 +40,8 @@ curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy
 ```bash
 curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy/deploy-vps.sh | sudo bash -s -- --https proxy --public-url https://remote.example.com
 ```
+
+> 使用中国大陆镜像时，可将上述命令中的脚本地址替换为 `https://cnb.cool/doubleauu/AuDesk/-/git/raw/main/server/deploy/deploy-vps.sh` 并追加 `--mirror cnb`。服务端与 GOST 均强制校验 SHA-256，绝不信任未校验文件。
 
 部署完成后，查看用于绑定电脑的首次注册令牌：
 
@@ -63,6 +69,7 @@ sudo cat /var/lib/audesk/enroll-token.txt
 
 可在 `sudo bash -s --` 后追加常用参数：
 
+- `--mirror auto|cnb|github`：下载源策略（默认 `auto`，GitHub 失败自动回退 CNB；中国大陆服务器推荐 `--mirror cnb`）
 - `--https-port 8443`：自定义 HTTPS 控制面端口（非 443 时注册地址和配对链接会自动带上端口）
 - `--wg-port 3479`：自定义 WireGuard 监听端口
 - `--ipv4 none` 或 `--ipv6 none`：关闭对应地址族的中转；如公网 IPv6 与网卡监听地址不同，可指定 `--bind-ipv6 <地址>`
@@ -72,7 +79,11 @@ sudo cat /var/lib/audesk/enroll-token.txt
 如需卸载 VPS 端（默认保留密钥和已注册主机，方便重装恢复）：
 
 ```bash
+# 国际源
 curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy/uninstall-vps.sh | sudo bash
+
+# 中国大陆免代理直连（CNB 镜像）
+curl -fsSL https://cnb.cool/doubleauu/AuDesk/-/git/raw/main/server/deploy/uninstall-vps.sh | sudo bash
 ```
 
 如需一并清除所有密钥与注册数据，在末尾追加 `-s -- --purge`。
@@ -83,9 +94,9 @@ curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy
 
 ### 第二步：安装 Windows 被控端
 
-1. 前往 [Releases](https://github.com/doubleauu/AuDesk/releases/latest) 下载 **`AuDesk-Host-Setup.exe`** 并运行安装（内置宿主服务、Apollo 钩子、托盘控制中心及官方签名 WireGuard）。
+1. 前往 [GitHub Releases](https://github.com/doubleauu/AuDesk/releases/latest) 或 [CNB 中国大陆镜像](https://cnb.cool/doubleauu/AuDesk/-/releases) 下载 **`AuDesk-Host-Setup.exe`** 并运行安装（内置宿主服务、Apollo 钩子、托盘控制中心及官方签名 WireGuard）。
 2. **自动处理 [Apollo](https://github.com/ClassicOldSong/Apollo)**：
-   - 如果电脑**尚未安装 Apollo**，向导会默认勾选「在线下载并安装官方 Apollo v0.4.6」（强制校验 SHA-256；也支持填入自定义 HTTPS 镜像地址，或将官方 `Apollo-0.4.6.exe` 放在安装包同目录离线安装；若网络不可用，可跳过并继续完成 AuDesk 安装）。
+   - 如果电脑**尚未安装 Apollo**，向导会默认勾选「在线下载并安装官方 Apollo v0.4.6」（内置官方 SHA-256 强制校验，默认官方源失败时自动回退至 CNB 大陆镜像；也支持自定义 HTTPS 镜像或将官方 `Apollo-0.4.6.exe` 放在安装包同目录离线安装；若网络不可用，可跳过并继续完成 AuDesk 安装）。
    - 如果电脑**已安装 Apollo**，安装器会自动跳过，绝不覆盖你现有的 Apollo 配置。
 3. 打开托盘控制中心，填入上一步获取的 **VPS HTTPS 地址**、**注册令牌** 与 **主机名** 并保存（系统会自动读取本机 Apollo 证书指纹）。
 4. 等待 WireGuard 状态显示为 **已握手**（可随时在面板中切换自动 / IPv4 / IPv6 端点），然后点击生成 **配对二维码**。
@@ -94,7 +105,7 @@ curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy
 
 ### 第三步：安装 Android 控制端
 
-1. 前往 [Releases](https://github.com/doubleauu/AuDesk/releases/latest) 下载最新的 **`Artemis-AU-*-generic-arm64.apk`** 并安装。
+1. 前往 [GitHub Releases](https://github.com/doubleauu/AuDesk/releases/latest) 或 [CNB 中国大陆镜像](https://cnb.cool/doubleauu/AuDesk/-/releases) 下载最新的 **`Artemis-AU-*-generic-arm64.apk`** 并安装。
 2. 扫描 Windows 托盘生成的二维码（或粘贴 `audesk://pair?v=2...` 配对链接），按提示完成一次 Apollo PIN 配对即可开始连接。
 3. 应用内支持按需切换连接路由：**自动**、**仅局域网**、**IPv6 中转**、**IPv4 中转**。
 

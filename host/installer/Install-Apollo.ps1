@@ -2,10 +2,12 @@
 param(
     [string]$ApolloDir = '',
     [string]$DownloadUrl = '',
+    [string]$FallbackDownloadUrl = '',
     [string]$ExpectedSha256 = '',
     [string]$LocalInstallerPath = '',
     [string]$SearchDir = '',
     [string]$TempDir = '',
+    [switch]$PreferCnbMirror,
     [switch]$DownloadOnly,
     [switch]$AllowLoopbackHttpForTest
 )
@@ -16,6 +18,7 @@ $ErrorActionPreference = 'Stop'
 $Script:OfficialApolloVersion  = 'v0.4.6'
 $Script:OfficialApolloFileName = 'Apollo-0.4.6.exe'
 $Script:OfficialApolloUrl      = 'https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe'
+$Script:OfficialApolloCnbUrl   = 'https://cnb.cool/doubleauu/AuDesk/-/releases/download/deps-v1/Apollo-0.4.6.exe'
 $Script:OfficialApolloSha256   = '42b2aefaacb3474511517a56b96ee9f0517f30ac38b5dd2fda9fd5b478f5021a'
 
 function Get-DefaultApolloDir {
@@ -133,15 +136,16 @@ function Resolve-ApolloInstallerFile {
     [CmdletBinding()]
     param(
         [string]$DownloadUrl = '',
+        [string]$FallbackDownloadUrl = '',
         [string]$ExpectedSha256 = '',
         [string]$LocalInstallerPath = '',
         [string]$SearchDir = '',
         [string]$TempDir = '',
         [int]$TimeoutSec = 180,
+        [switch]$PreferCnbMirror,
         [switch]$AllowLoopbackHttpForTest
     )
 
-    if (-not $DownloadUrl) { $DownloadUrl = $Script:OfficialApolloUrl }
     if (-not $ExpectedSha256) { $ExpectedSha256 = $Script:OfficialApolloSha256 }
 
     if ($LocalInstallerPath -and $LocalInstallerPath.Trim()) {
@@ -168,8 +172,26 @@ function Resolve-ApolloInstallerFile {
         }
     }
 
-    if (-not (Test-SafeApolloDownloadUrl -Url $DownloadUrl -AllowLoopbackHttpForTest:$AllowLoopbackHttpForTest)) {
-        throw "Refusing unsafe Apollo download URL (HTTPS is required): $DownloadUrl"
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($DownloadUrl -and $DownloadUrl.Trim()) {
+        $candidates.Add($DownloadUrl.Trim())
+        if ($FallbackDownloadUrl -and $FallbackDownloadUrl.Trim()) {
+            $candidates.Add($FallbackDownloadUrl.Trim())
+        }
+    } else {
+        if ($PreferCnbMirror) {
+            $candidates.Add($Script:OfficialApolloCnbUrl)
+            $candidates.Add($Script:OfficialApolloUrl)
+        } else {
+            $candidates.Add($Script:OfficialApolloUrl)
+            $candidates.Add($Script:OfficialApolloCnbUrl)
+        }
+    }
+
+    foreach ($candUrl in $candidates) {
+        if (-not (Test-SafeApolloDownloadUrl -Url $candUrl -AllowLoopbackHttpForTest:$AllowLoopbackHttpForTest)) {
+            throw "Refusing unsafe Apollo download URL (HTTPS is required): $candUrl"
+        }
     }
 
     if (-not $TempDir) {
@@ -179,7 +201,7 @@ function Resolve-ApolloInstallerFile {
 
     $partPath = Join-Path $TempDir ($Script:OfficialApolloFileName + '.part')
     $finalPath = Join-Path $TempDir $Script:OfficialApolloFileName
-    Remove-Item -Force -LiteralPath $partPath, $finalPath -ErrorAction SilentlyContinue
+    $errors = New-Object System.Collections.Generic.List[string]
 
     $savedProgress = $ProgressPreference
     try {
@@ -191,31 +213,39 @@ function Resolve-ApolloInstallerFile {
         } catch {
             # Newer .NET runtimes manage TLS negotiation automatically.
         }
-        $iwrParams = @{
-            Uri             = $DownloadUrl
-            OutFile         = $partPath
-            TimeoutSec      = $TimeoutSec
-            MaximumRedirection = 5
-            ErrorAction     = 'Stop'
+        $iwrHasBasic = (Get-Command Invoke-WebRequest).Parameters.ContainsKey('UseBasicParsing')
+
+        foreach ($candUrl in $candidates) {
+            Remove-Item -Force -LiteralPath $partPath, $finalPath -ErrorAction SilentlyContinue
+            try {
+                $iwrParams = @{
+                    Uri                = $candUrl
+                    OutFile            = $partPath
+                    TimeoutSec         = $TimeoutSec
+                    MaximumRedirection = 5
+                    ErrorAction        = 'Stop'
+                }
+                if ($iwrHasBasic) { $iwrParams['UseBasicParsing'] = $true }
+                Invoke-WebRequest @iwrParams
+                $sha = Assert-ApolloFileSha256 -Path $partPath -ExpectedSha256 $ExpectedSha256
+                Move-Item -Force -LiteralPath $partPath -Destination $finalPath
+                $srcKind = if ($candUrl -eq $Script:OfficialApolloCnbUrl) { 'download-cnb' } else { 'download' }
+                return [pscustomobject]@{
+                    Path       = $finalPath
+                    Sha256     = $sha
+                    Source     = $srcKind
+                    Downloaded = $true
+                }
+            } catch {
+                Remove-Item -Force -LiteralPath $partPath, $finalPath -ErrorAction SilentlyContinue
+                $errors.Add(("{0}: {1}" -f $candUrl, $_.Exception.Message))
+            }
         }
-        if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey('UseBasicParsing')) {
-            $iwrParams['UseBasicParsing'] = $true
-        }
-        Invoke-WebRequest @iwrParams
-        $sha = Assert-ApolloFileSha256 -Path $partPath -ExpectedSha256 $ExpectedSha256
-        Move-Item -Force -LiteralPath $partPath -Destination $finalPath
-        return [pscustomobject]@{
-            Path       = $finalPath
-            Sha256     = $sha
-            Source     = 'download'
-            Downloaded = $true
-        }
-    } catch {
-        Remove-Item -Force -LiteralPath $partPath, $finalPath -ErrorAction SilentlyContinue
-        throw
     } finally {
         $ProgressPreference = $savedProgress
     }
+
+    throw ("Failed to download and verify official Apollo installer from all sources ({0})." -f ($errors -join '; '))
 }
 
 function Invoke-ApolloInstallation {
@@ -223,10 +253,12 @@ function Invoke-ApolloInstallation {
     param(
         [string]$ApolloDir = '',
         [string]$DownloadUrl = '',
+        [string]$FallbackDownloadUrl = '',
         [string]$ExpectedSha256 = '',
         [string]$LocalInstallerPath = '',
         [string]$SearchDir = '',
         [string]$TempDir = '',
+        [switch]$PreferCnbMirror,
         [switch]$DownloadOnly,
         [switch]$AllowLoopbackHttpForTest,
         [int]$TimeoutSec = 180,
@@ -252,9 +284,10 @@ function Invoke-ApolloInstallation {
         }
     }
 
-    $resolved = Resolve-ApolloInstallerFile -DownloadUrl $DownloadUrl -ExpectedSha256 $ExpectedSha256 `
-        -LocalInstallerPath $LocalInstallerPath -SearchDir $SearchDir -TempDir $TempDir `
-        -TimeoutSec $TimeoutSec -AllowLoopbackHttpForTest:$AllowLoopbackHttpForTest
+    $resolved = Resolve-ApolloInstallerFile -DownloadUrl $DownloadUrl -FallbackDownloadUrl $FallbackDownloadUrl `
+        -ExpectedSha256 $ExpectedSha256 -LocalInstallerPath $LocalInstallerPath -SearchDir $SearchDir `
+        -TempDir $TempDir -TimeoutSec $TimeoutSec -PreferCnbMirror:$PreferCnbMirror `
+        -AllowLoopbackHttpForTest:$AllowLoopbackHttpForTest
 
     if ($DownloadOnly) {
         return [pscustomobject]@{
@@ -309,8 +342,9 @@ function Invoke-ApolloInstallation {
 
 if ($MyInvocation.InvocationName -ne '.') {
     $result = Invoke-ApolloInstallation -ApolloDir $ApolloDir -DownloadUrl $DownloadUrl `
-        -ExpectedSha256 $ExpectedSha256 -LocalInstallerPath $LocalInstallerPath `
-        -SearchDir $SearchDir -TempDir $TempDir -DownloadOnly:$DownloadOnly `
+        -FallbackDownloadUrl $FallbackDownloadUrl -ExpectedSha256 $ExpectedSha256 `
+        -LocalInstallerPath $LocalInstallerPath -SearchDir $SearchDir -TempDir $TempDir `
+        -PreferCnbMirror:$PreferCnbMirror -DownloadOnly:$DownloadOnly `
         -AllowLoopbackHttpForTest:$AllowLoopbackHttpForTest
     Write-Host $result.Message
 }
