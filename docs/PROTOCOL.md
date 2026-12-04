@@ -8,7 +8,7 @@ AuDesk 使用 HTTPS 控制面下发配对与路由信息。媒体路径使用 Ap
 
 `server` 支持域名、IPv4 和带方括号的 IPv6，可含自定义 HTTPS 端口。示例为 `https://203.0.113.10`、`https://203.0.113.10:8443`、`https://[2001:db8::1]` 和 `https://[2001:db8::1]:8443`。部署脚本把该 origin 写入 `AUDESK_PUBLIC_URL`，默认 443 省略端口。HTTPS 监听端口纳入 GOST TCP 保留，Caddy 同时保留对应 UDP 端口供 HTTP/3。控制面地址族和端口保留在配对链接中，请求签名只使用下列 `PATH`，协议版本仍为 v2。
 
-无域名部署使用 `deploy-vps.sh --https caddy --ip-https`，或用 `--public-url 'https://[2001:db8::1]:8443'` 指定 origin 并替换示例地址。纯 IP 模式由 Caddy 2.10.0 或更新版本向 Let's Encrypt 申请 `shortlived` IP 证书并自动续期，公网 TCP 80 需长期开放以供 HTTP-01。Windows 和 Android 用系统信任库验证控制面证书。配对链接的 `cert` 对应 Apollo 主机证书。[部署参数和端口](../README.md#无域名纯-ip-自动-https--automatic-https-without-a-domain)
+无域名部署直接执行 `deploy-vps.sh`（默认启用 Caddy 纯 IP 模式），或通过 `--public-url 'https://[2001:db8::1]:8443'` 指定 origin（替换为实际公网地址）。纯 IP 模式由 Caddy 2.10.0 或更新版本向 Let's Encrypt 申请 `shortlived` IP 证书并自动续期，公网 TCP 80 需长期开放以供 HTTP-01。Windows 和 Android 用系统信任库验证控制面证书。配对链接的 `cert` 对应 Apollo 主机证书。[部署参数和端口](../README.md#第一步部署-linux-vps)
 
 注册使用 VPS enroll bearer。主机管理 API 使用 host bearer。客户端以证书私钥签名请求，头字段为 `X-Audesk-Time`、`X-Audesk-Nonce` 和 `X-Audesk-Signature`。已注册客户端另外发送 `X-Audesk-Client` 证书指纹。签名输入为以下 UTF-8 字段以 LF 拼接，最后一行无尾随 LF。
 
@@ -31,7 +31,7 @@ Android 使用 RSA PKCS#1 v1.5 与 SHA-256，签名编码为无填充 base64url�
 | `POST /api/v2/hosts/enroll` | Enroll bearer | 注册主机，返回主机凭据、隧道参数和中转分配 |
 | `POST /api/v2/hosts/{hostId}/rotate` | Host bearer | 轮换 token，可更新名称、Apollo 指纹、WireGuard 公钥和 Apollo HTTP 端口 |
 | `DELETE /api/v2/hosts/{hostId}` | Host bearer | 注销主机、回收隧道地址和端口槽位 |
-| `GET /api/v2/hosts/{hostId}/status` | Host bearer | `wg_latest_handshake` 秒级时间戳与 `wg_connected` |
+| `GET /api/v2/hosts/{hostId}/status` | Host bearer | 返回 `wg_latest_handshake`、`wg_connected` 以及最新双栈端点、中继地址、端口偏移与 MTU |
 | `POST /api/v2/hosts/{hostId}/pair-codes` | Host bearer | 生成一次性配对码和配对链接 |
 | `POST /api/v2/pair/claim` | 请求体客户端证书 + 签名 | 原子消费配对码，签发控制面授权 |
 | `GET /api/v2/hosts/{hostId}/clients` | Host bearer | 列出已授权客户端 |

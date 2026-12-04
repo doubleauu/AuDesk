@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 usage() {
   cat <<'EOF'
-Usage: deploy-vps.sh --https caddy [--domain DOMAIN_OR_IP | --public-url HTTPS_ORIGIN] [options]
-       deploy-vps.sh --https proxy --public-url https://DOMAIN [options]
+Usage: deploy-vps.sh [options]
+       curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy/deploy-vps.sh | sudo bash
+       curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy/deploy-vps.sh | sudo bash -s -- --domain remote.example.com
+
+  --https caddy|proxy        HTTPS mode (default: caddy)
   --domain DOMAIN_OR_IP      DNS name or public IPv4/IPv6 for Caddy (default: detected public IP)
   --public-url HTTPS_ORIGIN  HTTPS origin with optional port; put IPv6 in brackets
   --ip-https                 Require a Let's Encrypt shortlived public IP certificate
   --https-port PORT          Caddy HTTPS port (default: URL port or 443)
-  --server FILE              Linux audesk-server binary (default: ../../dist/audesk-server-linux-amd64)
-  --server-sha256 HASH       SHA-256 (default: read FILE.sha256)
+  --version latest|vX.Y.Z    GitHub Release version to download (default: latest)
+  --release-repo OWNER/REPO  GitHub repository for release downloads (default: doubleauu/AuDesk)
+  --server FILE              Local Linux audesk-server binary (overrides release download)
+  --server-sha256 HASH       SHA-256 for audesk-server (default: SHA256SUMS.txt or FILE.sha256)
   --gost-archive FILE        Local GOST 3.x .tar.gz (requires --gost-sha256)
   --gost-sha256 HASH         SHA-256 for the local archive
   --ipv4 ADDRESS|none        Advertised public IPv4 (default: autodetect)
@@ -16,7 +21,7 @@ Usage: deploy-vps.sh --https caddy [--domain DOMAIN_OR_IP | --public-url HTTPS_O
   --bind-ipv6 ADDRESS        IPv6 present on this VPS (default: advertised IPv6)
   --wg-cidr ADDRESS/PREFIX   WireGuard gateway and prefix (default: 10.78.0.1/16)
   --wg-port PORT             WireGuard UDP port (default: 51820)
-  --show-token              Print the enrollment token explicitly
+  --show-token               Print the enrollment token explicitly
 EOF
 }
 
@@ -26,14 +31,16 @@ parse_args() {
     case "$1" in
       --show-token) show_token=1; shift ;;
       --ip-https) ip_https=1; shift ;;
-      --https|--domain|--public-url|--https-port|--server|--server-sha256|--gost-archive|--gost-sha256|--ipv4|--ipv6|--bind-ipv6|--wg-cidr|--wg-port)
+      --https|--domain|--public-url|--https-port|--version|--release-repo|--server|--server-sha256|--gost-archive|--gost-sha256|--ipv4|--ipv6|--bind-ipv6|--wg-cidr|--wg-port)
         [[ $# -ge 2 && $2 != --* ]] || die "Missing value for $1"
         case "$1" in
           --https) https=$2 ;;
           --domain) domain=$2 ;;
           --public-url) public_url=$2 ;;
           --https-port) https_port=$2 ;;
-          --server) server=$2 ;;
+          --version) release_version=$2; version_explicit=1 ;;
+          --release-repo) release_repo=$2 ;;
+          --server) server=$2; server_explicit=1 ;;
           --server-sha256) server_sha=$2 ;;
           --gost-archive) gost_archive=$2 ;;
           --gost-sha256) gost_sha=$2 ;;
@@ -92,24 +99,249 @@ render_caddy_site() {
 EOF
 }
 
-[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
+verify_sha() {
+  local file=$1 expected=$2 actual
+  [[ $expected =~ ^[a-fA-F0-9]{64}$ ]] || die 'A valid SHA-256 is required.'
+  actual=$(sha256sum < "$file")
+  [[ ${actual%% *} == "${expected,,}" ]] || die 'SHA-256 mismatch.'
+}
+
+release_download_base() {
+  local repo=$1 version=$2
+  [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die 'Invalid --release-repo (expected OWNER/REPO).'
+  if [[ $version == latest ]]; then
+    printf 'https://github.com/%s/releases/latest/download\n' "$repo"
+  elif [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+    printf 'https://github.com/%s/releases/download/%s\n' "$repo" "$version"
+  else
+    die 'Invalid --version (expected latest or vX.Y.Z).'
+  fi
+}
+
+extract_manifest_sha256() {
+  local manifest=$1 filename=$2 line hash name
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    if [[ $line =~ ^([0-9a-fA-F]{64})[[:space:]]+\*?([^/[:space:]]+)$ ]]; then
+      hash=${BASH_REMATCH[1]}
+      name=${BASH_REMATCH[2]}
+      if [[ $name == "$filename" ]]; then
+        printf '%s\n' "${hash,,}"
+        return 0
+      fi
+    fi
+  done < "$manifest"
+  return 1
+}
+
+resolve_local_sha256() {
+  local file=$1 hash manifest
+  if [[ -r $file.sha256 ]]; then
+    read -r hash _ < "$file.sha256"
+    printf '%s\n' "${hash%$'\r'}"
+    return 0
+  fi
+  manifest="$(dirname -- "$file")/SHA256SUMS.txt"
+  if [[ -r $manifest ]]; then
+    extract_manifest_sha256 "$manifest" "$(basename -- "$file")"
+    return $?
+  fi
+  return 1
+}
+
+download_release_server() {
+  local repo=$1 version=$2 out_dir=$3 explicit_sha=${4:-} base manifest_file binary_file expected_sha
+  case "$(uname -m)" in
+    x86_64) ;;
+    *) die 'Automatic audesk-server downloads are provided for AMD64. For other architectures use --server.' ;;
+  esac
+  base=$(release_download_base "$repo" "$version")
+  binary_file="$out_dir/audesk-server-linux-amd64"
+  expected_sha=$explicit_sha
+  if [[ -z $expected_sha ]]; then
+    manifest_file="$out_dir/SHA256SUMS.txt"
+    curl --proto '=https' -fSL --retry 3 --max-time 60 -o "$manifest_file" "$base/SHA256SUMS.txt" ||
+      die 'Failed to download SHA256SUMS.txt from GitHub Releases.'
+    expected_sha=$(extract_manifest_sha256 "$manifest_file" 'audesk-server-linux-amd64') ||
+      die 'audesk-server-linux-amd64 entry missing from SHA256SUMS.txt.'
+  fi
+  curl --proto '=https' -fSL --retry 3 --max-time 180 -o "$binary_file" "$base/audesk-server-linux-amd64" ||
+    die 'Failed to download audesk-server-linux-amd64 from GitHub Releases.'
+  verify_sha "$binary_file" "$expected_sha"
+  printf '%s\n' "$binary_file"
+}
+
+validate_network() {
+  if [[ -n ${script_dir:-} && -r "$script_dir/network.py" ]]; then
+    python3 "$script_dir/network.py" "$@"
+    return
+  fi
+  python3 - "$@" <<'AUDESK_NETWORK_PY'
+import ipaddress
+import json
+from pathlib import Path
+import re
+import sys
+from urllib.parse import urlsplit
+
+
+DNS_NAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+                      r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.I | re.ASCII)
+IPV6_GLOBAL_UNICAST = ipaddress.ip_network("2000::/3")
+# Older Python releases classify some special-purpose ranges as global.
+NON_PUBLIC_V6 = tuple(map(ipaddress.ip_network, (
+    "2001::/23", "2002::/16", "3fff::/20",
+)))
+PUBLIC_V6_EXCEPTIONS = tuple(map(ipaddress.ip_network, (
+    "2001:1::1/128", "2001:1::2/128", "2001:1::3/128", "2001:3::/32",
+    "2001:4:112::/48", "2001:20::/28", "2001:30::/28",
+)))
+NON_PUBLIC_V4 = ipaddress.ip_network("192.0.0.0/24")
+DEPRECATED_6TO4_RELAY = ipaddress.ip_network("192.88.99.0/24")
+
+
+def is_public_ip(ip):
+    if ip.version == 6:
+        if any(ip in network for network in PUBLIC_V6_EXCEPTIONS):
+            return True
+        if ip not in IPV6_GLOBAL_UNICAST or any(ip in network for network in NON_PUBLIC_V6):
+            return False
+    elif ip in NON_PUBLIC_V4:
+        return ip.packed[-1] in (9, 10)
+    elif ip in DEPRECATED_6TO4_RELAY:
+        return False
+    return ip.is_global and not (ip.is_multicast or ip.is_reserved)
+
+
+def https_port(raw):
+    if not re.fullmatch(r"[0-9]{1,5}", raw) or not 1 <= int(raw) <= 65535:
+        raise ValueError("Invalid HTTPS port (expected 1–65535)")
+    return int(raw)
+
+
+def caddy_host(raw):
+    bracketed = raw.startswith("[") and raw.endswith("]")
+    host = raw[1:-1] if bracketed else raw
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        # Numeric dotted input must not be reinterpreted as a DNS name.
+        if bracketed or len(host) > 253 or not DNS_NAME.fullmatch(host) or host.rsplit(".", 1)[-1].isdigit():
+            raise ValueError("Use a valid DNS name or public IP address for Caddy") from None
+        return host, "dns"
+    if (ip.version == 4 and (bracketed or host != str(ip))) or "%" in host or not is_public_ip(ip):
+        raise ValueError("Caddy IP HTTPS requires a public unicast IPv4 or IPv6 address")
+    return (f"[{ip}]" if ip.version == 6 else str(ip)), "ip"
+
+
+def public_origin(mode, domain, url, port_flag, require_ip, relays, wg_port, gost_path):
+    if mode == "proxy" and not url:
+        url = "https://" + domain
+    port = https_port(port_flag) if port_flag else None
+    if url:
+        if not re.fullmatch(r"https://[^\s/\\?#@]+", url):
+            raise ValueError("Use an HTTPS origin without a path or credentials")
+        origin = urlsplit(url)
+        # urlsplit accepts some malformed bracketed authorities. Parse the entire authority.
+        authority = re.fullmatch(r"(\[[^\[\]]+\]|[^:\[\]]+)(?::[0-9]+)?", origin.netloc)
+        if not authority:
+            raise ValueError("Invalid HTTPS authority; use brackets around IPv6 in --public-url")
+        url_port = origin.port
+        if url_port == 0:
+            raise ValueError("Invalid HTTPS port (expected 1–65535)")
+        if port is not None and url_port is not None and port != url_port:
+            raise ValueError("--https-port must match the port in --public-url")
+        port = port or url_port
+    else:
+        origin = None
+    port = port or 443
+
+    if mode == "proxy":
+        if require_ip or port_flag:
+            raise ValueError("--ip-https and --https-port require --https caddy; use --public-url for a proxy")
+        return url, "proxy", port
+
+    if origin is not None:
+        host, kind = caddy_host(authority[1])
+        if domain and caddy_host(domain)[0].lower() != host.lower():
+            raise ValueError("Public URL must match the Caddy host")
+    elif domain:
+        host, kind = caddy_host(domain)
+    else:
+        ip = next((ip for ip in relays if is_public_ip(ip)), None)
+        if ip is None:
+            raise ValueError("No public IP detected; specify --domain or --public-url")
+        host, kind = caddy_host(str(ip))
+    if require_ip and kind != "ip":
+        raise ValueError("--ip-https requires a public IP address")
+
+    if port in (80, 8080, 18080, wg_port, 47990) or any(
+        base <= port <= 65000 and (port - base) % 100 == 0
+        for base in (47984, 47989, 48010, 47998, 47999, 48000)
+    ):
+        raise ValueError("HTTPS port conflicts with an AuDesk, WireGuard, or Apollo slot port")
+    if gost_path.is_file():
+        with gost_path.open(encoding="utf-8") as stream:
+            services = json.load(stream).get("services", [])
+        if any(service["addr"].rsplit(":", 1)[-1] == str(port) for service in services):
+            raise ValueError("HTTPS port conflicts with an existing GOST listener")
+    return f"https://{host}" + (f":{port}" if port != 443 else ""), kind, port
+
+
+def main(wg_cidr, ipv4, ipv6, bind_ipv6, mode, domain, url, port_flag, require_ip, wg_port):
+    gateway = ipaddress.IPv4Interface(wg_cidr)
+    if gateway.network.prefixlen > 29 or not gateway.ip.is_private or gateway.ip != gateway.network.network_address + 1:
+        raise ValueError("WireGuard gateway must be the first usable address of a private IPv4 subnet (/29 or larger)")
+    if not (ipv4 or ipv6):
+        raise ValueError("Configure at least one public relay IP address")
+    relays = []
+    for raw, family, advertise in ((ipv4, 4, True), (ipv6, 6, True), (bind_ipv6, 6, False)):
+        if raw:
+            ip = ipaddress.ip_address(raw)
+            if ip.version != family or ip.is_unspecified or ip.is_multicast or "%" in raw:
+                raise ValueError("Invalid relay IP address")
+            if advertise:
+                relays.append(ip)
+    url, kind, port = public_origin(mode, domain, url, port_flag, require_ip == "1", relays,
+                                    int(wg_port), Path("/var/lib/audesk/gost.json"))
+    print(gateway.ip, gateway.network, url, kind, port)
+
+
+if __name__ == "__main__":
+    try:
+        main(*sys.argv[1:])
+    except (OSError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(1)
+AUDESK_NETWORK_PY
+}
+
+if [[ -n ${BASH_SOURCE[0]:-} && ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 set -euo pipefail
 umask 077
 [[ ${1:-} != -h && ${1:-} != --help ]] || { usage; exit 0; }
 https='' domain='' public_url='' https_port='' ip_https=0 ipv4=auto ipv6=auto bind_ipv6=''
-wg_cidr=10.78.0.1/16 wg_port=51820 gost_archive='' gost_sha='' server_sha='' show_token=0
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-server="$script_dir/../../dist/audesk-server-linux-amd64"
+wg_cidr=10.78.0.1/16 wg_port=51820 gost_archive='' gost_sha='' server='' server_sha='' show_token=0
+server_explicit=0 version_explicit=0 release_version=latest release_repo=doubleauu/AuDesk
+script_dir=''
+if [[ -n ${BASH_SOURCE[0]:-} && -f ${BASH_SOURCE[0]} ]]; then
+  script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+fi
 parse_args "$@"
 
 if [[ -t 0 ]]; then
-  if [[ -z $https ]]; then read -r -p 'HTTPS mode (caddy/proxy): ' https; fi
+  if [[ -z $https ]]; then
+    read -r -p 'HTTPS mode (caddy/proxy) [caddy]: ' https
+    https=${https:-caddy}
+  fi
   if [[ $https == caddy && -z $domain && -z $public_url ]] && ((!ip_https)); then
     read -r -p "DNS name or public IP (bracketed IPv6 also accepted). Leave blank for a detected IP and a Let's Encrypt shortlived certificate: " domain
   fi
   if [[ $https == proxy && -z $public_url && -z $domain ]]; then
     read -r -p 'Public HTTPS origin: ' public_url
   fi
+elif [[ -z $https ]]; then
+  https=caddy
 fi
 [[ $https == proxy || $https == caddy ]] || { usage >&2; die 'Select an HTTPS mode.'; }
 [[ $wg_port =~ ^[1-9][0-9]{0,4}$ ]] && ((wg_port <= 65535)) || die 'Invalid WireGuard UDP port.'
@@ -120,17 +352,23 @@ case "$ID:$VERSION_ID" in
   debian:11|debian:12|debian:13|ubuntu:20.04|ubuntu:22.04|ubuntu:24.04) ;;
   *) die 'Supported systems are Debian 11/12/13 and Ubuntu 20.04/22.04/24.04.' ;;
 esac
-[[ -f $server ]] || die 'AuDesk server binary missing. Specify --server.'
-if [[ -z $server_sha && -r $server.sha256 ]]; then
-  read -r server_sha _ < "$server.sha256"
+need_server_download=0
+if ((server_explicit)); then
+  [[ -f $server ]] || die 'AuDesk server binary missing. Specify --server.'
+  if [[ -z $server_sha ]]; then
+    server_sha=$(resolve_local_sha256 "$server") || true
+  fi
+  verify_sha "$server" "$server_sha"
+elif ((!version_explicit)) && [[ -n $script_dir && -f "$script_dir/../../dist/audesk-server-linux-amd64" ]]; then
+  server="$script_dir/../../dist/audesk-server-linux-amd64"
+  if [[ -z $server_sha ]]; then
+    server_sha=$(resolve_local_sha256 "$server") || true
+  fi
+  verify_sha "$server" "$server_sha"
+else
+  release_download_base "$release_repo" "$release_version" >/dev/null
+  need_server_download=1
 fi
-verify_sha() {
-  local file=$1 expected=$2 actual
-  [[ $expected =~ ^[a-fA-F0-9]{64}$ ]] || die 'A valid SHA-256 is required.'
-  actual=$(sha256sum < "$file")
-  [[ ${actual%% *} == "${expected,,}" ]] || die 'SHA-256 mismatch.'
-}
-verify_sha "$server" "$server_sha"
 if [[ -n $gost_archive ]]; then verify_sha "$gost_archive" "$gost_sha"; fi
 
 exec 9>/run/lock/audesk-deploy.lock
@@ -151,12 +389,15 @@ ensure_packages() {
   fi
 }
 ensure_packages curl ca-certificates python3
+if ((need_server_download)); then
+  server=$(download_release_server "$release_repo" "$release_version" "$tmp" "$server_sha")
+fi
 if [[ $ipv4 == auto ]]; then ipv4=$(curl -4fsS --max-time 5 https://api64.ipify.org || true); fi
 if [[ $ipv6 == auto ]]; then ipv6=$(curl -6fsS --max-time 5 https://api64.ipify.org || true); fi
 if [[ $ipv4 == none ]]; then ipv4=''; fi
 if [[ $ipv6 == none ]]; then ipv6=''; fi
 if [[ -z $bind_ipv6 ]]; then bind_ipv6=$ipv6; fi
-network=$(python3 "$script_dir/network.py" "$wg_cidr" "$ipv4" "$ipv6" "$bind_ipv6" \
+network=$(validate_network "$wg_cidr" "$ipv4" "$ipv6" "$bind_ipv6" \
   "$https" "$domain" "$public_url" "$https_port" "$ip_https" "$wg_port") || die 'Network configuration validation failed.'
 read -r wg_ip wg_subnet public_url address_kind https_port <<< "$network"
 ensure_packages wireguard-tools nftables iproute2

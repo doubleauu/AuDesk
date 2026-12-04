@@ -6,10 +6,35 @@ source ./uninstall-vps.sh
 
 "${PYTHON:-python3}" -B network_test.py
 
-parse_args --https caddy --public-url 'https://[2001:db8::1]:8443' --https-port 8443 --ip-https
-[[ $https == caddy && $public_url == 'https://[2001:db8::1]:8443' && $https_port == 8443 && $ip_https == 1 ]]
+parse_args --https caddy --public-url 'https://[2001:db8::1]:8443' --https-port 8443 --ip-https --version v0.2.0 --release-repo doubleauu/AuDesk
+[[ $https == caddy && $public_url == 'https://[2001:db8::1]:8443' && $https_port == 8443 && $ip_https == 1 && $release_version == v0.2.0 && $version_explicit == 1 && $release_repo == doubleauu/AuDesk ]]
 if (parse_args --https-port --ip-https) 2>/dev/null; then die 'Accepted a missing flag value'; fi
 if (parse_args --unknown) 2>/dev/null; then die 'Accepted an unknown flag'; fi
+
+[[ $(release_download_base doubleauu/AuDesk latest) == 'https://github.com/doubleauu/AuDesk/releases/latest/download' ]]
+[[ $(release_download_base doubleauu/AuDesk v0.2.0) == 'https://github.com/doubleauu/AuDesk/releases/download/v0.2.0' ]]
+if (release_download_base 'invalid/repo/extra' latest) 2>/dev/null; then die 'Accepted invalid release repo'; fi
+if (release_download_base doubleauu/AuDesk '0.2.0') 2>/dev/null; then die 'Accepted invalid release version'; fi
+
+# Verify embedded network validator matches network.py and works when piped without sibling files.
+"${PYTHON:-python3}" -c '
+from pathlib import Path
+script = Path("deploy-vps.sh").read_text(encoding="utf-8")
+start = script.index("<<'\''AUDESK_NETWORK_PY'\''\n") + len("<<'\''AUDESK_NETWORK_PY'\''\n")
+end = script.index("\nAUDESK_NETWORK_PY\n", start)
+embedded = script[start:end].rstrip("\n")
+source = Path("network.py").read_text(encoding="utf-8").rstrip("\n")
+assert embedded == source, "Embedded network validator drifted from network.py"
+'
+(
+  script_dir=''
+  out=$(validate_network 10.78.0.1/16 203.0.113.10 '' '' caddy audesk.example.com '' '' 0 51820)
+  [[ $out == '10.78.0.1 10.78.0.0/16 https://audesk.example.com dns 443' ]]
+)
+
+# Verify piped execution (--help) works cleanly for both deploy and uninstall scripts.
+bash -s -- --help < deploy-vps.sh | grep -Fq 'raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy/deploy-vps.sh'
+bash -s -- --help < uninstall-vps.sh | grep -Fq 'Usage: uninstall-vps.sh'
 
 for version in 'v2.10.0 h1:something' '2.10.0+build' v2.10.1 v2.11.0 v3.0.0; do
   caddy_version_supported "$version" || die "Rejected $version"
@@ -20,6 +45,43 @@ done
 
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
+
+# Verify release download and SHA256SUMS.txt parsing/verification with stubbed curl.
+(
+  payload="$tmp/sample-server"
+  printf 'fake-audesk-server-binary\n' > "$payload"
+  good_sha=$(sha256sum < "$payload")
+  good_sha=${good_sha%% *}
+  printf '%s  other-file.exe\r\n%s  audesk-server-linux-amd64\r\n' \
+    '0000000000000000000000000000000000000000000000000000000000000000' "$good_sha" > "$tmp/manifest.txt"
+  [[ $(extract_manifest_sha256 "$tmp/manifest.txt" audesk-server-linux-amd64) == "$good_sha" ]]
+  mkdir -p "$tmp/local"
+  cp "$payload" "$tmp/local/audesk-server-linux-amd64"
+  cp "$tmp/manifest.txt" "$tmp/local/SHA256SUMS.txt"
+  [[ $(resolve_local_sha256 "$tmp/local/audesk-server-linux-amd64") == "$good_sha" ]]
+
+  uname() { printf 'x86_64\n'; }
+  curl() {
+    local out='' url=''
+    while (($#)); do
+      if [[ $1 == -o ]]; then out=$2; shift 2; else url=$1; shift; fi
+    done
+    case "$url" in
+      https://github.com/doubleauu/AuDesk/releases/latest/download/SHA256SUMS.txt) cp "$tmp/manifest.txt" "$out" ;;
+      https://github.com/doubleauu/AuDesk/releases/latest/download/audesk-server-linux-amd64) cp "$payload" "$out" ;;
+      *) return 22 ;;
+    esac
+  }
+  dl_dir="$tmp/dl"
+  mkdir -p "$dl_dir"
+  downloaded=$(download_release_server doubleauu/AuDesk latest "$dl_dir" '')
+  [[ $downloaded == "$dl_dir/audesk-server-linux-amd64" ]]
+  cmp -s "$payload" "$downloaded"
+  if (download_release_server doubleauu/AuDesk latest "$dl_dir" 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff') 2>/dev/null; then
+    die 'Accepted mismatched release SHA-256'
+  fi
+)
+
 (
   # Simulate apt upgrading an installed distribution package. All package and filesystem mutations here are stubs.
   umask 077

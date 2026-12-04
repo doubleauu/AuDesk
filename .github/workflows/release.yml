@@ -107,11 +107,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: |
-            dist/audesk-host-service.exe
-            dist/audesk-hook.exe
-            dist/audesk-host-ui.exe
-            dist/AuDesk-Host-Setup.exe
+          path: dist/AuDesk-Host-Setup.exe
           if-no-files-found: error
 
   android:
@@ -196,8 +192,9 @@ jobs:
           apks=(Artemis-AU-*-generic-arm64*.apk)
           [[ ${#apks[@]} -eq 1 ]]
           files=(
-            audesk-server-linux-amd64 audesk-host-service.exe audesk-hook.exe
-            audesk-host-ui.exe AuDesk-Host-Setup.exe "${apks[0]}"
+            audesk-server-linux-amd64
+            AuDesk-Host-Setup.exe
+            "${apks[0]}"
           )
           sha256sum -- "${files[@]}" > SHA256SUMS.txt
           sha256sum --strict --check SHA256SUMS.txt
@@ -209,7 +206,7 @@ jobs:
               exit 0
             fi
           else
-            note='Linux server, Windows host and installer, and Android arm64 APK.'
+            note='Three-platform release: Linux AMD64 server, Windows all-in-one installer, Android arm64 APK, and SHA256SUMS.txt.'
             if [[ "${apks[0]}" == *-unsigned.apk ]]; then
               note+=' The Android APK is unsigned and requires signing before installation.'
             fi

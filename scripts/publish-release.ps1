@@ -67,10 +67,7 @@ try {
         & "$root\client-android\scripts\build-generic-apk.ps1" @android
     }
 
-    $names = @(
-        'audesk-server-linux-amd64', 'audesk-host-service.exe', 'audesk-hook.exe',
-        'audesk-host-ui.exe', 'AuDesk-Host-Setup.exe', $apk
-    )
+    $names = @('audesk-server-linux-amd64', 'AuDesk-Host-Setup.exe', $apk)
     $manifest = Join-Path $OutputDirectory 'SHA256SUMS.txt'
     $hashes = [ordered]@{}
     foreach ($name in $names) {
@@ -94,7 +91,7 @@ try {
 
     if (!$NotesFile) { throw 'Supply -NotesFile when publishing.' }
     $repo = Invoke-ReleaseCommand gh repo view $Repository --json visibility | ConvertFrom-Json
-    if ($repo.visibility -ne 'PRIVATE') { throw 'The release destination must be private.' }
+    if ($repo.visibility -notin @('PUBLIC', 'PRIVATE')) { throw "Unexpected repository visibility: $($repo.visibility)" }
     $target = Invoke-ReleaseCommand git rev-parse "$Tag^{commit}"
     $head = Invoke-ReleaseCommand git rev-parse HEAD
     if ($target -ne $head -or @(Invoke-ReleaseCommand git status --porcelain).Count -gt 0) {

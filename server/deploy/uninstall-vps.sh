@@ -26,7 +26,7 @@ remove_caddy_site() (
   fi
 )
 
-[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
+if [[ -n ${BASH_SOURCE[0]:-} && ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 set -euo pipefail
 
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
