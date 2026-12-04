@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Tag = 'v0.2.1',
+    [ValidatePattern('^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Tag = 'v0.2.2',
     [string]$OutputDirectory,
     [string]$WireGuardBundleDir = (Join-Path $env:ProgramFiles 'WireGuard'),
     [string]$WailsPath = 'wails',
@@ -98,7 +98,7 @@ try {
     if ($target -ne $head -or @(Invoke-ReleaseCommand git status --porcelain).Count -gt 0) {
         throw 'The release tag must identify the current clean checkout.'
     }
-    $remoteTag = Invoke-ReleaseCommand git ls-remote --exit-code "git@github.com:$Repository.git" "refs/tags/$Tag^{}"
+    $remoteTag = Invoke-ReleaseCommand git -c 'credential.https://github.com.helper=!gh auth git-credential' ls-remote --exit-code "https://github.com/$Repository.git" "refs/tags/$Tag^{}"
     if (($remoteTag -split '\s+')[0] -ne $target) { throw 'The remote annotated tag does not match HEAD.' }
     $assets = @($names + 'SHA256SUMS.txt' | ForEach-Object { Join-Path $OutputDirectory $_ })
     $savedErrorAction = $ErrorActionPreference

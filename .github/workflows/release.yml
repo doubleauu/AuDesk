@@ -105,7 +105,7 @@ jobs:
         env:
           WIREGUARD_BUNDLE: ${{ steps.wireguard.outputs.directory }}
         run: |
-          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.Substring(1) } else { '0.2.1' }
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.Substring(1) } else { '0.2.2' }
           ./scripts/build-windows-release.ps1 -Version $version -WireGuardBundleDir $env:WIREGUARD_BUNDLE
       - uses: actions/upload-artifact@v4
         with:

@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	Version           = "0.2.1"
+	Version           = "0.2.2"
 	DefaultProbePort  = 49017
 	MaxHostNameLen    = 64
 	MaxDeviceNameLen  = 64
