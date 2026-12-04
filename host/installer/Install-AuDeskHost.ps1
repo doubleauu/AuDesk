@@ -6,6 +6,10 @@ param(
     [string]$OperatorSid = '',
     [switch]$AdminOnlyPipe,
     [string]$ApolloBundleDir,
+    [switch]$InstallApollo,
+    [string]$ApolloDownloadUrl = '',
+    [string]$ApolloInstallerPath = '',
+    [switch]$RestartFreshApollo,
     [string]$WireGuardBundleDir,
     [switch]$ConfigureApolloHooks,
     [switch]$ForceWhileStreaming
@@ -269,8 +273,25 @@ if (-not $AdminOnlyPipe) {
 }
 
 # ======================== PHASE 1: INSTALLATION MUTATIONS ========================
-# 1. Optionally install bundled stable Apollo runtime if Apollo is not yet installed.
-if ($ApolloBundleDir -and (Test-Path -LiteralPath $ApolloBundleDir -PathType Container) -and -not (Test-Path (Join-Path $apolloDir 'sunshine.exe'))) {
+# 1. Optionally install official Apollo (online/local SHA-256 verified) or legacy bundled runtime if absent.
+$apolloFreshInstalled = [bool]$RestartFreshApollo
+if ($InstallApollo) {
+    $apolloHelper = Join-Path $PSScriptRoot 'Install-Apollo.ps1'
+    if (Test-Path -LiteralPath $apolloHelper -PathType Leaf) {
+        try {
+            . $apolloHelper
+            $apolloResult = Invoke-ApolloInstallation -ApolloDir $apolloDir `
+                -DownloadUrl $ApolloDownloadUrl -LocalInstallerPath $ApolloInstallerPath `
+                -SearchDir $BinariesDir
+            Write-Host $apolloResult.Message
+            if ($apolloResult.Installed) { $apolloFreshInstalled = $true }
+        } catch {
+            Write-Warning "Optional official Apollo installation did not complete (continuing with AuDesk Host installation): $($_.Exception.Message)"
+        }
+    } else {
+        Write-Warning "Install-Apollo.ps1 helper not found beside Install-AuDeskHost.ps1; skipping optional Apollo install."
+    }
+} elseif ($ApolloBundleDir -and (Test-Path -LiteralPath $ApolloBundleDir -PathType Container) -and -not (Test-Path (Join-Path $apolloDir 'sunshine.exe'))) {
     Write-Host "Installing bundled Apollo runtime to $apolloDir..."
     New-Item -ItemType Directory -Force -Path $apolloDir | Out-Null
     Copy-Item -Recurse -Force (Join-Path $ApolloBundleDir '*') $apolloDir
@@ -279,6 +300,7 @@ if ($ApolloBundleDir -and (Test-Path -LiteralPath $ApolloBundleDir -PathType Con
         & pnputil.exe /add-driver $vddInf.FullName /install | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "pnputil failed to install Apollo VDD driver (exit $LASTEXITCODE)" }
     }
+    $apolloFreshInstalled = $true
 }
 
 # 2. Create protected ProgramData directory + strictly isolated secrets subdirectory with freshly replaced DACLs (#35).
@@ -358,7 +380,7 @@ foreach ($name in $wireGuardFiles) {
         $manifestFiles.Add((Join-Path 'wireguard' $name))
     }
 }
-foreach ($relScript in @('scripts\Install-AuDeskHost.ps1', 'scripts\Uninstall-AuDeskHost.ps1')) {
+foreach ($relScript in @('scripts\Install-Apollo.ps1', 'scripts\Install-AuDeskHost.ps1', 'scripts\Uninstall-AuDeskHost.ps1')) {
     if (Test-Path -LiteralPath (Join-Path $InstallDir $relScript) -PathType Leaf) {
         $manifestFiles.Add($relScript)
     }
@@ -403,12 +425,21 @@ Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' `
 
 # 7. Optionally merge AuDesk Apollo hooks into sunshine.conf while preserving existing user commands (#20).
 if ($ConfigureApolloHooks) {
-    $confPath = Join-Path $apolloDir 'config\sunshine.conf'
-    if (Test-Path -LiteralPath $confPath -PathType Leaf) {
-        $backup = $confPath + '.pre-audesk-' + (Get-Date -Format 'yyyyMMddHHmmss')
-        Copy-Item -LiteralPath $confPath -Destination $backup
+    $apolloExe = Join-Path $apolloDir 'sunshine.exe'
+    $confDir = Join-Path $apolloDir 'config'
+    $confPath = Join-Path $confDir 'sunshine.conf'
+    $confExists = Test-Path -LiteralPath $confPath -PathType Leaf
+    if ($confExists -or (Test-Path -LiteralPath $apolloExe -PathType Leaf)) {
+        $rawLines = @()
+        $backup = ''
+        if ($confExists) {
+            $backup = $confPath + '.pre-audesk-' + (Get-Date -Format 'yyyyMMddHHmmss')
+            Copy-Item -LiteralPath $confPath -Destination $backup
+            $rawLines = @([System.IO.File]::ReadAllLines($confPath))
+        } else {
+            New-Item -ItemType Directory -Force -Path $confDir | Out-Null
+        }
 
-        $rawLines = @([System.IO.File]::ReadAllLines($confPath))
         $existingPrep = ''
         $existingState = ''
         foreach ($line in $rawLines) {
@@ -468,7 +499,27 @@ if ($ConfigureApolloHooks) {
         if (-not $wroteState) { $outLines.Add("global_state_cmd = $mergedState") }
 
         [System.IO.File]::WriteAllLines($confPath, $outLines.ToArray(), [System.Text.UTF8Encoding]::new($false))
-        Write-Host "Merged AuDesk hooks into $confPath while preserving existing entries (backup saved to $backup)"
+        if ($backup) {
+            Write-Host "Merged AuDesk hooks into $confPath while preserving existing entries (backup saved to $backup)"
+        } else {
+            Write-Host "Created fresh $confPath with AuDesk hooks."
+        }
+
+        if ($apolloFreshInstalled) {
+            $apolloSvc = Get-Service -Name 'ApolloService' -ErrorAction SilentlyContinue
+            if ($apolloSvc) {
+                try {
+                    if ($apolloSvc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running) {
+                        Restart-Service -Name 'ApolloService' -ErrorAction Stop
+                        Write-Host 'Restarted freshly installed ApolloService to load AuDesk hooks.'
+                    }
+                } catch {
+                    Write-Warning "Freshly installed ApolloService could not be restarted automatically: $($_.Exception.Message)"
+                } finally {
+                    $apolloSvc.Dispose()
+                }
+            }
+        }
     }
 }
 

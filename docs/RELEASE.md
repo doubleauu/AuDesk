@@ -5,7 +5,7 @@
 | 平台 | 发布文件 | 说明 |
 | --- | --- | --- |
 | Linux 服务端 | `audesk-server-linux-amd64` | 供 VPS 一键脚本自动下载与校验 |
-| Windows 被控端 | `AuDesk-Host-Setup.exe` | 一体化安装程序，内置宿主服务、Apollo 钩子、托盘控制中心及官方签名 WireGuard |
+| Windows 被控端 | `AuDesk-Host-Setup.exe` | 一体化安装程序，内置宿主服务、Apollo 钩子、托盘控制中心及官方签名 WireGuard；空白机可选在线下载并校验官方 Apollo v0.4.6 |
 | Android 控制端 | `Artemis-AU-<版本>-generic-arm64.apk` | 通用 ARM64 客户端安装包 |
 | 完整性校验 | `SHA256SUMS.txt` | 以上三项发布文件的 SHA-256 校验清单 |
 

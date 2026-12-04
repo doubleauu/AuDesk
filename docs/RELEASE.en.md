@@ -5,7 +5,7 @@ Every official release ships three clean platform artifacts plus a single checks
 | Platform | Asset | Purpose |
 | --- | --- | --- |
 | Linux server | `audesk-server-linux-amd64` | Downloaded and verified automatically by `deploy-vps.sh` |
-| Windows host | `AuDesk-Host-Setup.exe` | All-in-one Inno installer bundling the service, Apollo hooks, tray console, and signed WireGuard |
+| Windows host | `AuDesk-Host-Setup.exe` | All-in-one Inno installer bundling the service, Apollo hooks, tray console, and signed WireGuard, with optional SHA-256-verified online/offline official Apollo v0.4.6 setup |
 | Android client | `Artemis-AU-<version>-generic-arm64.apk` | Generic ARM64 Android APK |
 | Verification | `SHA256SUMS.txt` | Unified SHA-256 manifest for all three assets |
 

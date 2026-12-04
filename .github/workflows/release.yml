@@ -64,6 +64,9 @@ jobs:
           go test -count=1 ./...
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node --test frontend/app.test.cjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location ../..
+          ./host/installer/test-installer.ps1
       - name: Prepare Inno Setup and Wails
         shell: pwsh
         run: |

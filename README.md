@@ -83,8 +83,10 @@ curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy
 
 ### 第二步：安装 Windows 被控端
 
-1. 确保电脑已安装并运行 [Apollo](https://github.com/ClassicOldSong/Apollo)。
-2. 前往 [Releases](https://github.com/doubleauu/AuDesk/releases/latest) 下载 **`AuDesk-Host-Setup.exe`** 并运行安装。安装包已内置宿主服务、Apollo 钩子、托盘控制中心及官方签名的 WireGuard 组件。
+1. 前往 [Releases](https://github.com/doubleauu/AuDesk/releases/latest) 下载 **`AuDesk-Host-Setup.exe`** 并运行安装（内置宿主服务、Apollo 钩子、托盘控制中心及官方签名 WireGuard）。
+2. **自动处理 [Apollo](https://github.com/ClassicOldSong/Apollo)**：
+   - 如果电脑**尚未安装 Apollo**，向导会默认勾选「在线下载并安装官方 Apollo v0.4.6」（强制校验 SHA-256；也支持填入自定义 HTTPS 镜像地址，或将官方 `Apollo-0.4.6.exe` 放在安装包同目录离线安装；若网络不可用，可跳过并继续完成 AuDesk 安装）。
+   - 如果电脑**已安装 Apollo**，安装器会自动跳过，绝不覆盖你现有的 Apollo 配置。
 3. 打开托盘控制中心，填入上一步获取的 **VPS HTTPS 地址**、**注册令牌** 与 **主机名** 并保存（系统会自动读取本机 Apollo 证书指纹）。
 4. 等待 WireGuard 状态显示为 **已握手**（可随时在面板中切换自动 / IPv4 / IPv6 端点），然后点击生成 **配对二维码**。
 

@@ -39,6 +39,7 @@ try {
             Invoke-ReleaseCommand go test -race -count=1 ./...
             Invoke-ReleaseCommand node --test frontend/app.test.cjs
         } finally { Pop-Location }
+        & "$root\host\installer\test-installer.ps1"
 
         New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
         $savedGoOS, $savedGoArch, $savedCgo = $env:GOOS, $env:GOARCH, $env:CGO_ENABLED

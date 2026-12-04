@@ -1,0 +1,316 @@
+[CmdletBinding()]
+param(
+    [string]$ApolloDir = '',
+    [string]$DownloadUrl = '',
+    [string]$ExpectedSha256 = '',
+    [string]$LocalInstallerPath = '',
+    [string]$SearchDir = '',
+    [string]$TempDir = '',
+    [switch]$DownloadOnly,
+    [switch]$AllowLoopbackHttpForTest
+)
+
+$ErrorActionPreference = 'Stop'
+
+# Pinned official ClassicOldSong/Apollo Windows installer release.
+$Script:OfficialApolloVersion  = 'v0.4.6'
+$Script:OfficialApolloFileName = 'Apollo-0.4.6.exe'
+$Script:OfficialApolloUrl      = 'https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe'
+$Script:OfficialApolloSha256   = '42b2aefaacb3474511517a56b96ee9f0517f30ac38b5dd2fda9fd5b478f5021a'
+
+function Get-DefaultApolloDir {
+    if ($env:APOLLO_INSTALL_DIR -and $env:APOLLO_INSTALL_DIR.Trim()) {
+        return $env:APOLLO_INSTALL_DIR.Trim()
+    }
+    return 'C:\Program Files\Apollo'
+}
+
+function Test-ApolloInstalled {
+    [CmdletBinding()]
+    param(
+        [string]$ApolloDir = '',
+        [scriptblock]$ServiceProbe,
+        [scriptblock]$UninstallKeyProbe
+    )
+
+    if (-not $ApolloDir) { $ApolloDir = Get-DefaultApolloDir }
+    $sunshineExe = Join-Path $ApolloDir 'sunshine.exe'
+    if (Test-Path -LiteralPath $sunshineExe -PathType Leaf) {
+        return $true
+    }
+
+    if ($ServiceProbe) {
+        if (& $ServiceProbe 'ApolloService') { return $true }
+    } else {
+        $svc = Get-Service -Name 'ApolloService' -ErrorAction SilentlyContinue
+        if ($svc) {
+            $svc.Dispose()
+            return $true
+        }
+    }
+
+    if ($UninstallKeyProbe) {
+        if (& $UninstallKeyProbe) { return $true }
+    } else {
+        $regPaths = @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        )
+        foreach ($regPath in $regPaths) {
+            $entries = @(Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -eq 'Apollo' -and $_.UninstallString })
+            foreach ($entry in $entries) {
+                $raw = ([string]$entry.UninstallString).Trim()
+                $exePath = ''
+                if ($raw -match '^"([^"]+)"') {
+                    $exePath = $Matches[1]
+                } elseif ($raw -match '^([^\s]+)') {
+                    $exePath = $Matches[1]
+                }
+                if ($exePath -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+                    return $true
+                }
+            }
+        }
+    }
+
+    return $false
+}
+
+function Test-SafeApolloDownloadUrl {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Url,
+        [switch]$AllowLoopbackHttpForTest
+    )
+
+    $trimmed = $Url.Trim()
+    if (-not $trimmed -or $trimmed -match '[\s\r\n]') {
+        return $false
+    }
+    $uri = $null
+    if (-not [System.Uri]::TryCreate($trimmed, [System.UriKind]::Absolute, [ref]$uri)) {
+        return $false
+    }
+    if (-not [string]::IsNullOrEmpty($uri.UserInfo) -or [string]::IsNullOrEmpty($uri.Host)) {
+        return $false
+    }
+    if ($uri.Scheme -eq 'https') {
+        return $true
+    }
+    if ($AllowLoopbackHttpForTest -and $uri.Scheme -eq 'http' -and $uri.IsLoopback) {
+        return $true
+    }
+    return $false
+}
+
+function Assert-ApolloFileSha256 {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [string]$ExpectedSha256 = $Script:OfficialApolloSha256
+    )
+
+    $expected = $ExpectedSha256.Trim().ToLowerInvariant()
+    if ($expected -notmatch '^[0-9a-f]{64}$') {
+        throw "Invalid expected SHA-256 format for Apollo installer: '$ExpectedSha256'."
+    }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Apollo installer file not found: $Path"
+    }
+    $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+    if ($item.Length -le 0) {
+        throw "Apollo installer file is empty: $Path"
+    }
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        throw "Apollo installer SHA-256 mismatch (expected $expected, got $actual)."
+    }
+    return $actual
+}
+
+function Resolve-ApolloInstallerFile {
+    [CmdletBinding()]
+    param(
+        [string]$DownloadUrl = '',
+        [string]$ExpectedSha256 = '',
+        [string]$LocalInstallerPath = '',
+        [string]$SearchDir = '',
+        [string]$TempDir = '',
+        [int]$TimeoutSec = 180,
+        [switch]$AllowLoopbackHttpForTest
+    )
+
+    if (-not $DownloadUrl) { $DownloadUrl = $Script:OfficialApolloUrl }
+    if (-not $ExpectedSha256) { $ExpectedSha256 = $Script:OfficialApolloSha256 }
+
+    if ($LocalInstallerPath -and $LocalInstallerPath.Trim()) {
+        $resolvedLocal = [System.IO.Path]::GetFullPath($LocalInstallerPath.Trim())
+        $sha = Assert-ApolloFileSha256 -Path $resolvedLocal -ExpectedSha256 $ExpectedSha256
+        return [pscustomobject]@{
+            Path       = $resolvedLocal
+            Sha256     = $sha
+            Source     = 'local'
+            Downloaded = $false
+        }
+    }
+
+    if ($SearchDir -and $SearchDir.Trim()) {
+        $adjacent = Join-Path $SearchDir.Trim() $Script:OfficialApolloFileName
+        if (Test-Path -LiteralPath $adjacent -PathType Leaf) {
+            $sha = Assert-ApolloFileSha256 -Path $adjacent -ExpectedSha256 $ExpectedSha256
+            return [pscustomobject]@{
+                Path       = [System.IO.Path]::GetFullPath($adjacent)
+                Sha256     = $sha
+                Source     = 'adjacent'
+                Downloaded = $false
+            }
+        }
+    }
+
+    if (-not (Test-SafeApolloDownloadUrl -Url $DownloadUrl -AllowLoopbackHttpForTest:$AllowLoopbackHttpForTest)) {
+        throw "Refusing unsafe Apollo download URL (HTTPS is required): $DownloadUrl"
+    }
+
+    if (-not $TempDir) {
+        $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('audesk-apollo-' + [Guid]::NewGuid().ToString('N'))
+    }
+    New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
+
+    $partPath = Join-Path $TempDir ($Script:OfficialApolloFileName + '.part')
+    $finalPath = Join-Path $TempDir $Script:OfficialApolloFileName
+    Remove-Item -Force -LiteralPath $partPath, $finalPath -ErrorAction SilentlyContinue
+
+    $savedProgress = $ProgressPreference
+    try {
+        $ProgressPreference = 'SilentlyContinue'
+        try {
+            [System.Net.ServicePointManager]::SecurityProtocol = `
+                [System.Net.ServicePointManager]::SecurityProtocol -bor `
+                [System.Net.SecurityProtocolType]::Tls12
+        } catch {
+            # Newer .NET runtimes manage TLS negotiation automatically.
+        }
+        $iwrParams = @{
+            Uri             = $DownloadUrl
+            OutFile         = $partPath
+            TimeoutSec      = $TimeoutSec
+            MaximumRedirection = 5
+            ErrorAction     = 'Stop'
+        }
+        if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey('UseBasicParsing')) {
+            $iwrParams['UseBasicParsing'] = $true
+        }
+        Invoke-WebRequest @iwrParams
+        $sha = Assert-ApolloFileSha256 -Path $partPath -ExpectedSha256 $ExpectedSha256
+        Move-Item -Force -LiteralPath $partPath -Destination $finalPath
+        return [pscustomobject]@{
+            Path       = $finalPath
+            Sha256     = $sha
+            Source     = 'download'
+            Downloaded = $true
+        }
+    } catch {
+        Remove-Item -Force -LiteralPath $partPath, $finalPath -ErrorAction SilentlyContinue
+        throw
+    } finally {
+        $ProgressPreference = $savedProgress
+    }
+}
+
+function Invoke-ApolloInstallation {
+    [CmdletBinding()]
+    param(
+        [string]$ApolloDir = '',
+        [string]$DownloadUrl = '',
+        [string]$ExpectedSha256 = '',
+        [string]$LocalInstallerPath = '',
+        [string]$SearchDir = '',
+        [string]$TempDir = '',
+        [switch]$DownloadOnly,
+        [switch]$AllowLoopbackHttpForTest,
+        [int]$TimeoutSec = 180,
+        [int]$ServiceWaitSeconds = 20,
+        [scriptblock]$ServiceProbe,
+        [scriptblock]$UninstallKeyProbe,
+        [scriptblock]$InstallerRunner
+    )
+
+    if (-not $ApolloDir) { $ApolloDir = Get-DefaultApolloDir }
+    if (-not $DownloadOnly) {
+        $alreadyInstalled = Test-ApolloInstalled -ApolloDir $ApolloDir `
+            -ServiceProbe $ServiceProbe -UninstallKeyProbe $UninstallKeyProbe
+        if ($alreadyInstalled) {
+            return [pscustomobject]@{
+                Status    = 'SkippedAlreadyInstalled'
+                Installed = $false
+                Source    = 'existing'
+                Path      = $ApolloDir
+                Sha256    = ''
+                Message   = "Apollo is already installed at $ApolloDir; skipping installation."
+            }
+        }
+    }
+
+    $resolved = Resolve-ApolloInstallerFile -DownloadUrl $DownloadUrl -ExpectedSha256 $ExpectedSha256 `
+        -LocalInstallerPath $LocalInstallerPath -SearchDir $SearchDir -TempDir $TempDir `
+        -TimeoutSec $TimeoutSec -AllowLoopbackHttpForTest:$AllowLoopbackHttpForTest
+
+    if ($DownloadOnly) {
+        return [pscustomobject]@{
+            Status    = 'Downloaded'
+            Installed = $false
+            Source    = $resolved.Source
+            Path      = $resolved.Path
+            Sha256    = $resolved.Sha256
+            Message   = "Verified official Apollo $($Script:OfficialApolloVersion) installer ($($resolved.Source))."
+        }
+    }
+
+    try {
+        $exitCode = 0
+        if ($InstallerRunner) {
+            $exitCode = [int](& $InstallerRunner $resolved.Path '/S')
+        } else {
+            $proc = Start-Process -FilePath $resolved.Path -ArgumentList '/S' -Wait -PassThru
+            $exitCode = $proc.ExitCode
+        }
+        if ($exitCode -ne 0) {
+            throw "Official Apollo installer exited with code $exitCode."
+        }
+
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        $detected = $false
+        do {
+            $detected = Test-ApolloInstalled -ApolloDir $ApolloDir `
+                -ServiceProbe $ServiceProbe -UninstallKeyProbe $UninstallKeyProbe
+            if ($detected) { break }
+            Start-Sleep -Milliseconds 500
+        } while ($deadline.Elapsed.TotalSeconds -lt $ServiceWaitSeconds)
+
+        if (-not $detected) {
+            throw "Apollo installer finished, but neither ApolloService nor $ApolloDir\sunshine.exe was detected."
+        }
+
+        return [pscustomobject]@{
+            Status    = 'Installed'
+            Installed = $true
+            Source    = $resolved.Source
+            Path      = $ApolloDir
+            Sha256    = $resolved.Sha256
+            Message   = "Installed official Apollo $($Script:OfficialApolloVersion) ($($resolved.Source))."
+        }
+    } finally {
+        if ($resolved.Downloaded -and (Test-Path -LiteralPath $resolved.Path -PathType Leaf)) {
+            Remove-Item -Force -LiteralPath $resolved.Path -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    $result = Invoke-ApolloInstallation -ApolloDir $ApolloDir -DownloadUrl $DownloadUrl `
+        -ExpectedSha256 $ExpectedSha256 -LocalInstallerPath $LocalInstallerPath `
+        -SearchDir $SearchDir -TempDir $TempDir -DownloadOnly:$DownloadOnly `
+        -AllowLoopbackHttpForTest:$AllowLoopbackHttpForTest
+    Write-Host $result.Message
+}

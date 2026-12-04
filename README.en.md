@@ -83,8 +83,10 @@ Add `-s -- --purge` to remove keys and enrollment state as well.
 
 ### 2. Install the Windows Host
 
-1. Install and run [Apollo](https://github.com/ClassicOldSong/Apollo) on the PC you want to stream from.
-2. Download and run **`AuDesk-Host-Setup.exe`** from [GitHub Releases](https://github.com/doubleauu/AuDesk/releases/latest). The installer bundles the host service, Apollo hooks, tray console, and the signed official WireGuard binaries.
+1. Download and run **`AuDesk-Host-Setup.exe`** from [GitHub Releases](https://github.com/doubleauu/AuDesk/releases/latest) (bundles the host service, Apollo hooks, tray console, and signed official WireGuard binaries).
+2. **Automatic [Apollo](https://github.com/ClassicOldSong/Apollo) handling**:
+   - On a **fresh PC without Apollo**, the wizard defaults to downloading and installing official Apollo v0.4.6 with strict SHA-256 verification (supports a custom HTTPS mirror or an offline local `Apollo-0.4.6.exe` placed beside the installer; if offline, you can skip Apollo and still finish installing AuDesk Host).
+   - On a PC where **Apollo is already installed**, the wizard skips Apollo automatically without touching your existing Apollo setup.
 3. Open the AuDesk tray console, enter your **VPS HTTPS URL**, **enrollment token**, and a **host name**, then save (the Apollo certificate fingerprint is detected automatically).
 4. Wait until the WireGuard card shows a recent handshake (you can switch between Auto, IPv4, and IPv6 endpoints anytime), then generate a **pairing QR code**.
 
