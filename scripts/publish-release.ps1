@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Tag = 'v0.2.0',
+    [ValidatePattern('^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Tag = 'v0.2.1',
     [string]$OutputDirectory,
     [string]$WireGuardBundleDir = (Join-Path $env:ProgramFiles 'WireGuard'),
     [string]$WailsPath = 'wails',
@@ -76,8 +76,8 @@ try {
         if ($asset.PSIsContainer -or !$asset.Length) { throw "Invalid release asset: $name" }
         $hashes[$name] = (Get-FileHash -LiteralPath $asset.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     }
-    $hashes.GetEnumerator() | ForEach-Object { "$($_.Value)  $($_.Key)" } |
-        Set-Content -LiteralPath $manifest -Encoding Ascii
+    $manifestLines = @($hashes.GetEnumerator() | ForEach-Object { "$($_.Value)  $($_.Key)" })
+    [IO.File]::WriteAllText($manifest, (($manifestLines -join "`n") + "`n"), [Text.Encoding]::ASCII)
     foreach ($line in Get-Content -LiteralPath $manifest) {
         if ($line -notmatch '^([0-9a-f]{64})  ([^/\\]+)$' -or !$hashes.Contains($Matches[2])) {
             throw 'Invalid SHA256SUMS.txt entry.'
