@@ -82,7 +82,7 @@ func TestPairedClientReceivesExplicitZeroAfterSlotMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer migrated.Close()
-	if current, ok := migrated.AuthenticateHost(host.HostID, token); !ok || current.WGIP != host.WGIP || current.WGPublicKey != host.WGPublicKey {
+	if current, err := migrated.AuthenticateHost(host.HostID, token); err != nil || current.WGIP != host.WGIP || current.WGPublicKey != host.WGPublicKey {
 		t.Fatal("host credentials or WireGuard assignment changed")
 	}
 	api := NewServer(Config{RelayIPv4: "203.0.113.2"}, migrated, &wg.Memory{}, nil)

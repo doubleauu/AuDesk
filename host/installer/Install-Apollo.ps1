@@ -2,6 +2,7 @@
 param(
     [string]$ApolloDir = '',
     [string]$DownloadUrl = '',
+    [string]$DownloadUrlFile = '',
     [string]$FallbackDownloadUrl = '',
     [string]$ExpectedSha256 = '',
     [string]$LocalInstallerPath = '',
@@ -15,11 +16,11 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # Pinned official ClassicOldSong/Apollo Windows installer release.
-$Script:OfficialApolloVersion  = 'v0.4.6'
-$Script:OfficialApolloFileName = 'Apollo-0.4.6.exe'
-$Script:OfficialApolloUrl      = 'https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe'
-$Script:OfficialApolloCnbUrl   = 'https://cnb.cool/doubleauu/AuDesk/-/releases/download/deps-v1/Apollo-0.4.6.exe'
-$Script:OfficialApolloSha256   = '42b2aefaacb3474511517a56b96ee9f0517f30ac38b5dd2fda9fd5b478f5021a'
+$OfficialApolloVersion  = 'v0.4.6'
+$OfficialApolloFileName = 'Apollo-0.4.6.exe'
+$OfficialApolloUrl      = 'https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe'
+$OfficialApolloCnbUrl   = 'https://cnb.cool/doubleauu/AuDesk/-/releases/download/deps-v1/Apollo-0.4.6.exe'
+$OfficialApolloSha256   = '42b2aefaacb3474511517a56b96ee9f0517f30ac38b5dd2fda9fd5b478f5021a'
 
 function Get-DefaultApolloDir {
     if ($env:APOLLO_INSTALL_DIR -and $env:APOLLO_INSTALL_DIR.Trim()) {
@@ -111,7 +112,7 @@ function Assert-ApolloFileSha256 {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [string]$ExpectedSha256 = $Script:OfficialApolloSha256
+        [string]$ExpectedSha256 = $OfficialApolloSha256
     )
 
     $expected = $ExpectedSha256.Trim().ToLowerInvariant()
@@ -146,7 +147,7 @@ function Resolve-ApolloInstallerFile {
         [switch]$AllowLoopbackHttpForTest
     )
 
-    if (-not $ExpectedSha256) { $ExpectedSha256 = $Script:OfficialApolloSha256 }
+    if (-not $ExpectedSha256) { $ExpectedSha256 = $OfficialApolloSha256 }
 
     if ($LocalInstallerPath -and $LocalInstallerPath.Trim()) {
         $resolvedLocal = [System.IO.Path]::GetFullPath($LocalInstallerPath.Trim())
@@ -160,7 +161,7 @@ function Resolve-ApolloInstallerFile {
     }
 
     if ($SearchDir -and $SearchDir.Trim()) {
-        $adjacent = Join-Path $SearchDir.Trim() $Script:OfficialApolloFileName
+        $adjacent = Join-Path $SearchDir.Trim() $OfficialApolloFileName
         if (Test-Path -LiteralPath $adjacent -PathType Leaf) {
             $sha = Assert-ApolloFileSha256 -Path $adjacent -ExpectedSha256 $ExpectedSha256
             return [pscustomobject]@{
@@ -180,17 +181,17 @@ function Resolve-ApolloInstallerFile {
         }
     } else {
         if ($PreferCnbMirror) {
-            $candidates.Add($Script:OfficialApolloCnbUrl)
-            $candidates.Add($Script:OfficialApolloUrl)
+            $candidates.Add($OfficialApolloCnbUrl)
+            $candidates.Add($OfficialApolloUrl)
         } else {
-            $candidates.Add($Script:OfficialApolloUrl)
-            $candidates.Add($Script:OfficialApolloCnbUrl)
+            $candidates.Add($OfficialApolloUrl)
+            $candidates.Add($OfficialApolloCnbUrl)
         }
     }
 
     foreach ($candUrl in $candidates) {
         if (-not (Test-SafeApolloDownloadUrl -Url $candUrl -AllowLoopbackHttpForTest:$AllowLoopbackHttpForTest)) {
-            throw "Refusing unsafe Apollo download URL (HTTPS is required): $candUrl"
+            throw 'Refusing unsafe Apollo download URL (HTTPS is required).'
         }
     }
 
@@ -199,8 +200,8 @@ function Resolve-ApolloInstallerFile {
     }
     New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 
-    $partPath = Join-Path $TempDir ($Script:OfficialApolloFileName + '.part')
-    $finalPath = Join-Path $TempDir $Script:OfficialApolloFileName
+    $partPath = Join-Path $TempDir ($OfficialApolloFileName + '.part')
+    $finalPath = Join-Path $TempDir $OfficialApolloFileName
     $errors = New-Object System.Collections.Generic.List[string]
 
     $savedProgress = $ProgressPreference
@@ -229,7 +230,7 @@ function Resolve-ApolloInstallerFile {
                 Invoke-WebRequest @iwrParams
                 $sha = Assert-ApolloFileSha256 -Path $partPath -ExpectedSha256 $ExpectedSha256
                 Move-Item -Force -LiteralPath $partPath -Destination $finalPath
-                $srcKind = if ($candUrl -eq $Script:OfficialApolloCnbUrl) { 'download-cnb' } else { 'download' }
+                $srcKind = if ($candUrl -eq $OfficialApolloCnbUrl) { 'download-cnb' } else { 'download' }
                 return [pscustomobject]@{
                     Path       = $finalPath
                     Sha256     = $sha
@@ -238,7 +239,12 @@ function Resolve-ApolloInstallerFile {
                 }
             } catch {
                 Remove-Item -Force -LiteralPath $partPath, $finalPath -ErrorAction SilentlyContinue
-                $errors.Add(("{0}: {1}" -f $candUrl, $_.Exception.Message))
+                if ($_.Exception.Message -match 'SHA-256 mismatch') {
+                    $errors.Add('SHA-256 mismatch')
+                } else {
+                    # Network exceptions may include the full signed URL or redirect.
+                    $errors.Add('download failed')
+                }
             }
         }
     } finally {
@@ -296,7 +302,7 @@ function Invoke-ApolloInstallation {
             Source    = $resolved.Source
             Path      = $resolved.Path
             Sha256    = $resolved.Sha256
-            Message   = "Verified official Apollo $($Script:OfficialApolloVersion) installer ($($resolved.Source))."
+            Message   = "Verified official Apollo $($OfficialApolloVersion) installer ($($resolved.Source))."
         }
     }
 
@@ -331,7 +337,7 @@ function Invoke-ApolloInstallation {
             Source    = $resolved.Source
             Path      = $ApolloDir
             Sha256    = $resolved.Sha256
-            Message   = "Installed official Apollo $($Script:OfficialApolloVersion) ($($resolved.Source))."
+            Message   = "Installed official Apollo $($OfficialApolloVersion) ($($resolved.Source))."
         }
     } finally {
         if ($resolved.Downloaded -and (Test-Path -LiteralPath $resolved.Path -PathType Leaf)) {
@@ -341,6 +347,10 @@ function Invoke-ApolloInstallation {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
+    if ($DownloadUrlFile) {
+        $DownloadUrl = [IO.File]::ReadAllText($DownloadUrlFile).Trim()
+        if (-not $DownloadUrl) { throw 'The custom Apollo mirror URL is empty.' }
+    }
     $result = Invoke-ApolloInstallation -ApolloDir $ApolloDir -DownloadUrl $DownloadUrl `
         -FallbackDownloadUrl $FallbackDownloadUrl -ExpectedSha256 $ExpectedSha256 `
         -LocalInstallerPath $LocalInstallerPath -SearchDir $SearchDir -TempDir $TempDir `

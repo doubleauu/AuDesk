@@ -9,6 +9,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)
 . (Join-Path $PSScriptRoot 'Stop-AuDeskExecutables.ps1')
+$firewallHelper = Join-Path $PSScriptRoot 'Firewall-AuDesk.ps1'
+if (-not (Test-Path -LiteralPath $firewallHelper -PathType Leaf)) {
+    $firewallHelper = Join-Path (Split-Path -Parent $PSScriptRoot) 'wg\Firewall-AuDesk.ps1'
+}
+. $firewallHelper
 
 function Wait-AuDeskTunnelRemoval {
     $path = Join-Path $InstallDir 'wireguard\wireguard.exe'
@@ -104,6 +109,82 @@ function Remove-AuDeskHooksFromJson {
     return $result
 }
 
+function Test-FullPathChainSafe {
+    param([string]$Path)
+    $current = [IO.Path]::GetFullPath($Path)
+    while ($current) {
+        try {
+            $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+        } catch [System.Management.Automation.ItemNotFoundException] {
+            # Also check the parents of a missing leaf.
+        }
+        $current = Split-Path -Parent $current
+    }
+    return $true
+}
+
+function Get-AuDeskInstallManifest {
+    param([string]$Path)
+    try {
+        if ((Test-FullPathChainSafe -Path $Path) -and (Test-Path -LiteralPath $Path -PathType Leaf)) {
+            $result = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+            if ($result.product -eq 'AuDeskHost') { return $result }
+        }
+    } catch {
+        Write-Warning 'AuDesk install manifest could not be read.'
+    }
+}
+
+function Remove-AuDeskApolloHooks {
+    param($Manifest, [string]$DefaultApolloDir = 'C:\Program Files\Apollo')
+    $candidates = @(@($Manifest.apollo_conf_paths) + @($Manifest.apollo_conf_path) |
+        Where-Object { $_ -is [string] -and $_ -match '^(?:[A-Za-z]:[\\/]|\\\\[^\\?.]+\\[^\\]+\\)' })
+    if ($env:APOLLO_INSTALL_DIR -and $env:APOLLO_INSTALL_DIR.Trim()) {
+        $candidates += Join-Path $env:APOLLO_INSTALL_DIR.Trim() 'config\sunshine.conf'
+    }
+    $candidates += Join-Path $DefaultApolloDir 'config\sunshine.conf'
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($candidate in $candidates) {
+        try {
+            $confPath = [IO.Path]::GetFullPath($candidate)
+            if ([IO.Path]::GetFileName($confPath) -ine 'sunshine.conf' -or -not $seen.Add($confPath)) { continue }
+            if (-not (Test-FullPathChainSafe -Path $confPath)) {
+                Write-Warning 'Skipping an Apollo configuration path with a reparse point.'
+                continue
+            }
+        } catch {
+            Write-Warning 'Skipping an invalid Apollo configuration path.'
+            continue
+        }
+        if (-not (Test-Path -LiteralPath $confPath -PathType Leaf)) { continue }
+        $rawLines = @([System.IO.File]::ReadAllLines($confPath))
+        $outLines = New-Object System.Collections.Generic.List[string]
+        $anyChanged = $false
+        foreach ($line in $rawLines) {
+            if ($line -match '^\s*(global_prep_cmd|global_state_cmd)\s*=\s*(.*)$') {
+                $key = $Matches[1]
+                $val = $Matches[2]
+                $res = Remove-AuDeskHooksFromJson -ExistingJson $val
+                if ($res.Changed) {
+                    $anyChanged = $true
+                    if ($res.RemainingCount -gt 0) {
+                        $outLines.Add("$key = $($res.Json)")
+                    }
+                    continue
+                }
+            }
+            $outLines.Add($line)
+        }
+        if ($anyChanged) {
+            $backup = $confPath + '.pre-audesk-uninstall-' + (Get-Date -Format 'yyyyMMddHHmmssfffffff')
+            [IO.File]::Copy($confPath, $backup)
+            [System.IO.File]::WriteAllLines($confPath, $outLines.ToArray(), [System.Text.UTF8Encoding]::new($false))
+            Write-Host "Removed AuDesk hook entries from $confPath (backup saved to $backup)"
+        }
+    }
+}
+
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -140,73 +221,28 @@ if (Get-Service -Name $tunnelService -ErrorAction SilentlyContinue) {
     }
 }
 Wait-AuDeskTunnelRemoval
-Get-NetFirewallRule -Name 'AuDesk-WG-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+Set-AuDeskFirewallRules -Remove ($AuDeskHostFirewallNames + 'AuDesk-WG-*')
 
 Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name 'AuDeskHostUI' -ErrorAction SilentlyContinue
 
-foreach ($rule in @('AuDesk-Host-ICE-UDP-Wireless', 'AuDesk-Host-ICE-UDP-Wired', 'AuDesk-Host-LAN-Probe-49017')) {
-    if (Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue) {
-        Remove-NetFirewallRule -Name $rule
-    }
-}
-
-# Symmetrically strip ONLY strictly AuDesk-owned hook entries from Apollo sunshine.conf, preserving all user hooks (#20).
-if (-not $KeepApolloHooks) {
-    $confPath = 'C:\Program Files\Apollo\config\sunshine.conf'
-    if (Test-Path -LiteralPath $confPath -PathType Leaf) {
-        $rawLines = @([System.IO.File]::ReadAllLines($confPath))
-        $outLines = New-Object System.Collections.Generic.List[string]
-        $anyChanged = $false
-        foreach ($line in $rawLines) {
-            if ($line -match '^\s*(global_prep_cmd|global_state_cmd)\s*=\s*(.*)$') {
-                $key = $Matches[1]
-                $val = $Matches[2]
-                $res = Remove-AuDeskHooksFromJson -ExistingJson $val
-                if ($res.Changed) {
-                    $anyChanged = $true
-                    if ($res.RemainingCount -gt 0) {
-                        $outLines.Add("$key = $($res.Json)")
-                    }
-                    continue
-                }
-            }
-            $outLines.Add($line)
-        }
-        if ($anyChanged) {
-            $backup = $confPath + '.pre-audesk-uninstall-' + (Get-Date -Format 'yyyyMMddHHmmss')
-            Copy-Item -LiteralPath $confPath -Destination $backup
-            [System.IO.File]::WriteAllLines($confPath, $outLines.ToArray(), [System.Text.UTF8Encoding]::new($false))
-            Write-Host "Removed AuDesk hook entries from $confPath (backup saved to $backup)"
-        }
-    }
-}
+$manifestPath = Join-Path $InstallDir '.audesk-manifest.json'
+$manifest = Get-AuDeskInstallManifest -Path $manifestPath
+if (-not $KeepApolloHooks) { Remove-AuDeskApolloHooks -Manifest $manifest }
 
 # Manifest-verified file removal with full path-chain reparse-point verification (#20).
 if (Test-Path -LiteralPath $InstallDir -PathType Container) {
-    if (Test-IsReparsePoint -Path $InstallDir) {
+    if (-not (Test-FullPathChainSafe -Path $InstallDir)) {
         Write-Warning "Refusing to delete reparse point / symlink InstallDir: $InstallDir"
     } else {
         $installFull = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
-        $manifestPath = Join-Path $installFull '.audesk-manifest.json'
         $filesToRemove = New-Object System.Collections.Generic.List[string]
-        $manifestValid = $false
-
-        if ((Test-Path -LiteralPath $manifestPath -PathType Leaf) -and -not (Test-IsReparsePoint -Path $manifestPath)) {
-            try {
-                $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-                if ($manifest.product -eq 'AuDeskHost' -and $manifest.files) {
-                    $manifestValid = $true
-                    foreach ($rel in @($manifest.files)) {
-                        if ($rel -is [string] -and $rel.Trim() -ne '') {
-                            $filesToRemove.Add($rel.Trim())
-                        }
-                    }
+        if ($manifest.files) {
+            foreach ($rel in @($manifest.files)) {
+                if ($rel -is [string] -and $rel.Trim() -ne '') {
+                    $filesToRemove.Add($rel.Trim())
                 }
-            } catch {
-                Write-Warning "Invalid manifest at $manifestPath; falling back to known AuDesk binaries only."
             }
-        }
-        if (-not $manifestValid) {
+        } else {
             foreach ($known in @('audesk-host-service.exe', 'audesk-hook.exe', 'audesk-host-ui.exe', 'wireguard\wireguard.exe', 'wireguard\wg.exe')) {
                 $filesToRemove.Add($known)
             }
@@ -243,7 +279,7 @@ if (Test-Path -LiteralPath $InstallDir -PathType Container) {
 
 # Safe known-file purge of $DataDir with full path-chain reparse check when -PurgeConfig is explicitly requested (#20).
 if ($PurgeConfig -and (Test-Path -LiteralPath $DataDir -PathType Container)) {
-    if (Test-IsReparsePoint -Path $DataDir) {
+    if (-not (Test-FullPathChainSafe -Path $DataDir)) {
         Write-Warning "Refusing to purge reparse point DataDir: $DataDir"
     } else {
         $dataFull = [System.IO.Path]::GetFullPath($DataDir).TrimEnd('\', '/')

@@ -19,6 +19,8 @@ PUBLIC_V6_EXCEPTIONS = tuple(map(ipaddress.ip_network, (
 )))
 NON_PUBLIC_V4 = ipaddress.ip_network("192.0.0.0/24")
 DEPRECATED_6TO4_RELAY = ipaddress.ip_network("192.88.99.0/24")
+GOST_CONFIG = Path("/var/lib/audesk/gost.json")
+APOLLO_BASE_PORTS = (47984, 47989, 48010, 47998, 47999, 48000)
 
 
 def is_public_ip(ip):
@@ -34,9 +36,9 @@ def is_public_ip(ip):
     return ip.is_global and not (ip.is_multicast or ip.is_reserved)
 
 
-def https_port(raw):
+def parse_port(raw, label):
     if not re.fullmatch(r"[0-9]{1,5}", raw) or not 1 <= int(raw) <= 65535:
-        raise ValueError("Invalid HTTPS port (expected 1–65535)")
+        raise ValueError(f"Invalid {label} port (expected 1–65535)")
     return int(raw)
 
 
@@ -55,10 +57,11 @@ def caddy_host(raw):
     return (f"[{ip}]" if ip.version == 6 else str(ip)), "ip"
 
 
-def public_origin(mode, domain, url, port_flag, require_ip, relays, wg_port, gost_path):
+def https_authority(mode, domain, url, port_flag):
     if mode == "proxy" and not url:
         url = "https://" + domain
-    port = https_port(port_flag) if port_flag else None
+    port = parse_port(port_flag, "HTTPS") if port_flag else None
+    host = None
     if url:
         if not re.fullmatch(r"https://[^\s/\\?#@]+", url):
             raise ValueError("Use an HTTPS origin without a path or credentials")
@@ -67,23 +70,60 @@ def public_origin(mode, domain, url, port_flag, require_ip, relays, wg_port, gos
         authority = re.fullmatch(r"(\[[^\[\]]+\]|[^:\[\]]+)(?::[0-9]+)?", origin.netloc)
         if not authority:
             raise ValueError("Invalid HTTPS authority; use brackets around IPv6 in --public-url")
+        host = authority[1]
         url_port = origin.port
         if url_port == 0:
             raise ValueError("Invalid HTTPS port (expected 1–65535)")
         if port is not None and url_port is not None and port != url_port:
             raise ValueError("--https-port must match the port in --public-url")
         port = port or url_port
-    else:
-        origin = None
-    port = port or 443
+    return url, host, port or 443
+
+
+def reserved_port(port, wg_port):
+    return port in (80, 18080, wg_port, 47990) or any(
+        base <= port <= 65000 and (port - base) % 100 == 0 for base in APOLLO_BASE_PORTS
+    )
+
+
+def gost_listener_ports(gost_path):
+    if not gost_path.is_file():
+        return set()
+    with gost_path.open(encoding="utf-8") as stream:
+        services = json.load(stream).get("services", [])
+    ports = set()
+    for service in services:
+        _, sep, raw_port = service["addr"].rpartition(":")
+        if sep and re.fullmatch(r"[0-9]{1,5}", raw_port):
+            ports.add(int(raw_port))
+    return ports
+
+
+def validate_control_ports(mode, http_port, https_port, wg_port, gost_path):
+    http_port = parse_port(str(http_port), "internal HTTP")
+    if reserved_port(http_port, wg_port) or http_port == https_port:
+        raise ValueError("Internal HTTP port conflicts with an HTTPS, AuDesk, WireGuard, or Apollo slot port")
+    gost_ports = gost_listener_ports(gost_path)
+    if http_port in gost_ports:
+        raise ValueError("Internal HTTP port conflicts with an existing GOST listener")
+    if mode == "caddy":
+        if reserved_port(https_port, wg_port):
+            raise ValueError("HTTPS port conflicts with an AuDesk, WireGuard, or Apollo slot port")
+        if https_port in gost_ports:
+            raise ValueError("HTTPS port conflicts with an existing GOST listener")
+
+
+def public_origin(mode, domain, url, port_flag, require_ip, relays, wg_port, gost_path, http_port=8080):
+    url, origin_host, port = https_authority(mode, domain, url, port_flag)
 
     if mode == "proxy":
         if require_ip or port_flag:
             raise ValueError("--ip-https and --https-port require --https caddy; use --public-url for a proxy")
+        validate_control_ports(mode, http_port, port, wg_port, gost_path)
         return url, "proxy", port
 
-    if origin is not None:
-        host, kind = caddy_host(authority[1])
+    if origin_host is not None:
+        host, kind = caddy_host(origin_host)
         if domain and caddy_host(domain)[0].lower() != host.lower():
             raise ValueError("Public URL must match the Caddy host")
     elif domain:
@@ -96,20 +136,16 @@ def public_origin(mode, domain, url, port_flag, require_ip, relays, wg_port, gos
     if require_ip and kind != "ip":
         raise ValueError("--ip-https requires a public IP address")
 
-    if port in (80, 8080, 18080, wg_port, 47990) or any(
-        base <= port <= 65000 and (port - base) % 100 == 0
-        for base in (47984, 47989, 48010, 47998, 47999, 48000)
-    ):
-        raise ValueError("HTTPS port conflicts with an AuDesk, WireGuard, or Apollo slot port")
-    if gost_path.is_file():
-        with gost_path.open(encoding="utf-8") as stream:
-            services = json.load(stream).get("services", [])
-        if any(service["addr"].rsplit(":", 1)[-1] == str(port) for service in services):
-            raise ValueError("HTTPS port conflicts with an existing GOST listener")
+    validate_control_ports(mode, http_port, port, wg_port, gost_path)
     return f"https://{host}" + (f":{port}" if port != 443 else ""), kind, port
 
 
-def main(wg_cidr, ipv4, ipv6, bind_ipv6, mode, domain, url, port_flag, require_ip, wg_port):
+def check_ports(mode, domain, url, port_flag, wg_port, http_port):
+    _, _, port = https_authority(mode, domain, url, port_flag)
+    validate_control_ports(mode, http_port, port, int(wg_port), GOST_CONFIG)
+
+
+def main(wg_cidr, ipv4, ipv6, bind_ipv6, mode, domain, url, port_flag, require_ip, wg_port, http_port):
     gateway = ipaddress.IPv4Interface(wg_cidr)
     if gateway.network.prefixlen > 29 or not gateway.ip.is_private or gateway.ip != gateway.network.network_address + 1:
         raise ValueError("WireGuard gateway must be the first usable address of a private IPv4 subnet (/29 or larger)")
@@ -124,13 +160,16 @@ def main(wg_cidr, ipv4, ipv6, bind_ipv6, mode, domain, url, port_flag, require_i
             if advertise:
                 relays.append(ip)
     url, kind, port = public_origin(mode, domain, url, port_flag, require_ip == "1", relays,
-                                    int(wg_port), Path("/var/lib/audesk/gost.json"))
+                                    int(wg_port), GOST_CONFIG, http_port)
     print(gateway.ip, gateway.network, url, kind, port)
 
 
 if __name__ == "__main__":
     try:
-        main(*sys.argv[1:])
+        if sys.argv[1:2] == ["--check-ports"]:
+            check_ports(*sys.argv[2:])
+        else:
+            main(*sys.argv[1:])
     except (OSError, ValueError) as exc:
         print(exc, file=sys.stderr)
         sys.exit(1)

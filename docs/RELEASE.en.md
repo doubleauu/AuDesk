@@ -54,7 +54,14 @@ When both secrets are unset, CI emits an `-unsigned.apk` artifact. Setting only 
 
 - Pushes to `main` and `v*` tags mirror automatically to CNB;
 - Published or edited GitHub Releases mirror all release assets and `SHA256SUMS.txt` to CNB;
+- After publishing with the default `GITHUB_TOKEN`, CI explicitly calls the mirror workflow with the published tag. This syncs code and the matching assets when GitHub suppresses the release event. Without `CNB_TOKEN`, the mirror job skips the sync;
 - Pinned third-party dependencies (`gost_3.3.3_linux_amd64.tar.gz` and `Apollo-0.4.6.exe`) are mirrored under CNB tag `deps-v1` and always verified against hardcoded official SHA-256 digests.
+
+Enter a signed Apollo mirror URL in the Windows wizard, or supply it through the `AUDESK_APOLLO_URL` environment variable for silent installs. Inno logs the original command line before running installer code when `/LOG` is enabled, so use `/APOLLOURL` for public URLs.
+
+The VPS deploy script uses GitHub to resolve `latest` and obtain the authoritative `SHA256SUMS.txt`. With `--mirror cnb`, it downloads the binary from CNB first and verifies it against the trusted digest. When GitHub is unavailable, supply both an independently verified `--version <tag> --server-sha256 <sha256>`.
+
+If another service uses `8080`, deploy with a free port such as `--http-port 18081`. This sets the loopback listener, health check, Caddy upstream, and `--https proxy` snippet. Upgrades reuse the saved port unless overridden. The deploy script checks listener ownership before installing dependencies.
 
 ## Verifying Downloads
 

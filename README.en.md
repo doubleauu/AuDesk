@@ -22,12 +22,14 @@ Supported systems: **Debian 11 / 12 / 13** and **Ubuntu 20.04 / 22.04 / 24.04** 
 **Option A: Automatic IP HTTPS without a domain (zero flags)**
 
 ```bash
-# Default (GitHub with automatic CNB China mirror fallback)
+# Default (GitHub binaries with CNB fallback)
 curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy/deploy-vps.sh | sudo bash
 
-# Mainland China direct mirror (CNB, no proxy required)
+# CNB mirror (prefer CNB binaries)
 curl -fsSL https://cnb.cool/doubleauu/AuDesk/-/git/raw/main/server/deploy/deploy-vps.sh | sudo bash -s -- --mirror cnb
 ```
+
+With `--mirror cnb`, CNB is the first binary download source. The server version and checksum come from GitHub by default. For a host without GitHub access, supply an independently verified `--version <tag> --server-sha256 <sha256>`.
 
 **Option B: With your own domain name (DNS pointed to the VPS)**
 
@@ -67,8 +69,9 @@ sudo cat /var/lib/audesk/enroll-token.txt
 
 Append flags after `sudo bash -s --`:
 
-- `--mirror auto|cnb|github` — release and GOST download source policy (default `auto`, falling back to CNB automatically; use `cnb` for mainland China VPSes)
+- `--mirror auto|cnb|github` — source order for server and GOST binaries. `auto` tries GitHub first and `cnb` tries CNB first
 - `--https-port 8443` — use a custom HTTPS port for the control plane
+- `--http-port 18081` — use a custom internal loopback HTTP port. The default is `8080`, and upgrades reuse the saved port unless overridden. A listener owned by another process stops deployment before dependency installation.
 - `--wg-port 3479` — change the WireGuard UDP listen port
 - `--ipv4 none` or `--ipv6 none` — disable an address family (use `--bind-ipv6 <addr>` if the local interface IPv6 differs from the advertised address)
 - `--version v0.2.0` — pin a specific GitHub Release tag (defaults to `latest`)

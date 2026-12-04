@@ -8,6 +8,9 @@
   let settingsDirty = false;
   let enrollDirty = false;
   let familyDirty = false;
+  let settingsEditVersion = 0;
+  let enrollEditVersion = 0;
+  let familyEditVersion = 0;
   let familyHostID = '';
   let wgBusy = false;
   let enrollmentBusy = false;
@@ -324,15 +327,19 @@
     if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KiB';
     return bytes + ' B';
   }
-  $('selWGFamily').addEventListener('change', () => { familyDirty = true; });
+  $('selWGFamily').addEventListener('change', () => {
+    familyDirty = true;
+    familyEditVersion++;
+  });
   $('btnWGReconnect').addEventListener('click', async () => {
     const family = $('selWGFamily');
+    const editVersion = familyEditVersion;
     wgBusy = true;
     family.disabled = true;
     $('btnWGReconnect').disabled = true;
     try {
       await api().ReconnectWireGuard(family.value);
-      familyDirty = false;
+      if (familyEditVersion === editVersion) familyDirty = false;
       dashboardApplied = dashboardRequest;
     } catch (err) {
       showToast(String(err), true);
@@ -381,15 +388,24 @@
   });
 
   ['inServerURL', 'inEnrollToken', 'inHostName', 'inApolloCert', 'inApolloHTTPPort'].forEach((id) => {
-    $(id).addEventListener('input', () => { enrollDirty = true; });
+    $(id).addEventListener('input', () => {
+      enrollDirty = true;
+      enrollEditVersion++;
+    });
   });
-  ['chkSmallCursor', 'chkAutoLock', 'inAutoLockDelay', 'selWlanAlias'].forEach((id) => {
-    $(id).addEventListener('change', () => { settingsDirty = true; });
+  const markSettingsEdited = () => {
+    settingsDirty = true;
+    settingsEditVersion++;
+  };
+  $('inAutoLockDelay').addEventListener('input', markSettingsEdited);
+  ['chkSmallCursor', 'chkAutoLock', 'selWlanAlias'].forEach((id) => {
+    $(id).addEventListener('change', markSettingsEdited);
   });
 
   $('enrollForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     if (enrollmentBusy) return;
+    const editVersion = enrollEditVersion;
     setEnrollmentBusy(true);
     try {
       await api().EnrollHost(
@@ -399,8 +415,11 @@
         $('inApolloCert').value,
         Number($('inApolloHTTPPort').value)
       );
-      $('inEnrollToken').value = '';
-      enrollDirty = false;
+      if (enrollEditVersion === editVersion) {
+        $('inEnrollToken').value = '';
+        enrollDirty = false;
+        appliedCfgVersion = -1;
+      }
       showToast('注册成功，后台服务已自动连接 VPS');
       await refreshDashboard();
       await refreshClients();
@@ -448,6 +467,7 @@
 
   $('settingsForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
+    const editVersion = settingsEditVersion;
     try {
       await api().SaveSettings(
         $('selWlanAlias').value,
@@ -455,7 +475,10 @@
         $('chkAutoLock').checked,
         parseInt($('inAutoLockDelay').value, 10) || 0
       );
-      settingsDirty = false;
+      if (settingsEditVersion === editVersion) {
+        settingsDirty = false;
+        appliedCfgVersion = -1;
+      }
       showToast('配置已保存并立即生效');
       refreshDashboard();
     } catch (e) {

@@ -44,6 +44,30 @@ import static org.junit.Assert.*;
 @Config(sdk = 33, shadows = {com.limelight.shadows.ShadowMoonBridge.class,
         com.limelight.shadows.ShadowGameManager.class})
 public class ApolloRouteStoreTest {
+    @Test
+    public void testHttpsOriginHostBoundaries() {
+        String label = new String(new char[63]).replace('\0', 'a');
+        String longHost = label + "." + label + "." + label + ".";
+        String lastLabel = new String(new char[61]).replace('\0', 'b');
+        for (String valid : new String[]{
+                "https://A-1.example", "https://localhost", "https://1.example", "https://a.1a",
+                "https://0.0.0.0", "https://255.255.255.255:65535", "https://[::1]:1",
+                "https://" + longHost + lastLabel
+        }) {
+            assertTrue(valid, ApolloRouteStore.isValidServerOrigin(valid));
+        }
+        for (String invalid : new String[]{
+                "https://a..b.com", "https://.example.com", "https://example.com.",
+                "https://-a.example", "https://a-.example", "https://a_b.example", "https://é.example",
+                "https://a.1", "https://123", "https://203.0.113.256", "https://999.1.2.3",
+                "https://203.0.113.01", "https://[::ffff:203.0.113.1]", "https://[::ffff:cb00:7101]",
+                "https://[::1%25zone]", "https://example.com/.", "https://example.com:",
+                "https://" + label + "a.example", "https://" + longHost + lastLabel + "b"
+        }) {
+            assertFalse(invalid, ApolloRouteStore.isValidServerOrigin(invalid));
+        }
+    }
+
     private Context context;
 
     @Before

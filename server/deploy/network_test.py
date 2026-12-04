@@ -4,7 +4,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-import network
+if __package__:
+    from . import network
+else:
+    import network
 
 
 class OriginTests(unittest.TestCase):
@@ -13,8 +16,9 @@ class OriginTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.gost = Path(temp.name) / "gost.json"
 
-    def origin(self, *, mode="caddy", domain="", url="", port="", require_ip=False, relays=(), wg_port=51820):
-        return network.public_origin(mode, domain, url, port, require_ip, relays, wg_port, self.gost)
+    def origin(self, *, mode="caddy", domain="", url="", port="", require_ip=False, relays=(),
+               wg_port=51820, http_port=8080):
+        return network.public_origin(mode, domain, url, port, require_ip, relays, wg_port, self.gost, http_port)
 
     def test_dns_and_proxy(self):
         self.assertEqual(self.origin(domain="audesk.example.com"), ("https://audesk.example.com", "dns", 443))
@@ -67,6 +71,32 @@ class OriginTests(unittest.TestCase):
         self.gost.write_text('{"services":[{"addr":"[2001:db8::1]:8443"}]}', encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "existing GOST listener"):
             self.origin(domain="audesk.example.com", port="8443")
+
+    def test_custom_internal_http_port(self):
+        domain = "audesk.example.com"
+        for http_port in ("1", "18081", "65535"):
+            with self.subTest(http_port=http_port):
+                self.assertEqual(self.origin(domain=domain, http_port=http_port),
+                                 ("https://audesk.example.com", "dns", 443))
+        self.assertEqual(self.origin(domain=domain, port="8080", http_port="18081"),
+                         ("https://audesk.example.com:8080", "dns", 8080))
+
+    def test_internal_http_port_rejects_conflicts(self):
+        domain = "audesk.example.com"
+        for http_port in ("", "-1", "0", "65536", "1e3", "80", "443", "18080", "47990",
+                          "47984", "47989", "48010", "47998", "47999", "48000", "48089", "65000", "51820"):
+            with self.subTest(http_port=http_port), self.assertRaisesRegex(ValueError, "[Ii]nternal HTTP port"):
+                self.origin(domain=domain, http_port=http_port)
+        with self.assertRaisesRegex(ValueError, "WireGuard"):
+            self.origin(domain=domain, wg_port=18081, http_port="18081")
+        with self.assertRaisesRegex(ValueError, "HTTPS"):
+            self.origin(domain=domain, port="18081", http_port="18081")
+        with self.assertRaisesRegex(ValueError, "HTTPS"):
+            self.origin(mode="proxy", url="https://audesk.example.com:18081", http_port="18081")
+        self.gost.write_text('{"services":[{"addr":"0.0.0.0:18081"},{"addr":"[::]:18082"}]}', encoding="utf-8")
+        for http_port in ("18081", "18082"):
+            with self.subTest(http_port=http_port), self.assertRaisesRegex(ValueError, "existing GOST listener"):
+                self.origin(domain=domain, http_port=http_port)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -66,6 +67,81 @@ func (m *trackingTunnel) counts() (ensures, rebuilds int) {
 
 func (*trackingTunnel) EnsureFirewall(string, int) error { return nil }
 func (*trackingTunnel) RemoveFirewall() error            { return nil }
+
+type firewallFailureTunnel struct {
+	*trackingTunnel
+	firewallErr  error
+	removeErr    error
+	leaveRunning bool
+	removals     atomic.Int32
+}
+
+func (m *firewallFailureTunnel) EnsureFirewall(string, int) error { return m.firewallErr }
+
+func (m *firewallFailureTunnel) RemoveTunnel() error {
+	m.removals.Add(1)
+	if m.leaveRunning {
+		return m.removeErr
+	}
+	return m.trackingTunnel.RemoveTunnel()
+}
+
+func TestApplyTunnelWithdrawsCandidateOnFirewallFailure(t *testing.T) {
+	firewallErr := errors.New("test firewall policy unavailable")
+	stopErr := errors.New("test tunnel stop failed")
+	for _, scenario := range []struct {
+		name         string
+		leaveRunning bool
+		stopErr      error
+	}{
+		{name: "stopped"},
+		{name: "stop failed", leaveRunning: true, stopErr: stopErr},
+		{name: "stop claimed success", leaveRunning: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			a, cfg, tracking := newEndpointTestAgent(t, "http://localhost")
+			tunnel := &firewallFailureTunnel{trackingTunnel: tracking, firewallErr: firewallErr, removeErr: scenario.stopErr, leaveRunning: scenario.leaveRunning}
+			a.tunnel = tunnel
+			status, err := a.applyTunnel(cfg.tunnelConfig("auto"), cfg.ApolloHTTPPort)
+			if !errors.Is(err, firewallErr) || scenario.stopErr != nil && !errors.Is(err, scenario.stopErr) {
+				t.Fatalf("missing firewall or stop error: %v", err)
+			}
+			if scenario.leaveRunning && !strings.Contains(err.Error(), "still running") {
+				t.Fatalf("missing failed stop verification: %v", err)
+			}
+			if tunnel.removals.Load() != 1 || tunnel.Status().Running != scenario.leaveRunning {
+				t.Fatal("unexpected candidate tunnel state")
+			}
+			if status.Running || status.Connected || status.Error == "" || a.Snapshot().WireGuard != status {
+				t.Fatalf("firewall failure published a ready or stale status: %+v", status)
+			}
+		})
+	}
+}
+
+func TestWireGuardRecoveryWithdrawsTunnelOnFirewallFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"status":"ok","wg_connected":true}`)
+	}))
+	defer server.Close()
+	a, cfg, tracking := newEndpointTestAgent(t, server.URL)
+	// Simulate a tunnel that was running before the worker tried to revalidate policy.
+	if err := tracking.EnsureTunnel(cfg.tunnelConfig("auto")); err != nil {
+		t.Fatal(err)
+	}
+	tunnel := &firewallFailureTunnel{trackingTunnel: tracking, firewallErr: errors.New("test firewall policy unavailable")}
+	a.tunnel = tunnel
+	a.Start()
+	defer a.Stop()
+	waitForEndpoints(t, 4*time.Second, func() bool {
+		return a.Snapshot().ServerWireGuard.WGConnected
+	})
+	status := a.Snapshot().WireGuard
+	if tunnel.removals.Load() != 1 || tunnel.Status().Running || status.Running || status.Connected ||
+		!strings.Contains(status.Error, tunnel.firewallErr.Error()) {
+		t.Fatalf("worker kept an unsafe candidate or lost its firewall error: %+v", status)
+	}
+}
 
 func newEndpointTestAgent(t *testing.T, url string) (*Agent, HostConfig, *trackingTunnel) {
 	t.Helper()

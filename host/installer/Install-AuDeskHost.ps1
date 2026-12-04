@@ -12,14 +12,12 @@ param(
     [switch]$RestartFreshApollo,
     [string]$WireGuardBundleDir,
     [switch]$ConfigureApolloHooks,
-    [switch]$ForceWhileStreaming
+    [switch]$ForceWhileStreaming,
+    [switch]$PreflightOnly,
+    [switch]$PackagedInstall
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not $BinariesDir) { $BinariesDir = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'dist' }
-$InstallDir = [IO.Path]::GetFullPath($InstallDir)
-$DataDir = [IO.Path]::GetFullPath($DataDir)
-. (Join-Path $PSScriptRoot 'Stop-AuDeskExecutables.ps1')
 
 # Dedicated exit codes so Inno Setup can strictly distinguish zero-mutation preflight exits
 # (never triggering uninstall/cleanup) from post-mutation installation failures (P0 #03).
@@ -29,6 +27,28 @@ $EXIT_PREFLIGHT_ERROR     = 11
 function Resolve-NormalizedPath {
     param([Parameter(Mandatory = $true)][string]$Path)
     return [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+}
+
+function Resolve-AuDeskBinariesDir {
+    param([string]$Path, [string]$ScriptRoot)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        $parent = Split-Path -Parent $ScriptRoot
+        if (-not $parent) { return }
+        $root = Split-Path -Parent $parent
+        if (-not $root) { return }
+        $Path = Join-Path $root 'dist'
+    }
+    return [IO.Path]::GetFullPath($Path)
+}
+
+function Get-AuDeskApolloConfPaths {
+    param($Manifest, [string]$NewPath)
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($candidate in (@($Manifest.apollo_conf_paths) + @($Manifest.apollo_conf_path, $NewPath))) {
+        if ($candidate -isnot [string] -or $candidate -notmatch '^(?:[A-Za-z]:[\\/]|\\\\[^\\?.]+\\[^\\]+\\)') { continue }
+        try { $path = [IO.Path]::GetFullPath($candidate) } catch { continue }
+        if ([IO.Path]::GetFileName($path) -ieq 'sunshine.conf' -and $seen.Add($path)) { $path }
+    }
 }
 
 function Copy-FileIfDifferent {
@@ -146,6 +166,49 @@ function Wait-AuDeskTunnelRemoval {
     throw 'Timed out waiting for the AuDesk WireGuard tunnel and bundled process to exit.'
 }
 
+function Test-AuDeskAdministrator {
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-AuDeskApolloStreamState {
+    param([string]$PipeName = 'audesk-host-ipc')
+    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $PipeName, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
+    $reader = $null
+    try {
+        $pipe.Connect(2000)
+        # HTTP/1.0 closes the response without chunk framing.
+        $crlf = [Environment]::NewLine
+        $request = [Text.Encoding]::ASCII.GetBytes("GET /status HTTP/1.0$($crlf)Host: localhost$crlf$crlf")
+        if (-not $pipe.WriteAsync($request, 0, $request.Length).Wait(2000)) { return 'unknown' }
+        $reader = [IO.StreamReader]::new($pipe)
+        $read = $reader.ReadToEndAsync()
+        if (-not $read.Wait(3000)) { return 'unknown' }
+        $response = $read.GetAwaiter().GetResult()
+        $split = $response.IndexOf($crlf+$crlf)
+        if ($split -lt 0 -or $response -notmatch '\AHTTP/1\.[01] 200(?: |\r\n)') { return 'unknown' }
+        $apollo = ($response.Substring($split + 4) | ConvertFrom-Json).apollo
+        if ($apollo.stream_state -ceq 'active' -or $apollo.streaming -eq $true -or $apollo.stream_active -eq $true) {
+            return 'active'
+        }
+        if ($apollo.stream_state -ceq 'idle') { return 'idle' }
+        return 'unknown'
+    } catch {
+        return 'unknown'
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        $pipe.Dispose()
+    }
+}
+
+function Get-AuDeskHostServiceForPreflight {
+    try {
+        return Get-Service -Name 'AuDeskHostService' -ErrorAction Stop
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoServiceFoundForGivenName,*') { throw }
+    }
+}
+
 function Set-ExactDirectoryAcl {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -172,260 +235,19 @@ function Set-ExactDirectoryAcl {
     Set-Acl -LiteralPath $Path -AclObject $sec
 }
 
-# ======================== PHASE 0: ZERO-MUTATION PREFLIGHT ========================
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = [Security.Principal.WindowsPrincipal]::new($identity)
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    [Console]::Error.WriteLine('Install-AuDeskHost.ps1 requires an elevated Administrator PowerShell.')
-    exit $EXIT_PREFLIGHT_ERROR
-}
-
-$secretsDir = Join-Path $DataDir 'secrets'
-try {
-    Assert-NoReparsePoint -Path $secretsDir
-} catch {
-    [Console]::Error.WriteLine($_.Exception.Message)
-    exit $EXIT_PREFLIGHT_ERROR
-}
-
-# Host service and installer use the same Apollo installation and stream port offsets.
-$apolloDir = 'C:\Program Files\Apollo'
-if ($env:APOLLO_INSTALL_DIR -and $env:APOLLO_INSTALL_DIR.Trim()) {
-    $apolloDir = $env:APOLLO_INSTALL_DIR.Trim()
-}
-
-# Refuse install while Apollo is actively streaming, and fail closed if UDP table query errors.
-$activePorts = @()
-try {
-    $httpPort = 47989
-    $apolloConf = Join-Path $apolloDir 'config\sunshine.conf'
-    if (Test-Path -LiteralPath $apolloConf -PathType Leaf) {
-        foreach ($line in [IO.File]::ReadLines($apolloConf)) {
-            $port = 0
-            if ($line -match '^\s*port\s*=\s*(\+?\d+)\s*(?:#.*)?$' -and
-                [int]::TryParse($Matches[1], [ref]$port) -and $port -ge 6 -and $port -le 65514) {
-                $httpPort = $port
-            }
-        }
-    }
-    $mediaPorts = ($httpPort + 9)..($httpPort + 11)
-    $activePorts = @(Get-NetUDPEndpoint -ErrorAction Stop | Where-Object { $_.LocalPort -in $mediaPorts })
-} catch {
-    if (-not $ForceWhileStreaming) {
-        [Console]::Error.WriteLine("Unable to query active Apollo UDP stream ports (fail-closed): $_")
-        exit $EXIT_PREFLIGHT_ERROR
-    }
-    Write-Warning "UDP endpoint check failed, continuing because -ForceWhileStreaming was specified: $_"
-}
-if ($activePorts.Count -gt 0 -and -not $ForceWhileStreaming) {
-    [Console]::Error.WriteLine('Active Apollo stream detected on a media UDP port. Disconnect stream before installing or pass -ForceWhileStreaming.')
-    exit $EXIT_PREFLIGHT_STREAMING
-}
-
-$serviceExe = Join-Path $BinariesDir 'audesk-host-service.exe'
-$hookExe = Join-Path $BinariesDir 'audesk-hook.exe'
-$uiExe = Join-Path $BinariesDir 'audesk-host-ui.exe'
-foreach ($f in @($serviceExe, $hookExe, $uiExe)) {
-    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
-        [Console]::Error.WriteLine("Missing required binary: $f")
-        exit $EXIT_PREFLIGHT_ERROR
-    }
-}
-
-if (-not $WireGuardBundleDir) {
-    $stagedWireGuard = Join-Path $BinariesDir 'wireguard'
-    if (Test-Path -LiteralPath $stagedWireGuard -PathType Container) {
-        $WireGuardBundleDir = $stagedWireGuard
-    }
-}
-$wireGuardFiles = @('wireguard.exe', 'wg.exe')
-if ($WireGuardBundleDir) {
-    foreach ($name in $wireGuardFiles) {
-        if (-not (Test-Path -LiteralPath (Join-Path $WireGuardBundleDir $name) -PathType Leaf)) {
-            [Console]::Error.WriteLine("Incomplete WireGuard bundle: missing $name")
-            exit $EXIT_PREFLIGHT_ERROR
-        }
-    }
-}
-
-# Validate optional single operator SID (#05). Never grants broad Interactive Users (IU).
-$sidRegex = '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$'
-$resolvedOperatorSid = ''
-if (-not $AdminOnlyPipe) {
-    if ($OperatorSid -ne '') {
-        if ($OperatorSid -notmatch $sidRegex) {
-            [Console]::Error.WriteLine("Invalid -OperatorSid '$OperatorSid' (expected S-1-5-21-... user SID).")
-            exit $EXIT_PREFLIGHT_ERROR
-        }
-        $resolvedOperatorSid = $OperatorSid
-    } elseif ($identity.User.Value -match $sidRegex) {
-        $resolvedOperatorSid = $identity.User.Value
-    }
-}
-
-# ======================== PHASE 1: INSTALLATION MUTATIONS ========================
-# 1. Optionally install official Apollo (online/local SHA-256 verified) or legacy bundled runtime if absent.
-$apolloFreshInstalled = [bool]$RestartFreshApollo
-if ($InstallApollo) {
-    $apolloHelper = Join-Path $PSScriptRoot 'Install-Apollo.ps1'
-    if (Test-Path -LiteralPath $apolloHelper -PathType Leaf) {
-        try {
-            . $apolloHelper
-            $apolloResult = Invoke-ApolloInstallation -ApolloDir $apolloDir `
-                -DownloadUrl $ApolloDownloadUrl -LocalInstallerPath $ApolloInstallerPath `
-                -SearchDir $BinariesDir
-            Write-Host $apolloResult.Message
-            if ($apolloResult.Installed) { $apolloFreshInstalled = $true }
-        } catch {
-            Write-Warning "Optional official Apollo installation did not complete (continuing with AuDesk Host installation): $($_.Exception.Message)"
-        }
-    } else {
-        Write-Warning "Install-Apollo.ps1 helper not found beside Install-AuDeskHost.ps1; skipping optional Apollo install."
-    }
-} elseif ($ApolloBundleDir -and (Test-Path -LiteralPath $ApolloBundleDir -PathType Container) -and -not (Test-Path (Join-Path $apolloDir 'sunshine.exe'))) {
-    Write-Host "Installing bundled Apollo runtime to $apolloDir..."
-    New-Item -ItemType Directory -Force -Path $apolloDir | Out-Null
-    Copy-Item -Recurse -Force (Join-Path $ApolloBundleDir '*') $apolloDir
-    $vddInf = Get-ChildItem -Path (Join-Path $apolloDir 'drivers') -Recurse -Filter '*.inf' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($vddInf) {
-        & pnputil.exe /add-driver $vddInf.FullName /install | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "pnputil failed to install Apollo VDD driver (exit $LASTEXITCODE)" }
-    }
-    $apolloFreshInstalled = $true
-}
-
-# 2. Create protected ProgramData directory + strictly isolated secrets subdirectory with freshly replaced DACLs (#35).
-Assert-NoReparsePoint -Path $secretsDir
-New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
-$dataRules = @(
-    @{ Sid = 'S-1-5-18';     Rights = [System.Security.AccessControl.FileSystemRights]::FullControl },
-    @{ Sid = 'S-1-5-32-544'; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl }
-)
-if ($resolvedOperatorSid -ne '') {
-    $dataRules += @{ Sid = $resolvedOperatorSid; Rights = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute }
-}
-Set-ExactDirectoryAcl -Path $DataDir -Rules $dataRules
-
-Assert-NoReparsePoint -Path $secretsDir
-New-Item -ItemType Directory -Force -Path $secretsDir | Out-Null
-Set-ExactDirectoryAcl -Path $secretsDir -Rules @(
-    @{ Sid = 'S-1-5-18';     Rights = [System.Security.AccessControl.FileSystemRights]::FullControl },
-    @{ Sid = 'S-1-5-32-544'; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl }
-)
-
-# 3. Stop existing AuDeskHostService if present, deploy binaries without self-copy (#03).
-$svcName = 'AuDeskHostService'
-$service = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-if ($service) {
-    try {
-        if ($service.Status -notin @('Stopped', 'StopPending')) { $service.Stop() }
-        $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30))
-    } finally { $service.Dispose() }
-}
-Stop-AuDeskExecutables -InstallDir $InstallDir
-
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-$installedService = Join-Path $InstallDir 'audesk-host-service.exe'
-$installedHook = Join-Path $InstallDir 'audesk-hook.exe'
-$installedUI = Join-Path $InstallDir 'audesk-host-ui.exe'
-
-Copy-FileIfDifferent -Source $serviceExe -Destination $installedService
-Copy-FileIfDifferent -Source $hookExe -Destination $installedHook
-Copy-FileIfDifferent -Source $uiExe -Destination $installedUI
-
-$installedWireGuard = Join-Path $InstallDir 'wireguard'
-if ($WireGuardBundleDir) {
-    New-Item -ItemType Directory -Force -Path $installedWireGuard | Out-Null
-    $bundleChanged = $false
-    foreach ($name in $wireGuardFiles) {
-        $existing = Join-Path $installedWireGuard $name
-        $incoming = Join-Path $WireGuardBundleDir $name
-        if (-not (Test-Path -LiteralPath $existing -PathType Leaf) -or
-            (Get-FileHash -LiteralPath $incoming).Hash -ne (Get-FileHash -LiteralPath $existing).Hash) {
-            $bundleChanged = $true
-        }
-    }
-    $oldWireGuard = Join-Path $installedWireGuard 'wireguard.exe'
-    if ($bundleChanged) {
-        if (Get-Service -Name 'WireGuardTunnel$wg-audesk' -ErrorAction SilentlyContinue) {
-            if (-not (Test-Path -LiteralPath $oldWireGuard -PathType Leaf)) {
-                $oldWireGuard = 'C:\Program Files\WireGuard\wireguard.exe'
-            }
-            $remove = Start-Process -FilePath $oldWireGuard -ArgumentList '/uninstalltunnelservice', 'wg-audesk' -WindowStyle Hidden -Wait -PassThru
-            if ($remove.ExitCode -ne 0) { throw 'Could not stop the existing AuDesk WireGuard tunnel for upgrade.' }
-        }
-        Wait-AuDeskTunnelRemoval
-        foreach ($name in $wireGuardFiles) {
-            Copy-FileIfDifferent -Source (Join-Path $WireGuardBundleDir $name) -Destination (Join-Path $installedWireGuard $name)
-        }
-    }
-}
-
-# Write product install manifest for safe manifest-only uninstallation (#20).
-$manifestFiles = New-Object System.Collections.Generic.List[string]
-$manifestFiles.Add('audesk-host-service.exe')
-$manifestFiles.Add('audesk-hook.exe')
-$manifestFiles.Add('audesk-host-ui.exe')
-foreach ($name in $wireGuardFiles) {
-    if (Test-Path -LiteralPath (Join-Path $installedWireGuard $name) -PathType Leaf) {
-        $manifestFiles.Add((Join-Path 'wireguard' $name))
-    }
-}
-foreach ($relScript in @('scripts\Install-Apollo.ps1', 'scripts\Install-AuDeskHost.ps1', 'scripts\Uninstall-AuDeskHost.ps1', 'scripts\Stop-AuDeskExecutables.ps1')) {
-    if (Test-Path -LiteralPath (Join-Path $InstallDir $relScript) -PathType Leaf) {
-        $manifestFiles.Add($relScript)
-    }
-}
-$manifestObj = [ordered]@{
-    product        = 'AuDeskHost'
-    schema_version = 1
-    installed_at   = (Get-Date).ToUniversalTime().ToString('o')
-    files          = $manifestFiles.ToArray()
-}
-$manifestPath = Join-Path $InstallDir '.audesk-manifest.json'
-[System.IO.File]::WriteAllText($manifestPath, ($manifestObj | ConvertTo-Json -Depth 4), [System.Text.UTF8Encoding]::new($false))
-
-# 4. Register / update Windows Service (Session 0, auto-start) using split settings.json and scoped operator SID (#05, #35).
-#    Note: on upgrade from legacy config.json, audesk-host-service transparently migrates host_token into secrets\credentials.json and removes config.json.
-$settingsPath = Join-Path $DataDir 'settings.json'
-$logPath = Join-Path $DataDir 'host-service.log'
-$svcBinPath = '"{0}" -config "{1}" -log "{2}"' -f $installedService, $settingsPath, $logPath
-if ($resolvedOperatorSid -ne '') {
-    $svcBinPath += (' -operator-sid "{0}"' -f $resolvedOperatorSid)
-}
-
-if (-not (Get-Service -Name $svcName -ErrorAction SilentlyContinue)) {
-    Set-ServiceBinaryPath -Action create -Name $svcName -BinaryPath $svcBinPath
-    & sc.exe description $svcName "AuDesk WireGuard and LAN Discovery Service" | Out-Null
-    & sc.exe failure $svcName reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
-} else {
-    Set-ServiceBinaryPath -Action config -Name $svcName -BinaryPath $svcBinPath
-}
-
-# Withdraw only the obsolete AuDesk-owned firewall rules from previous releases.
-foreach ($name in @('AuDesk-Host-ICE-UDP-Wireless', 'AuDesk-Host-ICE-UDP-Wired', 'AuDesk-Host-LAN-Probe-49017')) {
-    Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-}
-New-NetFirewallRule -Name 'AuDesk-Host-LAN-Probe-49017' -DisplayName 'AuDesk Host LAN Probe' `
-    -Direction Inbound -Action Allow -Protocol UDP -LocalPort 49017 -RemoteAddress LocalSubnet4 `
-    -Program $installedService | Out-Null
-
-# 6. Register Tray UI startup shortcut in HKLM Run (starts minimized to tray).
-Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' `
-    -Name 'AuDeskHostUI' -Value ('"{0}" -minimized' -f $installedUI)
-
-# 7. Optionally merge AuDesk Apollo hooks into sunshine.conf while preserving existing user commands (#20).
-if ($ConfigureApolloHooks) {
+function Set-AuDeskApolloHooks {
+    param([string]$ApolloDir, [string]$InstalledHook, [System.Collections.IDictionary]$Manifest, [string]$ManifestPath)
     $apolloExe = Join-Path $apolloDir 'sunshine.exe'
     $confDir = Join-Path $apolloDir 'config'
     $confPath = Join-Path $confDir 'sunshine.conf'
+    Assert-NoReparsePoint -Path $confPath
     $confExists = Test-Path -LiteralPath $confPath -PathType Leaf
     if ($confExists -or (Test-Path -LiteralPath $apolloExe -PathType Leaf)) {
         $rawLines = @()
         $backup = ''
         if ($confExists) {
-            $backup = $confPath + '.pre-audesk-' + (Get-Date -Format 'yyyyMMddHHmmss')
-            Copy-Item -LiteralPath $confPath -Destination $backup
+            $backup = $confPath + '.pre-audesk-' + (Get-Date -Format 'yyyyMMddHHmmssfffffff')
+            [IO.File]::Copy($confPath, $backup)
             $rawLines = @([System.IO.File]::ReadAllLines($confPath))
         } else {
             New-Item -ItemType Directory -Force -Path $confDir | Out-Null
@@ -496,19 +318,331 @@ if ($ConfigureApolloHooks) {
             Write-Host "Created fresh $confPath with AuDesk hooks."
         }
 
-        if ($apolloFreshInstalled) {
-            $apolloSvc = Get-Service -Name 'ApolloService' -ErrorAction SilentlyContinue
-            if ($apolloSvc) {
-                try {
-                    if ($apolloSvc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running) {
-                        Restart-Service -Name 'ApolloService' -ErrorAction Stop
-                        Write-Host 'Restarted freshly installed ApolloService to load AuDesk hooks.'
-                    }
-                } catch {
-                    Write-Warning "Freshly installed ApolloService could not be restarted automatically: $($_.Exception.Message)"
-                } finally {
-                    $apolloSvc.Dispose()
+        $Manifest.apollo_conf_paths = @(Get-AuDeskApolloConfPaths -Manifest $Manifest -NewPath $confPath)
+        $Manifest.apollo_conf_path = [IO.Path]::GetFullPath($confPath)
+        Save-AuDeskInstallManifest -Path $ManifestPath -Manifest $Manifest
+        return $true
+    }
+    return $false
+}
+
+function Save-AuDeskInstallManifest {
+    param([string]$Path, [System.Collections.IDictionary]$Manifest)
+    Assert-NoReparsePoint -Path $Path
+    [IO.File]::WriteAllText($Path, ($Manifest | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+}
+
+# ======================== PHASE 0: ZERO-MUTATION PREFLIGHT ========================
+if (-not (Test-AuDeskAdministrator)) {
+    [Console]::Error.WriteLine('Install-AuDeskHost.ps1 requires an elevated Administrator PowerShell.')
+    exit $EXIT_PREFLIGHT_ERROR
+}
+
+$apolloDir = 'C:\Program Files\Apollo'
+if ($env:APOLLO_INSTALL_DIR -and $env:APOLLO_INSTALL_DIR.Trim()) { $apolloDir = $env:APOLLO_INSTALL_DIR.Trim() }
+$wireGuardFiles = @('wireguard.exe', 'wg.exe')
+$managedScripts = @('scripts\Install-Apollo.ps1', 'scripts\Install-AuDeskHost.ps1', 'scripts\Uninstall-AuDeskHost.ps1',
+    'scripts\Stop-AuDeskExecutables.ps1', 'scripts\Firewall-AuDesk.ps1')
+$managedBinaries = @('audesk-host-service.exe', 'audesk-hook.exe', 'audesk-host-ui.exe')
+try {
+    $InstallDir = [IO.Path]::GetFullPath($InstallDir)
+    $DataDir = [IO.Path]::GetFullPath($DataDir)
+    $secretsDir = Join-Path $DataDir 'secrets'
+    $apolloDir = [IO.Path]::GetFullPath($apolloDir)
+    $apolloConf = Join-Path $apolloDir 'config\sunshine.conf'
+    $manifestPath = Join-Path $InstallDir '.audesk-manifest.json'
+    Assert-NoReparsePoint -Path $InstallDir
+    Assert-NoReparsePoint -Path $DataDir
+    Assert-NoReparsePoint -Path $secretsDir
+    Assert-NoReparsePoint -Path $apolloConf
+    $installPaths = $managedBinaries + $managedScripts + @('scripts', 'wireguard', '.audesk-manifest.json')
+    $installPaths += $wireGuardFiles | ForEach-Object { Join-Path 'wireguard' $_ }
+    foreach ($relative in $installPaths) {
+        Assert-NoReparsePoint -Path (Join-Path $InstallDir $relative)
+    }
+    foreach ($relative in @('settings.json', 'config.json', 'credentials.json', 'secrets\credentials.json',
+        'secrets\wg-audesk.conf', 'host-service.log', 'host-service.log.prev', 'autolock-state.json')) {
+        Assert-NoReparsePoint -Path (Join-Path $DataDir $relative)
+    }
+    if (Test-Path -LiteralPath $InstallDir -PathType Container) {
+        Get-ChildItem -LiteralPath $InstallDir -Filter 'unins*' -Force |
+            ForEach-Object { Assert-NoReparsePoint -Path $_.FullName }
+    }
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit $EXIT_PREFLIGHT_ERROR
+}
+
+# Both probes must confirm idle when the host service is running.
+try {
+    $httpPort = 47989
+    if (Test-Path -LiteralPath $apolloConf -PathType Leaf) {
+        foreach ($line in [IO.File]::ReadLines($apolloConf)) {
+            $port = 0
+            if ($line -match '^\s*port\s*=\s*(\+?\d+)\s*(?:#.*)?$' -and
+                [int]::TryParse($Matches[1], [ref]$port) -and $port -ge 6 -and $port -le 65514) {
+                $httpPort = $port
+            }
+        }
+    }
+    $mediaPorts = ($httpPort + 9)..($httpPort + 11)
+    $activePorts = @(Get-NetUDPEndpoint -ErrorAction Stop | Where-Object { $_.LocalPort -in $mediaPorts })
+    $service = Get-AuDeskHostServiceForPreflight
+    $streamState = 'idle'
+    if ($service) {
+        try {
+            if ($service.Status -eq 'Running') {
+                $streamState = Get-AuDeskApolloStreamState
+            } else {
+                $streamState = 'unknown'
+            }
+        } finally { $service.Dispose() }
+    }
+} catch {
+    [Console]::Error.WriteLine('Could not verify the Apollo UDP endpoints or query AuDesk Host service status.')
+    exit $EXIT_PREFLIGHT_ERROR
+}
+if (($activePorts.Count -gt 0 -or $streamState -ne 'idle') -and -not $ForceWhileStreaming) {
+    [Console]::Error.WriteLine('Apollo is streaming or its stream state could not be confirmed. Disconnect any streams and retry.')
+    exit $EXIT_PREFLIGHT_STREAMING
+}
+if ($PreflightOnly) { exit 0 }
+
+try {
+    $BinariesDir = Resolve-AuDeskBinariesDir -Path $BinariesDir -ScriptRoot $PSScriptRoot
+    if (-not $BinariesDir -or -not (Test-Path -LiteralPath $BinariesDir -PathType Container)) {
+        throw 'Missing binary directory.'
+    }
+} catch {
+    [Console]::Error.WriteLine('A valid AuDesk binary directory is required. Pass -BinariesDir explicitly.')
+    exit $EXIT_PREFLIGHT_ERROR
+}
+
+$serviceExe = Join-Path $BinariesDir 'audesk-host-service.exe'
+$hookExe = Join-Path $BinariesDir 'audesk-hook.exe'
+$uiExe = Join-Path $BinariesDir 'audesk-host-ui.exe'
+foreach ($f in @($serviceExe, $hookExe, $uiExe)) {
+    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
+        [Console]::Error.WriteLine("Missing required binary: $f")
+        exit $EXIT_PREFLIGHT_ERROR
+    }
+}
+
+if (-not $WireGuardBundleDir) {
+    $stagedWireGuard = Join-Path $BinariesDir 'wireguard'
+    if (Test-Path -LiteralPath $stagedWireGuard -PathType Container) {
+        $WireGuardBundleDir = $stagedWireGuard
+    }
+}
+if ($WireGuardBundleDir) {
+    foreach ($name in $wireGuardFiles) {
+        if (-not (Test-Path -LiteralPath (Join-Path $WireGuardBundleDir $name) -PathType Leaf)) {
+            [Console]::Error.WriteLine("Incomplete WireGuard bundle: missing $name")
+            exit $EXIT_PREFLIGHT_ERROR
+        }
+    }
+}
+
+# Validate optional single operator SID (#05). Never grants broad Interactive Users (IU).
+$sidRegex = '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$'
+$resolvedOperatorSid = ''
+if (-not $AdminOnlyPipe) {
+    if ($OperatorSid -ne '') {
+        if ($OperatorSid -notmatch $sidRegex) {
+            [Console]::Error.WriteLine("Invalid -OperatorSid '$OperatorSid' (expected S-1-5-21-... user SID).")
+            exit $EXIT_PREFLIGHT_ERROR
+        }
+        $resolvedOperatorSid = $OperatorSid
+    } else {
+        $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        if ($userSid -match $sidRegex) { $resolvedOperatorSid = $userSid }
+    }
+}
+
+# ======================== PHASE 1: INSTALLATION MUTATIONS ========================
+. (Join-Path $PSScriptRoot 'Stop-AuDeskExecutables.ps1')
+$firewallHelper = Join-Path $PSScriptRoot 'Firewall-AuDesk.ps1'
+if (-not (Test-Path -LiteralPath $firewallHelper -PathType Leaf)) {
+    $firewallHelper = Join-Path (Split-Path -Parent $PSScriptRoot) 'wg\Firewall-AuDesk.ps1'
+}
+. $firewallHelper
+# Stop the running host as soon as the final preflight has passed.
+$svcName = 'AuDeskHostService'
+$service = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+if ($service) {
+    try {
+        if ($service.Status -notin @('Stopped', 'StopPending')) { $service.Stop() }
+        $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30))
+    } finally { $service.Dispose() }
+}
+Stop-AuDeskExecutables -InstallDir $InstallDir
+
+
+# 1. Optionally install official Apollo (online/local SHA-256 verified) or legacy bundled runtime if absent.
+$apolloFreshInstalled = [bool]$RestartFreshApollo
+if ($InstallApollo) {
+    $apolloHelper = Join-Path $PSScriptRoot 'Install-Apollo.ps1'
+    if (Test-Path -LiteralPath $apolloHelper -PathType Leaf) {
+        try {
+            # The helper's script parameters would overwrite $apolloDir if loaded here.
+            $apolloResult = & {
+                param($helper, $targetDir, $sourceUrl, $installerPath, $searchPath)
+                . $helper
+                Invoke-ApolloInstallation -ApolloDir $targetDir -DownloadUrl $sourceUrl `
+                    -LocalInstallerPath $installerPath -SearchDir $searchPath
+            } $apolloHelper $apolloDir $ApolloDownloadUrl $ApolloInstallerPath $BinariesDir
+            Write-Host $apolloResult.Message
+            if ($apolloResult.Installed) { $apolloFreshInstalled = $true }
+        } catch {
+            Write-Warning "Optional official Apollo installation did not complete (continuing with AuDesk Host installation): $($_.Exception.Message)"
+        }
+    } else {
+        Write-Warning "Install-Apollo.ps1 helper not found beside Install-AuDeskHost.ps1; skipping optional Apollo install."
+    }
+} elseif ($ApolloBundleDir -and (Test-Path -LiteralPath $ApolloBundleDir -PathType Container) -and -not (Test-Path (Join-Path $apolloDir 'sunshine.exe'))) {
+    Write-Host "Installing bundled Apollo runtime to $apolloDir..."
+    New-Item -ItemType Directory -Force -Path $apolloDir | Out-Null
+    Copy-Item -Recurse -Force (Join-Path $ApolloBundleDir '*') $apolloDir
+    $vddInf = Get-ChildItem -Path (Join-Path $apolloDir 'drivers') -Recurse -Filter '*.inf' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($vddInf) {
+        & pnputil.exe /add-driver $vddInf.FullName /install | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "pnputil failed to install Apollo VDD driver (exit $LASTEXITCODE)" }
+    }
+    $apolloFreshInstalled = $true
+}
+
+# 2. Create protected ProgramData directory + strictly isolated secrets subdirectory with freshly replaced DACLs (#35).
+Assert-NoReparsePoint -Path $secretsDir
+New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+$dataRules = @(
+    @{ Sid = 'S-1-5-18';     Rights = [System.Security.AccessControl.FileSystemRights]::FullControl },
+    @{ Sid = 'S-1-5-32-544'; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl }
+)
+if ($resolvedOperatorSid -ne '') {
+    $dataRules += @{ Sid = $resolvedOperatorSid; Rights = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute }
+}
+Set-ExactDirectoryAcl -Path $DataDir -Rules $dataRules
+
+Assert-NoReparsePoint -Path $secretsDir
+New-Item -ItemType Directory -Force -Path $secretsDir | Out-Null
+Set-ExactDirectoryAcl -Path $secretsDir -Rules @(
+    @{ Sid = 'S-1-5-18';     Rights = [System.Security.AccessControl.FileSystemRights]::FullControl },
+    @{ Sid = 'S-1-5-32-544'; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl }
+)
+
+# 3. Deploy binaries without self-copy (#03).
+
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+$installedService = Join-Path $InstallDir 'audesk-host-service.exe'
+$installedHook = Join-Path $InstallDir 'audesk-hook.exe'
+$installedUI = Join-Path $InstallDir 'audesk-host-ui.exe'
+
+Copy-FileIfDifferent -Source $serviceExe -Destination $installedService
+Copy-FileIfDifferent -Source $hookExe -Destination $installedHook
+Copy-FileIfDifferent -Source $uiExe -Destination $installedUI
+
+$installedWireGuard = Join-Path $InstallDir 'wireguard'
+if ($WireGuardBundleDir) {
+    New-Item -ItemType Directory -Force -Path $installedWireGuard | Out-Null
+    $bundleChanged = $false
+    foreach ($name in $wireGuardFiles) {
+        $existing = Join-Path $installedWireGuard $name
+        $incoming = Join-Path $WireGuardBundleDir $name
+        if (-not (Test-Path -LiteralPath $existing -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $incoming).Hash -ne (Get-FileHash -LiteralPath $existing).Hash) {
+            $bundleChanged = $true
+        }
+    }
+    $oldWireGuard = Join-Path $installedWireGuard 'wireguard.exe'
+    if ($bundleChanged) {
+        if (Get-Service -Name 'WireGuardTunnel$wg-audesk' -ErrorAction SilentlyContinue) {
+            if (-not (Test-Path -LiteralPath $oldWireGuard -PathType Leaf)) {
+                $oldWireGuard = 'C:\Program Files\WireGuard\wireguard.exe'
+            }
+            $remove = Start-Process -FilePath $oldWireGuard -ArgumentList '/uninstalltunnelservice', 'wg-audesk' -WindowStyle Hidden -Wait -PassThru
+            if ($remove.ExitCode -ne 0) { throw 'Could not stop the existing AuDesk WireGuard tunnel for upgrade.' }
+        }
+        Wait-AuDeskTunnelRemoval
+        foreach ($name in $wireGuardFiles) {
+            Copy-FileIfDifferent -Source (Join-Path $WireGuardBundleDir $name) -Destination (Join-Path $installedWireGuard $name)
+        }
+    }
+}
+
+# Write product install manifest for safe manifest-only uninstallation (#20).
+$manifestFiles = New-Object System.Collections.Generic.List[string]
+foreach ($binary in $managedBinaries) { $manifestFiles.Add($binary) }
+foreach ($name in $wireGuardFiles) {
+    if (Test-Path -LiteralPath (Join-Path $installedWireGuard $name) -PathType Leaf) {
+        $manifestFiles.Add((Join-Path 'wireguard' $name))
+    }
+}
+foreach ($relScript in $managedScripts) {
+    if ($PackagedInstall -or (Test-Path -LiteralPath (Join-Path $InstallDir $relScript) -PathType Leaf)) {
+        $manifestFiles.Add($relScript)
+    }
+}
+$manifestObj = [ordered]@{
+    product        = 'AuDeskHost'
+    schema_version = 1
+    installed_at   = (Get-Date).ToUniversalTime().ToString('o')
+    files          = $manifestFiles.ToArray()
+}
+if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+    try {
+        $previousManifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+        if ($previousManifest.product -eq 'AuDeskHost') {
+            $manifestObj.apollo_conf_paths = @(Get-AuDeskApolloConfPaths -Manifest $previousManifest)
+            if ($previousManifest.apollo_conf_path -is [string]) {
+                $manifestObj.apollo_conf_path = $previousManifest.apollo_conf_path
+            }
+        }
+    } catch {
+        Write-Warning 'Existing AuDesk install manifest could not be read.'
+    }
+}
+Save-AuDeskInstallManifest -Path $manifestPath -Manifest $manifestObj
+
+# 4. Register / update Windows Service (Session 0, auto-start) using split settings.json and scoped operator SID (#05, #35).
+#    Note: on upgrade from legacy config.json, audesk-host-service transparently migrates host_token into secrets\credentials.json and removes config.json.
+$settingsPath = Join-Path $DataDir 'settings.json'
+$logPath = Join-Path $DataDir 'host-service.log'
+$svcBinPath = '"{0}" -config "{1}" -log "{2}"' -f $installedService, $settingsPath, $logPath
+if ($resolvedOperatorSid -ne '') {
+    $svcBinPath += (' -operator-sid "{0}"' -f $resolvedOperatorSid)
+}
+
+if (-not (Get-Service -Name $svcName -ErrorAction SilentlyContinue)) {
+    Set-ServiceBinaryPath -Action create -Name $svcName -BinaryPath $svcBinPath
+    & sc.exe description $svcName "AuDesk WireGuard and LAN Discovery Service" | Out-Null
+    & sc.exe failure $svcName reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
+} else {
+    Set-ServiceBinaryPath -Action config -Name $svcName -BinaryPath $svcBinPath
+}
+
+Set-AuDeskFirewallRules -Remove $AuDeskHostFirewallNames -Add @{
+    Name = 'AuDesk-Host-LAN-Probe-49017'; DisplayName = 'AuDesk Host LAN Probe'
+    Action = 'Allow'; Protocol = 'UDP'; LocalPort = 49017; RemoteAddress = 'LocalSubnet4'; Program = $installedService
+}
+
+# 6. Register Tray UI startup shortcut in HKLM Run (starts minimized to tray).
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' `
+    -Name 'AuDeskHostUI' -Value ('"{0}" -minimized' -f $installedUI)
+
+# Configure and restart fresh Apollo automatically. An existing Apollo requires the explicit task.
+if ($ConfigureApolloHooks -or $apolloFreshInstalled) {
+    if ((Set-AuDeskApolloHooks -ApolloDir $apolloDir -InstalledHook $installedHook -Manifest $manifestObj -ManifestPath $manifestPath) -and $apolloFreshInstalled) {
+        $apolloSvc = Get-Service -Name 'ApolloService' -ErrorAction SilentlyContinue
+        if ($apolloSvc) {
+            try {
+                if ($apolloSvc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running) {
+                    Restart-Service -Name 'ApolloService' -ErrorAction Stop
+                    Write-Host 'Restarted freshly installed ApolloService to load AuDesk hooks.'
                 }
+            } catch {
+                Write-Warning "Freshly installed ApolloService could not be restarted automatically: $($_.Exception.Message)"
+            } finally {
+                $apolloSvc.Dispose()
             }
         }
     }

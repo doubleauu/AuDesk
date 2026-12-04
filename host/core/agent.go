@@ -267,6 +267,8 @@ func (a *Agent) Enroll(ctx context.Context, serverURL, enrollToken, hostName, ap
 		return PublicConfig{}, err
 	}
 
+	// Keep the last persisted credential in memory until both config files
+	// have been saved. The server accepts that credential for rotation retries.
 	if err := SaveConfig(a.opts.ConfigPath, candidate); err != nil {
 		if !rotating {
 			cleanup, cancel := context.WithTimeout(context.Background(), 12*time.Second)

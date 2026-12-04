@@ -22,10 +22,10 @@ AuDesk 是一套面向 [Apollo](https://github.com/ClassicOldSong/Apollo) 串流
 **方式一：无域名纯 IP 自动 HTTPS（最简单，复制即跑）**
 
 ```bash
-# 国际源（GitHub，失败自动回退 CNB 大陆镜像）
+# 默认（二进制优先从 GitHub 下载，失败回退 CNB）
 curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy/deploy-vps.sh | sudo bash
 
-# 中国大陆免代理直连（CNB 镜像，优先拉取大陆源）
+# CNB 镜像（二进制优先从 CNB 下载）
 curl -fsSL https://cnb.cool/doubleauu/AuDesk/-/git/raw/main/server/deploy/deploy-vps.sh | sudo bash -s -- --mirror cnb
 ```
 
@@ -41,7 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy
 curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy/deploy-vps.sh | sudo bash -s -- --https proxy --public-url https://remote.example.com
 ```
 
-> 使用中国大陆镜像时，可将上述命令中的脚本地址替换为 `https://cnb.cool/doubleauu/AuDesk/-/git/raw/main/server/deploy/deploy-vps.sh` 并追加 `--mirror cnb`。服务端与 GOST 均强制校验 SHA-256，绝不信任未校验文件。
+> `--mirror cnb` 优先从 CNB 下载二进制。服务端版本与摘要默认由 GitHub 提供。若部署机器无法访问 GitHub，请同时传入已独立核验的 `--version <tag> --server-sha256 <sha256>`。
 
 部署完成后，查看用于绑定电脑的首次注册令牌：
 
@@ -69,8 +69,9 @@ sudo cat /var/lib/audesk/enroll-token.txt
 
 可在 `sudo bash -s --` 后追加常用参数：
 
-- `--mirror auto|cnb|github`：下载源策略（默认 `auto`，GitHub 失败自动回退 CNB；中国大陆服务器推荐 `--mirror cnb`）
+- `--mirror auto|cnb|github`：服务端和 GOST 二进制下载顺序。`auto` 优先 GitHub，`cnb` 优先 CNB
 - `--https-port 8443`：自定义 HTTPS 控制面端口（非 443 时注册地址和配对链接会自动带上端口）
+- `--http-port 18081`：指定控制面的内部回环 HTTP 端口。默认使用 `8080`，升级时可继承已保存的端口。若其他进程占用该端口，部署会在安装依赖前中止。
 - `--wg-port 3479`：自定义 WireGuard 监听端口
 - `--ipv4 none` 或 `--ipv6 none`：关闭对应地址族的中转；如公网 IPv6 与网卡监听地址不同，可指定 `--bind-ipv6 <地址>`
 - `--version v0.2.0`：安装指定版本的 Release（默认安装 `latest`）

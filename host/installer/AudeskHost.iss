@@ -1,4 +1,4 @@
-; AuDesk Host installer for Inno Setup 6.
+﻿; AuDesk Host installer for Inno Setup 6.
 
 #define MyAppName "AuDesk Host"
 #ifndef MyAppVersion
@@ -31,6 +31,7 @@ OutputBaseFilename=AuDesk-Host-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+CloseApplications=no
 SetupIconFile=..\ui\build\windows\icon.ico
 
 [Languages]
@@ -44,24 +45,28 @@ Name: "installapollo"; Description: "Download and install official Apollo {#Offi
 Name: "desktopicon"; Description: "Create a desktop shortcut / 创建桌面快捷方式"; Flags: unchecked
 Name: "configurehooks"; Description: "Configure Apollo hooks / 配置 Apollo 钩子"; Flags: unchecked
 
-; Stage executables in {tmp}\audesk-stage so Install-AuDeskHost.ps1 is the sole layer
-; deploying binaries into {app} (prevents same-file Copy-Item failures, #03).
+[Dirs]
+Name: "{app}"; Flags: uninsalwaysuninstall
+
+; PrepareToInstall extracts the payload to {tmp}. PowerShell owns binary deployment.
 [Files]
-Source: "{#StageDir}\audesk-host-service.exe"; DestDir: "{tmp}\audesk-stage"; Flags: ignoreversion deleteafterinstall
-Source: "{#StageDir}\audesk-hook.exe"; DestDir: "{tmp}\audesk-stage"; Flags: ignoreversion deleteafterinstall
-Source: "{#StageDir}\audesk-host-ui.exe"; DestDir: "{tmp}\audesk-stage"; Flags: ignoreversion deleteafterinstall
+Source: "Install-AuDeskHost.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "Install-Apollo.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "Stop-AuDeskExecutables.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "..\wg\Firewall-AuDesk.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "Uninstall-AuDeskHost.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "{#StageDir}\audesk-host-service.exe"; Flags: dontcopy
+Source: "{#StageDir}\audesk-hook.exe"; Flags: dontcopy
+Source: "{#StageDir}\audesk-host-ui.exe"; Flags: dontcopy
 #if FileExists(StageDir + "\wireguard\wireguard.exe") && FileExists(StageDir + "\wireguard\wg.exe")
-Source: "{#StageDir}\wireguard\wireguard.exe"; DestDir: "{tmp}\audesk-stage\wireguard"; Flags: ignoreversion deleteafterinstall
-Source: "{#StageDir}\wireguard\wg.exe"; DestDir: "{tmp}\audesk-stage\wireguard"; Flags: ignoreversion deleteafterinstall
+Source: "{#StageDir}\wireguard\wireguard.exe"; Flags: dontcopy
+Source: "{#StageDir}\wireguard\wg.exe"; Flags: dontcopy
+#define BundleWireGuard
 #else
 #ifndef AllowUnbundledWireGuard
 #error "Missing dist\wireguard binaries. Run Stage-WireGuard.ps1 first or define AllowUnbundledWireGuard."
 #endif
 #endif
-Source: "Install-Apollo.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "Stop-AuDeskExecutables.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "Uninstall-AuDeskHost.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "Install-AuDeskHost.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion; AfterInstall: RunAuDeskHostInstaller
 
 [Icons]
 Name: "{group}\AuDesk Host"; Filename: "{app}\audesk-host-ui.exe"
@@ -87,9 +92,7 @@ var
   ApolloDownloadPage: TDownloadWizardPage;
   ApolloBrowseButton: TNewButton;
   PreparedApolloInstaller: String;
-  ApolloPreparedAttempted: Boolean;
   ApolloInstallSkipped: Boolean;
-  ApolloFreshInstalled: Boolean;
   ApolloWarningMsg: String;
 
 function DidHostInstallSucceed: Boolean;
@@ -168,16 +171,47 @@ begin
   Result := not IsApolloInstalled;
 end;
 
+function RedactUrlForLog(const Url: String): String;
+var
+  S, Host: String;
+  I, P: Integer;
+begin
+  Result := '(invalid HTTPS host)';
+  S := Trim(Url);
+  if CompareText(Copy(S, 1, 8), 'https://') <> 0 then Exit;
+  I := 9;
+  while (I <= Length(S)) and (Pos(S[I], '/?#') = 0) do I := I + 1;
+  Host := Copy(S, 9, I - 9);
+  if Host = '' then Exit;
+  if Pos('@', Host) > 0 then Exit;
+  if Host[1] = '[' then
+  begin
+    P := Pos(']', Host);
+    if P = 0 then Exit;
+    Host := Copy(Host, 1, P);
+  end
+  else
+  begin
+    P := Pos(':', Host);
+    if P > 0 then Host := Copy(Host, 1, P - 1);
+  end;
+  if Host = '' then Exit;
+  for I := 1 to Length(Host) do
+    if Pos(Lowercase(Host[I]), 'abcdefghijklmnopqrstuvwxyz0123456789-.[]:') = 0 then Exit;
+  Result := 'https://' + Host;
+end;
+
 function IsValidHttpsUrl(const Url: String): Boolean;
 var
   S: String;
+  I: Integer;
 begin
+  Result := False;
   S := Trim(Url);
-  Result := (Length(S) > 8) and
-            (CompareText(Copy(S, 1, 8), 'https://') = 0) and
-            (Pos(' ', S) = 0) and
-            (Pos(#9, S) = 0) and
-            (Pos('@', Copy(S, 9, Length(S))) = 0);
+  if RedactUrlForLog(S) = '(invalid HTTPS host)' then Exit;
+  for I := 1 to Length(S) do
+    if (Ord(S[I]) <= 32) or (S[I] = '\') then Exit;
+  Result := True;
 end;
 
 function VerifyApolloSha256(const FilePath: String; var ActualSha: String): Boolean;
@@ -226,9 +260,7 @@ var
   ButtonWidth: Integer;
 begin
   PreparedApolloInstaller := '';
-  ApolloPreparedAttempted := False;
   ApolloInstallSkipped := False;
-  ApolloFreshInstalled := False;
   ApolloWarningMsg := '';
 
   ApolloSourcePage := CreateInputQueryPage(
@@ -253,6 +285,7 @@ begin
   ApolloBrowseButton.OnClick := @OnApolloBrowseClick;
 
   ParamUrl := Trim(ExpandConstant('{param:APOLLOURL|}'));
+  if ParamUrl = '' then ParamUrl := Trim(GetEnv('AUDESK_APOLLO_URL'));
   ParamLocal := Trim(ExpandConstant('{param:APOLLOINSTALLER|}'));
   if ParamUrl <> '' then
     ApolloSourcePage.Values[0] := ParamUrl;
@@ -279,15 +312,37 @@ begin
     Result := (not ShouldOfferApolloInstall) or (not WizardIsTaskSelected('installapollo'));
 end;
 
+function DownloadCustomApollo(const Url: String): Boolean;
+var
+  UrlFile, Params: String;
+  UrlLines: TArrayOfString;
+  DownloadCode: Integer;
+begin
+  Result := False;
+  UrlFile := ExpandConstant('{tmp}\apollo-mirror-url.txt');
+  try
+    SetArrayLength(UrlLines, 1);
+    UrlLines[0] := Url;
+    if not SaveStringsToUTF8File(UrlFile, UrlLines, False) then Exit;
+    Params := '-NoProfile -ExecutionPolicy Bypass -File "' +
+      ExpandConstant('{tmp}\Install-Apollo.ps1') + '" -DownloadOnly -DownloadUrlFile "' +
+      UrlFile + '" -TempDir "' + ExpandConstant('{tmp}') + '"';
+    if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      Params, '', SW_HIDE, ewWaitUntilTerminated, DownloadCode) then
+      Result := DownloadCode = 0;
+  finally
+    DeleteFile(UrlFile);
+  end;
+end;
+
 function PrepareApolloBeforeInstall: Boolean;
 var
-  MirrorUrl, LocalPath, DownloadedPath, ActualSha, ErrText, MirrorMode: String;
+  MirrorUrl, LocalPath, DownloadedPath, ActualSha, ErrText, MirrorMode, SafeHost: String;
   CandidateUrls: array of String;
   I: Integer;
   DownloadOk: Boolean;
 begin
   Result := True;
-  ApolloPreparedAttempted := True;
   PreparedApolloInstaller := '';
   ApolloInstallSkipped := False;
   ApolloWarningMsg := '';
@@ -321,7 +376,6 @@ begin
         Exit;
       end;
       Result := False;
-      ApolloPreparedAttempted := False;
       Exit;
     end;
 
@@ -348,7 +402,6 @@ begin
         Exit;
       end;
       Result := False;
-      ApolloPreparedAttempted := False;
       Exit;
     end;
 
@@ -371,7 +424,6 @@ begin
       end;
       MsgBox('自定义镜像地址必须是有效的 https:// 地址，请返回修改或留空使用默认双源下载。', mbError, MB_OK);
       Result := False;
-      ApolloPreparedAttempted := False;
       Exit;
     end;
     SetArrayLength(CandidateUrls, 1);
@@ -408,23 +460,34 @@ begin
     for I := 0 to GetArrayLength(CandidateUrls) - 1 do
     begin
       DeleteFile(DownloadedPath);
-      ApolloDownloadPage.Clear;
-      ApolloDownloadPage.Add(CandidateUrls[I], OfficialApolloFileName, OfficialApolloSha256);
+      SafeHost := RedactUrlForLog(CandidateUrls[I]);
       try
-        Log('Attempting official Apollo download from: ' + CandidateUrls[I]);
-        ApolloDownloadPage.Download;
+        Log('Attempting official Apollo download from ' + SafeHost);
+        if MirrorUrl <> '' then
+        begin
+          // Inno's native downloader logs URLs. Keep signed custom URLs out of it.
+          if not DownloadCustomApollo(MirrorUrl) then
+            RaiseException('Custom Apollo download or checksum verification failed.');
+        end
+        else
+        begin
+          ApolloDownloadPage.Clear;
+          ApolloDownloadPage.Add(CandidateUrls[I], OfficialApolloFileName, OfficialApolloSha256);
+          ApolloDownloadPage.Download;
+        end;
         if not VerifyApolloSha256(DownloadedPath, ActualSha) then
           RaiseException('Downloaded Apollo installer SHA-256 mismatch.');
         PreparedApolloInstaller := DownloadedPath;
         DownloadOk := True;
-        Log('Downloaded and SHA-256 verified official Apollo installer from ' + CandidateUrls[I]);
+        Log('Downloaded and SHA-256 verified official Apollo installer from ' + SafeHost);
         Break;
       except
         DeleteFile(DownloadedPath);
         if ErrText <> '' then
           ErrText := ErrText + #13#10;
-        ErrText := ErrText + CandidateUrls[I] + ' -> ' + GetExceptionMessage;
-        Log('Apollo download/verification failed for ' + CandidateUrls[I] + ': ' + GetExceptionMessage);
+        // Download exceptions can echo the input URL and URLs from redirects.
+        ErrText := ErrText + SafeHost + ' (download or SHA-256 verification failed)';
+        Log('Apollo download or SHA-256 verification failed for ' + SafeHost);
       end;
     end;
   finally
@@ -455,7 +518,6 @@ begin
       else
       begin
         Result := False;
-        ApolloPreparedAttempted := False;
       end;
     end;
   end;
@@ -469,6 +531,7 @@ begin
 
   if CurPageID = ApolloSourcePage.ID then
   begin
+    if WizardSilent then Exit;
     MirrorUrl := Trim(ApolloSourcePage.Values[0]);
     LocalPath := Trim(ApolloSourcePage.Values[1]);
     if LocalPath <> '' then
@@ -497,129 +560,130 @@ begin
       Result := False;
       Exit;
     end;
-  end
-  else if CurPageID = wpReady then
-  begin
-    Result := PrepareApolloBeforeInstall;
   end;
 end;
 
-procedure InstallVerifiedApolloIfPrepared;
-var
-  ActualSha: String;
-  ApolloCode, Attempt: Integer;
+function HostDataDir: String;
 begin
-  ApolloFreshInstalled := False;
-  if (PreparedApolloInstaller = '') or ApolloInstallSkipped or IsApolloInstalled then
-    Exit;
-
-  if not VerifyApolloSha256(PreparedApolloInstaller, ActualSha) then
-  begin
-    ApolloWarningMsg := 'Apollo 安装包执行前复核 SHA-256 失败，已跳过 Apollo 安装并继续安装 AuDesk Host。';
-    Log(ApolloWarningMsg);
-    Exit;
-  end;
-
-  Log('Launching official Apollo installer silently: ' + PreparedApolloInstaller);
-  if not Exec(PreparedApolloInstaller, '/S', '', SW_HIDE, ewWaitUntilTerminated, ApolloCode) then
-  begin
-    ApolloWarningMsg := '无法启动官方 Apollo 安装程序，已跳过并继续安装 AuDesk Host，稍后请手动安装官方 Apollo。';
-    Log(ApolloWarningMsg);
-    Exit;
-  end;
-
-  if ApolloCode <> 0 then
-  begin
-    ApolloWarningMsg := '官方 Apollo 安装程序返回退出码 ' + IntToStr(ApolloCode) + '，已继续安装 AuDesk Host，稍后请检查或手动安装官方 Apollo。';
-    Log(ApolloWarningMsg);
-    Exit;
-  end;
-
-  for Attempt := 1 to 30 do
-  begin
-    if IsApolloInstalled then
-    begin
-      ApolloFreshInstalled := True;
-      Log('Verified official Apollo installation completed.');
-      Break;
-    end;
-    Sleep(500);
-  end;
-
-  if not ApolloFreshInstalled then
-  begin
-    ApolloWarningMsg := '官方 Apollo 安装程序已退出，但未检测到 ApolloService 或 sunshine.exe，已继续安装 AuDesk Host。';
-    Log(ApolloWarningMsg);
-  end;
+  Result := ExpandConstant('{commonappdata}\AuDeskHost');
 end;
 
-procedure RunAuDeskHostInstaller;
-var
-  ScriptPath, StageDir, AppDir, Params, UninstallParams, ErrMsg: String;
-  ResultCode, CleanupCode: Integer;
-  IsUpgrade: Boolean;
+function HostPowerShell(const ScriptName: String): String;
 begin
-  HostInstallSucceeded := False;
+  Result := '-NoProfile -ExecutionPolicy Bypass -File "' +
+    ExpandConstant('{tmp}\' + ScriptName) + '" -InstallDir "' + ExpandConstant('{app}') +
+    '" -DataDir "' + HostDataDir + '"';
+end;
+
+function HostPreflightError(const Code: Integer): String;
+begin
+  if Code = 10 then
+    Result := 'Apollo is streaming or its status is unknown (preflight code 10). Disconnect the stream and retry. / Apollo 正在串流或串流状态未知。请断开串流后重试。'
+  else
+    Result := 'AuDesk Host preflight failed (code ' + IntToStr(Code) + '). Check permissions, destination paths and Apollo status. / AuDesk 主机预检失败。请检查权限、安装路径和 Apollo 状态。';
+end;
+
+function RunAuDeskHostInstaller: String;
+var
+  StageDir, Params, CleanupParams: String;
+  ResultCode, CleanupCode, I: Integer;
+  IsUpgrade, HadDataDir: Boolean;
+  Output: TExecOutput;
+begin
+  Result := '';
   IsUpgrade := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\AuDeskHostService');
-
-  // Install verified official Apollo first so ApolloService, SudoVDA and config directory exist before AuDesk hooks run.
-  InstallVerifiedApolloIfPrepared;
-
-  ScriptPath := ExpandConstant('{app}\scripts\Install-AuDeskHost.ps1');
-  StageDir := ExpandConstant('{tmp}\audesk-stage');
-  AppDir := ExpandConstant('{app}');
-
-  Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ScriptPath + '" -BinariesDir "' + StageDir + '" -InstallDir "' + AppDir + '"';
-  if FileExists(StageDir + '\wireguard\wireguard.exe') then
-    Params := Params + ' -WireGuardBundleDir "' + StageDir + '\wireguard"';
+  HadDataDir := DirExists(HostDataDir) or DirExists(AddBackslash(HostDataDir) + 'secrets');
+  StageDir := ExpandConstant('{tmp}');
+  Params := HostPowerShell('Install-AuDeskHost.ps1') + ' -PackagedInstall -BinariesDir "' + StageDir + '"';
+  if FileExists(StageDir + '\wireguard.exe') then
+    Params := Params + ' -WireGuardBundleDir "' + StageDir + '"';
   if WizardIsTaskSelected('configurehooks') then
-  begin
     Params := Params + ' -ConfigureApolloHooks';
-    if ApolloFreshInstalled then
-      Params := Params + ' -RestartFreshApollo';
-  end;
+  // The script verifies and installs the prepared Apollo package only after its
+  // final Phase 0 check. A fresh Apollo automatically gets hooks and a restart.
+  if (PreparedApolloInstaller <> '') and (not ApolloInstallSkipped) then
+    Params := Params + ' -InstallApollo -ApolloInstallerPath "' + PreparedApolloInstaller + '"';
 
-  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  if not ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
   begin
-    RaiseException('无法启动 PowerShell 执行 AuDesk Host 安装脚本。');
+    Result := 'Could not start the AuDesk Host installation script.';
+    Exit;
   end;
 
+  if (ResultCode = 10) or (ResultCode = 11) then
+  begin
+    Result := HostPreflightError(ResultCode);
+    Exit;
+  end;
   if ResultCode <> 0 then
   begin
-    // P0 #03 FIX: NEVER run Uninstall-AuDeskHost.ps1 on an upgrade failure OR on a zero-mutation
-    // preflight exit (exit code 10 = active Apollo stream, 11 = preflight error). Only roll back
-    // partial state if a brand-new fresh install failed AFTER starting system mutations.
-    if ResultCode = 10 then
+    Result := 'AuDesk Host installation failed (PowerShell exit ' + IntToStr(ResultCode) + ').';
+    if not IsUpgrade then
     begin
-      RaiseException('检测到当前正在进行 Apollo 串流（或无法确认串流空闲），已中止安装/升级并保持原有环境不变。请断开串流后重试。');
+      CleanupParams := HostPowerShell('Uninstall-AuDeskHost.ps1');
+      if not HadDataDir then
+        CleanupParams := CleanupParams + ' -PurgeConfig';
+      if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+        CleanupParams, '', SW_HIDE, ewWaitUntilTerminated, CleanupCode) or
+        (CleanupCode <> 0) then
+        Result := Result + ' Automatic cleanup could not be completed.';
     end;
-    if ResultCode = 11 then
-    begin
-      RaiseException('安装前预检未通过（退出码 11），未修改系统服务或现有配置。');
-    end;
-    if IsUpgrade then
-    begin
-      RaiseException('AuDesk Host 升级失败（PowerShell 退出码 ' + IntToStr(ResultCode) + '），已保留现有服务与配置，未执行卸载。');
-    end;
-
-    UninstallParams := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\scripts\Uninstall-AuDeskHost.ps1') + '" -InstallDir "' + AppDir + '"';
-    ErrMsg := 'AuDesk Host 全新安装失败（PowerShell 退出码 ' + IntToStr(ResultCode) + '）。';
-    if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), UninstallParams, '', SW_HIDE, ewWaitUntilTerminated, CleanupCode) or (CleanupCode <> 0) then
-    begin
-      ErrMsg := ErrMsg + ' 自动清理回滚未完全成功（退出码 ' + IntToStr(CleanupCode) + '），请手工检查服务与防火墙规则。';
-    end;
-    RaiseException(ErrMsg);
+    Exit;
   end;
-
+  for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+    if Pos('Optional official Apollo installation did not complete', Output.StdOut[I]) > 0 then
+      ApolloWarningMsg := 'Optional Apollo installation failed. AuDesk Host installation continued.';
   HostInstallSucceeded := True;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  if HostInstallSucceeded then Exit;
+
+  try
+    ExtractTemporaryFile('Install-AuDeskHost.ps1');
+    if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      HostPowerShell('Install-AuDeskHost.ps1') + ' -PreflightOnly', '',
+      SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    begin
+      Result := 'Could not start the AuDesk Host preflight.';
+      Exit;
+    end;
+    if ResultCode <> 0 then
+    begin
+      Result := HostPreflightError(ResultCode);
+      Exit;
+    end;
+
+    ExtractTemporaryFile('Install-Apollo.ps1');
+    if not PrepareApolloBeforeInstall then
+    begin
+      Result := 'Apollo preparation was cancelled. Review the source or skip the optional Apollo task.';
+      Exit;
+    end;
+    ExtractTemporaryFile('Stop-AuDeskExecutables.ps1');
+    ExtractTemporaryFile('Firewall-AuDesk.ps1');
+    ExtractTemporaryFile('Uninstall-AuDeskHost.ps1');
+    ExtractTemporaryFile('audesk-host-service.exe');
+    ExtractTemporaryFile('audesk-hook.exe');
+    ExtractTemporaryFile('audesk-host-ui.exe');
+#ifdef BundleWireGuard
+    ExtractTemporaryFile('wireguard.exe');
+    ExtractTemporaryFile('wg.exe');
+#endif
+    Result := RunAuDeskHostInstaller;
+  except
+    // Avoid surfacing raw downloader or process exception text.
+    Result := 'Could not prepare the AuDesk Host installation. Check the installation media and permissions.';
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssInstall) and (not ApolloPreparedAttempted) then
-  begin
-    PrepareApolloBeforeInstall;
-  end;
   if (CurStep = ssPostInstall) and HostInstallSucceeded and (ApolloWarningMsg <> '') and (not WizardSilent) then
   begin
     MsgBox(

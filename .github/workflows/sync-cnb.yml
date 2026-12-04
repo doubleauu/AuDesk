@@ -6,6 +6,15 @@ on:
     tags: ['v*']
   release:
     types: ['published', 'edited']
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Published GitHub Release tag to sync to CNB
+        type: string
+        required: true
+    secrets:
+      CNB_TOKEN:
+        required: false
   workflow_dispatch:
     inputs:
       release_tag:
@@ -78,7 +87,7 @@ jobs:
       - name: Sync GitHub Release assets to CNB
         if: >
           steps.guard.outputs.enabled == 'true' &&
-          (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
+          (github.event_name == 'release' || inputs.release_tag != '')
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

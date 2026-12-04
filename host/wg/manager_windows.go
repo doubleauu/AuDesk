@@ -5,6 +5,7 @@ package wg
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"net"
@@ -269,6 +270,7 @@ func (m *WindowsManager) EnsureTunnel(cfg TunnelConfig) error {
 func (m *WindowsManager) RemoveTunnel() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.firewallKey = ""
 	state, err := statusService()
 	if errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
 		state, err = 0, waitForTunnelRemoval()
@@ -337,15 +339,21 @@ func parseDump(output string, now time.Time) TunnelStatus {
 	return result
 }
 
-const firewallRemoveAllows = `Get-NetFirewallRule -Name 'AuDesk-WG-Relay-TCP','AuDesk-WG-Relay-UDP','AuDesk-WG-Ping' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop`
-const firewallRemove = `Get-NetFirewallRule -Name 'AuDesk-WG-Block-WebUI' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop` + "\n" + firewallRemoveAllows
+//go:embed Firewall-AuDesk.ps1
+var firewallHelper string
+
+const firewallAllowNames = `@('AuDesk-WG-Relay-TCP','AuDesk-WG-Relay-UDP','AuDesk-WG-Ping')`
+const firewallBlockName = "AuDesk-WG-Block-WebUI"
+const firewallRuleNames = `(` + firewallAllowNames + ` + '` + firewallBlockName + `')`
+const firewallRemoveAllows = "Set-AuDeskFirewallRules -Remove " + firewallAllowNames
+const firewallRemove = "Set-AuDeskFirewallRules -Remove " + firewallRuleNames
 
 func firewallCommand(script string) error {
 	ps := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 	if !filepath.IsAbs(ps) {
 		return errors.New("Windows PowerShell path unavailable")
 	}
-	_, err := runWindows(ps, "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; "+script)
+	_, err := runWindows(ps, "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'\n"+firewallHelper+"\n"+script)
 	if err != nil {
 		return fmt.Errorf("configure AuDesk WireGuard firewall: %w", err)
 	}
@@ -357,6 +365,7 @@ func (m *WindowsManager) EnsureFirewall(ip string, httpPort int) error {
 	defer m.mu.Unlock()
 	script, err := firewallRules(ip, httpPort)
 	if err != nil {
+		m.firewallKey = ""
 		return err
 	}
 	key := fmt.Sprintf("%s:%d", ip, httpPort)
@@ -387,16 +396,20 @@ func firewallRules(ip string, httpPort int) (string, error) {
 		}
 		return strings.Join(out, ",")
 	}
-	scope := " -Direction Inbound -Action Allow -Profile Any -InterfaceAlias 'wg-audesk' -RemoteAddress " + ip + " | Out-Null"
-	create := func(name, spec string) string {
-		return "New-NetFirewallRule -Name '" + name + "' -DisplayName '" + name + "' " + spec + scope
+	spec := func(name, action, protocol, filter string) string {
+		scope := ""
+		if action == "Allow" {
+			scope = "; RemoteAddress = '" + ip + "'"
+		}
+		return "@{ Name = '" + name + "'; DisplayName = '" + name + "'; Action = '" + action +
+			"'; InterfaceAlias = '" + TunnelName + "'; Protocol = '" + protocol + "'; " + filter + scope + " }"
 	}
-	return strings.Join([]string{firewallRemove,
-		"New-NetFirewallRule -Name 'AuDesk-WG-Block-WebUI' -DisplayName 'AuDesk-WG-Block-WebUI'" +
-			" -Direction Inbound -Action Block -Profile Any -InterfaceAlias 'wg-audesk' -Protocol TCP -LocalPort " + csv(web) + " | Out-Null",
-		create("AuDesk-WG-Relay-TCP", "-Protocol TCP -LocalPort "+csv(tcp)),
-		create("AuDesk-WG-Relay-UDP", "-Protocol UDP -LocalPort "+csv(udp)),
-		create("AuDesk-WG-Ping", "-Protocol ICMPv4 -IcmpType 8"),
+	return strings.Join([]string{"Set-AuDeskFirewallRules -Remove " + firewallRuleNames + " -WithdrawOnFailure " + firewallAllowNames + " -Add @(",
+		spec(firewallBlockName, "Block", "TCP", "LocalPort = "+csv(web)),
+		spec("AuDesk-WG-Relay-TCP", "Allow", "TCP", "LocalPort = "+csv(tcp)),
+		spec("AuDesk-WG-Relay-UDP", "Allow", "UDP", "LocalPort = "+csv(udp)),
+		spec("AuDesk-WG-Ping", "Allow", "ICMPv4", "IcmpType = 8"),
+		")",
 	}, "\n"), nil
 }
 

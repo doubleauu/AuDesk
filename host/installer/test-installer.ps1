@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param()
+param([string]$IsccPath)
 
 $ErrorActionPreference = 'Stop'
 $installerDir = $PSScriptRoot
@@ -31,6 +31,170 @@ function Get-FreeTcpPort {
     return $port
 }
 
+function Replace-FixtureFunction {
+    param([string]$Source, [string]$Name, [string]$Body)
+    $tree = [Management.Automation.Language.Parser]::ParseInput($Source, [ref]$null, [ref]$null)
+    $fn = $tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $true)
+    Assert-True ($null -ne $fn) "Missing fixture interception point $Name."
+    return $Source.Replace($fn.Extent.Text, "function $Name { $Body }")
+}
+
+function New-FixtureUninstaller {
+    param([string]$Destination)
+    $text = Get-Content -LiteralPath (Join-Path $installerDir 'Uninstall-AuDeskHost.ps1') -Raw -Encoding UTF8
+    $text = Replace-FixtureFunction $text 'Remove-AuDeskApolloHooks' 'param($Manifest)'
+    $admin = $text.IndexOf('$identity = [Security.Principal.WindowsIdentity]::GetCurrent()')
+    $service = $text.IndexOf('$svcName = ', $admin)
+    Assert-True ($admin -ge 0 -and $service -gt $admin) 'Missing uninstall fixture boundary.'
+    $stubs = @'
+function Get-Service { [CmdletBinding()] param([string]$Name) }
+function Get-Process { [CmdletBinding()] param([string]$Name) }
+function Remove-ItemProperty { [CmdletBinding()] param([string]$Path, [string]$Name) }
+$fixtureRoot = [IO.Path]::GetFullPath($env:AUDESK_INSTALLER_FIXTURE_ROOT).TrimEnd('\') + '\'
+if (-not $InstallDir.StartsWith($fixtureRoot, [StringComparison]::OrdinalIgnoreCase) -or
+    ($PurgeConfig -and -not [IO.Path]::GetFullPath($DataDir).StartsWith($fixtureRoot, [StringComparison]::OrdinalIgnoreCase))) {
+    throw 'Fixture path escaped the test directory.'
+}
+
+'@
+    [IO.File]::WriteAllText($Destination, $text.Substring(0, $admin) + $stubs + $text.Substring($service))
+}
+
+function Invoke-InstallerFixtureProcess {
+    param([string]$Executable, [string]$Arguments)
+    $process = Start-Process -FilePath $Executable -ArgumentList $Arguments -WindowStyle Hidden -PassThru
+    try {
+        if (-not $process.WaitForExit(30000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            throw "Fixture process timed out: $([IO.Path]::GetFileName($Executable))"
+        }
+        return $process.ExitCode
+    } finally { $process.Dispose() }
+}
+
+function Test-InnoCleanup {
+    param([string]$Compiler, [string]$Root)
+    Write-Host '=== Isolated Inno install rollback and silent uninstall ==='
+    $fixture = Join-Path $Root 'inno'
+    $scripts = Join-Path $fixture 'installer'
+    $wg = Join-Path $fixture 'wg'
+    $payload = Join-Path $fixture 'payload'
+    New-Item -ItemType Directory -Path $scripts, $wg, $payload -Force | Out-Null
+    $source = $issText -replace '(?m)^AppId=.*$', ('AppId={{' + [guid]::NewGuid().ToString() + '}')
+    $source = $source -replace '(?m)^PrivilegesRequired=admin\r?$', "PrivilegesRequired=lowest`r`nCreateUninstallRegKey=no`r`nUsePreviousAppDir=no"
+    $source = $source -replace '(?m)^DefaultDirName=.*$', ('DefaultDirName=' + (Join-Path $fixture 'unused'))
+    $source = $source -replace '(?m)^SetupIconFile=.*$', ('SetupIconFile=' + (Resolve-Path (Join-Path $installerDir '..\ui\build\windows\icon.ico')).Path)
+    $source = $source -replace '(?ms)^\[Icons\].*?(?=^\[UninstallRun\])', ''
+    $source = $source -replace '(?m)^  IsUpgrade := RegKeyExists.*$', '  IsUpgrade := False;'
+    $dataExpression = "Result := ExpandConstant('{commonappdata}\AuDeskHost');"
+    Assert-True ($source.Contains($dataExpression)) 'Missing isolated Inno data directory interception point.'
+    $source = $source.Replace($dataExpression, "Result := AddBackslash(ExtractFileDir(ExpandConstant('{app}'))) + 'data';")
+    $fixtureIss = Join-Path $scripts 'Fixture.iss'
+    [IO.File]::WriteAllText($fixtureIss, $source, [Text.UTF8Encoding]::new($true))
+
+    foreach ($exe in @('audesk-host-service.exe', 'audesk-hook.exe', 'audesk-host-ui.exe')) {
+        [IO.File]::WriteAllText((Join-Path $payload $exe), 'fixture binary')
+    }
+    [IO.File]::WriteAllText((Join-Path $wg 'Firewall-AuDesk.ps1'), 'function Set-AuDeskFirewallRules { param($Remove) }')
+    [IO.File]::WriteAllText((Join-Path $scripts 'Stop-AuDeskExecutables.ps1'), 'function Stop-AuDeskExecutables { param($InstallDir) }')
+    [IO.File]::WriteAllText((Join-Path $scripts 'Install-Apollo.ps1'), 'throw "Apollo must not run in the cleanup fixture."')
+    New-FixtureUninstaller (Join-Path $scripts 'Uninstall-AuDeskHost.ps1')
+    $fixtureInstall = @'
+param([switch]$PreflightOnly, [switch]$PackagedInstall, [string]$InstallDir, [string]$DataDir, [string]$BinariesDir)
+$ErrorActionPreference = 'Stop'
+$fixtureRoot = [IO.Path]::GetFullPath($env:AUDESK_INSTALLER_FIXTURE_ROOT).TrimEnd('\') + '\'
+foreach ($path in @($InstallDir, $DataDir)) {
+    if (-not $path -or -not [IO.Path]::GetFullPath($path).StartsWith($fixtureRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Fixture path escaped the test directory.'
+    }
+}
+if ($PreflightOnly) { exit 0 }
+if (-not $PackagedInstall) { throw 'Fixture did not reach the installation phase.' }
+New-Item -ItemType Directory -Path $InstallDir,(Join-Path $DataDir 'secrets') -Force | Out-Null
+[IO.File]::WriteAllText((Join-Path $InstallDir 'audesk-host-service.exe'), 'fixture binary')
+[IO.File]::WriteAllText((Join-Path $DataDir 'secrets\credentials.json'), 'fixture credentials')
+if ($env:AUDESK_INSTALLER_FIXTURE_FAIL -eq 'yes') { exit 1 }
+exit 0
+'@
+    [IO.File]::WriteAllText((Join-Path $scripts 'Install-AuDeskHost.ps1'), $fixtureInstall)
+    & $Compiler /Q '/DAllowUnbundledWireGuard' "/DStageDir=$payload" "/O$fixture" $fixtureIss
+    Assert-True ($LASTEXITCODE -eq 0) 'Inno fixture compilation must succeed.'
+    $fixtureSetup = Join-Path $fixture 'AuDesk-Host-Setup.exe'
+
+    foreach ($scenario in 'failed-new-data', 'failed-existing-data', 'uninstall-empty', 'uninstall-user-file') {
+        $caseDir = Join-Path $fixture $scenario
+        $app = Join-Path $caseDir 'app'
+        $data = Join-Path $caseDir 'data'
+        New-Item -ItemType Directory -Path $caseDir | Out-Null
+        $log = Join-Path $caseDir 'setup.log'
+        $preexisting = Join-Path $data 'settings.json'
+        if ($scenario -eq 'failed-existing-data') {
+            New-Item -ItemType Directory -Path $data | Out-Null
+            [IO.File]::WriteAllText($preexisting, 'preexisting user settings')
+        }
+        $env:AUDESK_INSTALLER_FIXTURE_FAIL = if ($scenario -like 'failed-*') { 'yes' } else { '' }
+        $arguments = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="" /DIR="' + $app + '" /LOG="' + $log + '"'
+        $code = Invoke-InstallerFixtureProcess $fixtureSetup $arguments
+        if ($scenario -like 'failed-*') {
+            Assert-True ($code -eq 7 -and -not (Test-Path -LiteralPath $app)) "Inno must clean the application directory after $scenario."
+            if ($scenario -eq 'failed-new-data') {
+                Assert-True (-not (Test-Path -LiteralPath $data)) 'Fresh rollback must remove the data directory and its secrets.'
+            } else {
+                Assert-True ([IO.File]::ReadAllText($preexisting) -ceq 'preexisting user settings') 'Rollback must preserve preexisting user data.'
+            }
+        } else {
+            $uninstaller = Join-Path $app 'unins000.exe'
+            Assert-True ($code -eq 0 -and (Test-Path -LiteralPath $uninstaller -PathType Leaf)) "Fixture setup must succeed for $scenario."
+            $userFile = Join-Path $app 'user.txt'
+            if ($scenario -eq 'uninstall-user-file') { [IO.File]::WriteAllText($userFile, 'user-owned bytes') }
+            $code = Invoke-InstallerFixtureProcess $uninstaller '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+            Assert-True ($code -eq 0) "Silent uninstall must succeed for $scenario."
+            # Inno runs its final self-deletion after the uninstaller exits.
+            $deadline = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $entries = @(Get-ChildItem -LiteralPath $app -Force -ErrorAction SilentlyContinue)
+                $done = if ($scenario -eq 'uninstall-empty') { -not (Test-Path -LiteralPath $app) } else {
+                    $entries.Count -eq 1 -and $entries[0].Name -eq 'user.txt'
+                }
+                if ($done) { break }
+                Start-Sleep -Milliseconds 100
+            } while ($deadline.Elapsed.TotalSeconds -lt 6)
+            Assert-True $done "Silent uninstall left the wrong files for $scenario."
+            if ($scenario -eq 'uninstall-user-file') {
+                Assert-True ([IO.File]::ReadAllText($userFile) -ceq 'user-owned bytes') 'A nonempty app directory and its user file must be preserved.'
+            }
+        }
+        Write-Host "Inno fixture passed: $scenario"
+    }
+}
+
+class TestFirewallRules : System.Collections.IEnumerable {
+    [Collections.Generic.List[object]] $Entries = [Collections.Generic.List[object]]::new()
+    [bool] $RejectBlock
+    [bool] $HideBlock
+
+    [Collections.IEnumerator] GetEnumerator() { return $this.Entries.GetEnumerator() }
+
+    [void] Add([object]$Rule) {
+        if ($Rule.Action -eq 0 -and $this.RejectBlock) { throw 'Injected failure creating block' }
+        $this.Entries.Add($Rule)
+    }
+
+    [void] Remove([string]$Name) {
+        foreach ($item in @($this.Entries.ToArray())) {
+            if ($item.Name -eq $Name) { [void]$this.Entries.Remove($item) }
+        }
+    }
+
+    [object] Item([string]$Name) {
+        foreach ($item in $this.Entries) {
+            if ($item.Name -eq $Name -and -not $this.HideBlock) { return $item }
+        }
+        throw 'Rule not visible in policy'
+    }
+}
+
 Write-Host '=== 1. PowerShell AST syntax checks ==='
 foreach ($scriptName in @('Install-Apollo.ps1', 'Install-AuDeskHost.ps1', 'Uninstall-AuDeskHost.ps1', 'Stop-AuDeskExecutables.ps1', 'Stage-WireGuard.ps1', 'test-installer.ps1')) {
     $full = Join-Path $installerDir $scriptName
@@ -41,7 +205,8 @@ foreach ($scriptName in @('Install-Apollo.ps1', 'Install-AuDeskHost.ps1', 'Unins
 
 Write-Host '=== 2. Pinned Apollo metadata parity (Install-Apollo.ps1 <-> AudeskHost.iss) ==='
 . (Join-Path $installerDir 'Install-Apollo.ps1')
-$issText = Get-Content -LiteralPath (Join-Path $installerDir 'AudeskHost.iss') -Raw
+$issText = Get-Content -LiteralPath (Join-Path $installerDir 'AudeskHost.iss') -Raw -Encoding UTF8
+Assert-True ($issText -notmatch '\?{3,}' -and $issText -match '\u4e32\u6d41\u72b6\u6001\u672a\u77e5' -and $issText -match '\u4e3b\u673a\u9884\u68c0\u5931\u8d25') 'Inno preflight messages must contain valid UTF-8 Chinese.'
 foreach ($pair in @(
     @{ Define = 'OfficialApolloVersion';  Value = $Script:OfficialApolloVersion },
     @{ Define = 'OfficialApolloFileName'; Value = $Script:OfficialApolloFileName },
@@ -55,6 +220,8 @@ foreach ($pair in @(
 Assert-True ($issText -notmatch '(?m)^Source:\s*".*Apollo-0\.4\.6\.exe"') 'Apollo installer must NOT be bundled inside AuDesk-Host-Setup.exe [Files].'
 Assert-True ($issText -match '(?m)^Name:\s*"installapollo";.*Check:\s*ShouldOfferApolloInstall') 'AudeskHost.iss must offer default-checked installapollo task guarded by ShouldOfferApolloInstall.'
 Assert-True ($issText -notmatch '(?m)^Name:\s*"installapollo";.*\bunchecked\b') 'installapollo task must be checked by default when Apollo is absent.'
+Assert-True ($issText -match '(?m)^Name: "\{app\}"; Flags: uninsalwaysuninstall') 'Inno must remove its app directory once empty.'
+Assert-True ($issText -match "(?s)HadDataDir := DirExists\(HostDataDir\).*?if not HadDataDir then\s+CleanupParams := CleanupParams \+ ' -PurgeConfig'") 'Automatic cleanup must purge only a newly created data directory.'
 
 Write-Host '=== 3. Download URL validation ==='
 Assert-True (Test-SafeApolloDownloadUrl -Url $Script:OfficialApolloUrl) 'Official GitHub HTTPS URL should be accepted.'
@@ -315,6 +482,116 @@ try {
     Assert-True ($null -ne $rmFnAst) 'Missing Remove-AuDeskHooksFromJson in Uninstall-AuDeskHost.ps1'
     Invoke-Expression $rmFnAst.Extent.Text
 
+    Write-Host '=== Firewall provider fallback and fail-closed cleanup ==='
+    & {
+        $firewallFile = Join-Path (Split-Path -Parent $installerDir) 'wg\Firewall-AuDesk.ps1'
+        $astErrors = $null
+        [void][Management.Automation.Language.Parser]::ParseFile($firewallFile, [ref]$null, [ref]$astErrors)
+        Assert-True ($astErrors.Count -eq 0) 'Shared firewall helper must parse.'
+        . $firewallFile
+
+        # Run the actual firewall statements extracted from both entry scripts.
+        $installFirewall = $installAst.Find({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Set-AuDeskFirewallRules' }, $true)
+        $uninstallFirewall = $uninstallAst.Find({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Set-AuDeskFirewallRules' }, $true)
+        Assert-True ($null -ne $installFirewall -and $null -ne $uninstallFirewall) 'Both installers must call the shared firewall backend.'
+        $installAction = [scriptblock]::Create($installFirewall.Extent.Text)
+        $uninstallAction = [scriptblock]::Create($uninstallFirewall.Extent.Text)
+        $installedService = Join-Path $tempRoot 'fixture\audesk-host-service.exe'
+        $store = [TestFirewallRules]::new()
+        $fixture = @{ CimError = 'InvalidClass'; ComError = $false; PolicyState = 0; NetCreates = 0; ComOpens = 0 }
+        $netRules = [Collections.Generic.List[object]]::new()
+
+        function Get-NetFirewallRule {
+            [CmdletBinding()] param([string]$PolicyStore, [string]$Name)
+            switch ($fixture.CimError) {
+                'InvalidClass' { throw [Runtime.InteropServices.COMException]::new('Synthetic CIM error', -2147217392) }
+                'MetadataError' {
+                    $errorRecord = [Management.Automation.ErrorRecord]::new([InvalidOperationException]::new('Synthetic provider load error'),
+                        'ProviderLoadFailure', [Management.Automation.ErrorCategory]::MetadataError, $null)
+                    $PSCmdlet.ThrowTerminatingError($errorRecord)
+                }
+                'AccessDenied' { throw [UnauthorizedAccessException]::new('Synthetic access denied') }
+            }
+            $netRules.ToArray()
+        }
+        function Remove-NetFirewallRule {
+            [CmdletBinding()] param($InputObject)
+            [void]$netRules.Remove($InputObject)
+        }
+        function New-NetFirewallRule {
+            [CmdletBinding()] param($Name, $DisplayName, $Direction, $Profile, $Enabled, $Action, $Protocol, $LocalPort, $RemoteAddress, $Program)
+            Assert-True ($Direction -eq 'Inbound' -and $Profile -eq 'Any' -and $Enabled -eq 'True' -and
+                $LocalPort -eq 49017 -and $RemoteAddress -eq 'LocalSubnet4' -and $Program -eq $installedService) 'NetSecurity LAN rule must retain the original scope.'
+            $fixture.NetCreates++
+            $netRules.Add([pscustomobject]@{ Name = $Name; DisplayName = $DisplayName })
+        }
+        function New-AuDeskFirewallPolicy {
+            $fixture.ComOpens++
+            if ($fixture.ComError) { throw 'Injected COM provider failure' }
+            return [pscustomobject]@{ Rules = $store; LocalPolicyModifyState = $fixture.PolicyState }
+        }
+        function New-AuDeskComFirewallRule {
+            return [pscustomobject]@{ Name = ''; Direction = 0; Profiles = 0; Action = 0; Protocol = 0; LocalPorts = '';
+                Interfaces = @(); IcmpTypesAndCodes = ''; LocalAddresses = ''; RemoteAddresses = ''; ApplicationName = ''; Enabled = $false }
+        }
+
+        $store.Add([pscustomobject]@{ Name = 'AuDesk-Host-ICE-UDP-Wireless'; Action = 1 })
+        $store.Add([pscustomobject]@{ Name = 'AuDesk Host LAN Probe'; Action = 1 })
+        $store.Add([pscustomobject]@{ Name = 'AuDesk-WG-Legacy'; Action = 1 })
+        $store.Add([pscustomobject]@{ Name = 'Unrelated fixture'; Action = 1 })
+        & $installAction
+        $lan = $store.Item('AuDesk Host LAN Probe')
+        Assert-True ($fixture.ComOpens -eq 1 -and $fixture.NetCreates -eq 0 -and $lan.Enabled -and $lan.Direction -eq 1 -and
+            $lan.Action -eq 1 -and $lan.Protocol -eq 17 -and $lan.LocalPorts -eq '49017' -and $lan.ApplicationName -eq $installedService -and
+            $lan.RemoteAddresses -eq 'LocalSubnet' -and $lan.LocalAddresses -eq '0.0.0.0-255.255.255.255' -and
+            $store.Entries.Count -eq 3) 'CIM 0x80041010 must use COM without widening the LAN rule.'
+        $fixture.CimError = 'MetadataError'
+        & $uninstallAction
+        Assert-True ($fixture.ComOpens -eq 2 -and $store.Entries.Count -eq 1 -and $store.Entries[0].Name -eq 'Unrelated fixture') 'COM uninstall must remove historical names, display names and WG rules.'
+
+        $fixture.ComError = $true
+        Assert-Throws -Pattern 'NetSecurity is unavailable and Windows Firewall COM failed' -Message 'Install fails closed on two backend failures' -Action $installAction
+        $fixture.CimError = 'InvalidClass'
+        Assert-Throws -Pattern 'NetSecurity is unavailable and Windows Firewall COM failed' -Message 'Uninstall fails closed on two backend failures' -Action $uninstallAction
+        $fixture.CimError = 'AccessDenied'
+        Assert-Throws -Pattern 'access denied' -Message 'Access denial must not change firewall backend' -Action $installAction
+        Assert-True ($fixture.ComOpens -eq 4) 'Access denial must not use COM.'
+
+        $fixture.CimError = ''
+        $netRules.Add([pscustomobject]@{ Name = 'AuDesk-Host-ICE-UDP-Wired'; DisplayName = 'Historical rule' })
+        $netRules.Add([pscustomobject]@{ Name = 'Generated rule ID'; DisplayName = 'AuDesk Host LAN Probe' })
+        & $installAction
+        Assert-True ($fixture.NetCreates -eq 1 -and $netRules.Count -eq 1) 'Working NetSecurity must remove by both names before creating the current rule.'
+        $netRules.Add([pscustomobject]@{ Name = 'Generated rule ID'; DisplayName = 'AuDesk-WG-Legacy' })
+        & $uninstallAction
+        Assert-True ($netRules.Count -eq 0) 'NetSecurity uninstall must remove named and display-named managed rules.'
+
+        $fixture.CimError = 'InvalidClass'
+        $fixture.ComError = $false
+        $block = @{Name = 'AuDesk-WG-Block-WebUI'; DisplayName = 'AuDesk-WG-Block-WebUI'; Action = 'Block'; Protocol = 'TCP'; InterfaceAlias = 'wg-audesk'; LocalPort = @(5001,47990)}
+        $allow = @{Name = 'AuDesk-WG-Ping'; DisplayName = 'AuDesk-WG-Ping'; Action = 'Allow'; Protocol = 'ICMPv4'; InterfaceAlias = 'wg-audesk'; IcmpType = 8; RemoteAddress = '10.78.0.1'}
+        foreach ($failure in 'RejectBlock','HideBlock') {
+            $store.$failure = $true
+            $store.Add([pscustomobject]@{ Name = 'AuDesk-WG-Ping'; Action = 1 })
+            Assert-Throws -Pattern 'Windows Firewall COM failed' -Message 'WG provisioning must fail if the management block fails' -Action {
+                Set-AuDeskFirewallRules -Remove 'AuDesk-WG-Block-WebUI' -Add @($block,$allow) -WithdrawOnFailure 'AuDesk-WG-Ping'
+            }
+            Assert-True (-not ($store.Entries.Name -contains 'AuDesk-WG-Ping')) 'WG block failure must withdraw any legacy allow.'
+            $store.$failure = $false
+        }
+        $fixture.PolicyState = 1
+        Assert-Throws -Pattern 'does not apply local inbound rules' -Message 'WG provisioning must fail when group policy overrides the block' -Action {
+            Set-AuDeskFirewallRules -Remove 'AuDesk-WG-*' -Add @($block,$allow) -WithdrawOnFailure 'AuDesk-WG-Ping'
+        }
+        Assert-True (-not ($store.Entries.Name -contains 'AuDesk-WG-Ping')) 'WG policy override must prevent the allow.'
+        $fixture.PolicyState = 0
+        Set-AuDeskFirewallRules -Remove 'AuDesk-WG-*' -Add @($block,$allow) -WithdrawOnFailure 'AuDesk-WG-Ping'
+        $actualBlock = $store.Item('AuDesk-WG-Block-WebUI')
+        $ping = $store.Item('AuDesk-WG-Ping')
+        Assert-True ($actualBlock.LocalPorts -eq '5001,47990' -and $ping.Protocol -eq 1 -and $ping.Interfaces.Count -eq 1 -and
+            $ping.Interfaces[0] -eq 'wg-audesk' -and $ping.RemoteAddresses -eq '10.78.0.1' -and $ping.IcmpTypesAndCodes -eq '8:*') 'COM WG rules must retain the blocked ports, interface, peer IP and ICMP echo scope.'
+    }
+
     $auEntries = @(
         [ordered]@{ do = '"C:\Program Files\AuDeskHost\audesk-hook.exe" lock cancel'; undo = '"C:\Program Files\AuDeskHost\audesk-hook.exe" lock end'; elevated = $false }
     )
@@ -328,6 +605,172 @@ try {
     $stripped = Remove-AuDeskHooksFromJson -ExistingJson $mergedJson
     Assert-True ($stripped.Changed -and $stripped.RemainingCount -eq 1 -and ($stripped.Json -match 'custom\.exe') -and ($stripped.Json -notmatch 'audesk-hook\.exe')) `
         'Uninstall hook removal must strip ONLY AuDesk hooks and preserve user hooks.'
+
+    Write-Host '=== Installer preflight, custom Apollo manifest, and signed URL redaction ==='
+    $prepare = [regex]::Match($issText, '(?s)function PrepareToInstall\b.*?(?=\r?\nprocedure CurStepChanged)').Value
+    Assert-True ($prepare -match "(?s)ExtractTemporaryFile\('Install-AuDeskHost\.ps1'\).*?-PreflightOnly.*?if ResultCode <> 0 then.*?Exit;.*?PrepareApolloBeforeInstall.*?RunAuDeskHostInstaller") 'Setup must stop in PrepareToInstall before any optional Apollo or AuDesk installation.'
+    Assert-True ($issText -notmatch 'AfterInstall:\s*RunAuDeskHostInstaller') 'The formal preflight must also run before Inno copies any app files.'
+    Assert-True ($issText -match '(?s)if CurPageID = ApolloSourcePage\.ID then\s+begin\s+if WizardSilent then Exit;') 'Silent mode must delegate validation to optional Apollo preparation.'
+    Assert-True ($issText -match "(?s)function RedactUrlForLog.*?Pos\(S\[I\], '/\?#'\).*?Result := 'https://' \+ Host;") 'Redaction must stop before path, query and fragment.'
+    Assert-True ($issText -notmatch '(?i)(?:\bLog\(|ErrText\s*:=)[^\r\n]*(?:CandidateUrls\[I\]|GetExceptionMessage|MirrorUrl)') 'Signed mirror URLs and raw errors must stay out of logs and dialogs.'
+    Assert-True ($issText -match "(?s)if MirrorUrl <> '' then\s+begin\s+//[^\r\n]*\r?\n\s+if not DownloadCustomApollo\(MirrorUrl\) then.*?else\s+begin\s+ApolloDownloadPage\.Clear") 'Custom URLs must bypass native download logging.'
+
+    $savedApolloDir = $env:APOLLO_INSTALL_DIR
+    try {
+        $env:APOLLO_INSTALL_DIR = Join-Path $tempRoot 'preflight-apollo'
+        $app = Join-Path $tempRoot 'preflight-app'
+        $data = Join-Path $tempRoot 'preflight-data'
+        $mockedInstaller = Join-Path $tempRoot 'preflight.ps1'
+        $testPipe = 'audesk-installer-test-' + [Guid]::NewGuid().ToString('N')
+        $mockedSource = $installAst.Extent.Text.Replace("'audesk-host-ipc'", "'$testPipe'")
+        $stubs = @{
+            'Test-AuDeskAdministrator' = 'function Test-AuDeskAdministrator { return $true }'
+            'Get-AuDeskHostServiceForPreflight' = @'
+function Get-AuDeskHostServiceForPreflight {
+    if ($testServiceStatus) {
+        $service = [pscustomobject]@{ Status = $testServiceStatus }
+        $service | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+        return $service
+    }
+}
+function Get-NetUDPEndpoint {
+    [CmdletBinding()] param()
+    if ($testUdpFailure) { throw 'Injected UDP query error' }
+    if ($testUdpPort) { [pscustomobject]@{ LocalPort = $testUdpPort } }
+}
+'@
+        }
+        foreach ($name in $stubs.Keys) {
+            $fn = $installAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+            $mockedSource = $mockedSource.Replace($fn.Extent.Text, $stubs[$name])
+        }
+        [IO.File]::WriteAllText($mockedInstaller, $mockedSource)
+        function Assert-PreflightExit {
+            param([int]$Expected, [string]$TargetApp = $app, [string]$TargetData = $data, [switch]$Force)
+            & $mockedInstaller -PreflightOnly -InstallDir $TargetApp -DataDir $TargetData -ForceWhileStreaming:$Force
+            Assert-True ($LASTEXITCODE -eq $Expected) "Preflight expected $Expected, got $LASTEXITCODE."
+        }
+
+        $testServiceStatus = ''
+        $testUdpFailure = $false
+        $testUdpPort = 0
+        Assert-PreflightExit 0
+        Assert-True (-not (Test-Path -LiteralPath $app) -and -not (Test-Path -LiteralPath $data)) 'Idle preflight must leave targets absent.'
+        $testServiceStatus = 'Stopped'
+        Assert-PreflightExit 10
+        Assert-PreflightExit 0 -Force
+        Assert-True (-not (Test-Path -LiteralPath $app) -and -not (Test-Path -LiteralPath $data)) 'Stopped service preflight must leave targets absent.'
+        $testServiceStatus = ''
+        # Use a literal one-level Windows script root without creating a directory on the drive root.
+        $shallow = 'C:\AuDeskTest'
+        $mockedSource = $mockedSource.Replace('-ScriptRoot $PSScriptRoot', "-ScriptRoot '$shallow'")
+        [IO.File]::WriteAllText($mockedInstaller, $mockedSource)
+        Assert-PreflightExit 0
+        & $mockedInstaller -InstallDir $app -DataDir $data
+        Assert-True ($LASTEXITCODE -eq 11 -and -not (Test-Path -LiteralPath $app) -and -not (Test-Path -LiteralPath $data)) 'Shallow install with no binary directory must fail with 11 and leave targets absent.'
+        $apolloConfig = Join-Path $env:APOLLO_INSTALL_DIR 'config'
+        New-Item -ItemType Directory -Path $apolloConfig, $app | Out-Null
+        Set-Content -LiteralPath (Join-Path $apolloConfig 'sunshine.conf') -Value 'port = 50000'
+        $marker = Join-Path $app 'existing-file'
+        Set-Content -LiteralPath $marker -Value 'original install content'
+        $markerHash = (Get-FileHash -LiteralPath $marker).Hash
+        $testUdpPort = 50009
+        Assert-PreflightExit 10
+        $testUdpPort = 0
+        $testUdpFailure = $true
+        Assert-PreflightExit 11
+        $testUdpFailure = $false
+
+        $testServiceStatus = 'Running'
+        foreach ($case in @(
+            @{ Json = '{"apollo":{"stream_state":"idle"}}'; Code = 0 },
+            @{ Json = '{"apollo":{"stream_state":"active"}}'; Code = 10 },
+            @{ Json = '{"apollo":{"stream_state":"idle","streaming":true}}'; Code = 10 },
+            @{ Json = '{"apollo":{"stream_state":"unknown","stream_active":false}}'; Code = 10 },
+            @{ Json = '{"agent":{}}'; Code = 10 }
+        )) {
+            $pipe = [IO.Pipes.NamedPipeServerStream]::new($testPipe, [IO.Pipes.PipeDirection]::InOut, 1, [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous)
+            $pipeWorker = [PowerShell]::Create()
+            try {
+                [void]$pipeWorker.AddScript({
+                    param($Server, $Json)
+                    $Server.WaitForConnection()
+                    $reader = [IO.StreamReader]::new($Server)
+                    $request = $reader.ReadLine()
+                    while ($reader.ReadLine()) {}
+                    if ($request -ne 'GET /status HTTP/1.0') { throw 'unexpected preflight request' }
+                    $nl = [Environment]::NewLine
+                    $reply = [Text.Encoding]::UTF8.GetBytes("HTTP/1.0 200 OK$nl$nl$Json")
+                    $Server.Write($reply, 0, $reply.Length)
+                    $Server.Flush()
+                    $Server.WaitForPipeDrain()
+                    $Server.Dispose()
+                }).AddArgument($pipe).AddArgument($case.Json)
+                $pending = $pipeWorker.BeginInvoke()
+                Assert-PreflightExit $case.Code
+                Assert-True ($pending.AsyncWaitHandle.WaitOne(4000)) 'Sandbox IPC server must complete.'
+                $pipeWorker.EndInvoke($pending)
+                Assert-True ($pipeWorker.Streams.Error.Count -eq 0) 'Sandbox IPC server must receive a status request.'
+            } finally {
+                $pipe.Dispose()
+                $pipeWorker.Dispose()
+            }
+        }
+        Assert-PreflightExit 10
+        Assert-True (@(Get-ChildItem -LiteralPath $app -Force).Count -eq 1 -and
+            (Get-FileHash -LiteralPath $marker).Hash -eq $markerHash -and
+            -not (Test-Path -LiteralPath $data)) 'Failed preflights must leave installed bytes and data path untouched.'
+        $testServiceStatus = ''
+
+        $outside = Join-Path $tempRoot 'junction-target'
+        New-Item -ItemType Directory -Path $outside | Out-Null
+        foreach ($link in @((Join-Path $tempRoot 'linked-parent'), (Join-Path $app 'scripts'),
+            (Join-Path $app 'wireguard'), (Join-Path $app 'audesk-host-service.exe'), (Join-Path $tempRoot 'linked-data'))) {
+            New-Item -ItemType Junction -Path $link -Target $outside | Out-Null
+            try {
+                if ($link -like '*linked-parent') { Assert-PreflightExit 11 -TargetApp (Join-Path $link 'child') }
+                elseif ($link -like '*linked-data') { Assert-PreflightExit 11 -TargetData $link }
+                else { Assert-PreflightExit 11 }
+                Assert-True (@(Get-ChildItem -LiteralPath $outside -Force).Count -eq 0) 'Preflight must never write through a reparse point.'
+            } finally { [IO.Directory]::Delete($link) }
+        }
+
+        foreach ($name in @('Assert-NoReparsePoint', 'Get-AuDeskApolloConfPaths', 'Save-AuDeskInstallManifest', 'Set-AuDeskApolloHooks')) {
+            $fn = $installAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+            Invoke-Expression $fn.Extent.Text
+        }
+        foreach ($name in @('Test-FullPathChainSafe', 'Get-AuDeskInstallManifest', 'Remove-AuDeskApolloHooks')) {
+            $fn = $uninstallAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+            Invoke-Expression $fn.Extent.Text
+        }
+        $sunshineConf = Join-Path $apolloConfig 'sunshine.conf'
+        Add-Content -LiteralPath $sunshineConf -Value ('global_prep_cmd = ' + $userExisting)
+        $manifestFile = Join-Path $app '.audesk-manifest.json'
+        $manifest = [ordered]@{ product = 'AuDeskHost'; files = @('audesk-hook.exe') }
+        $hook = Join-Path $app 'audesk-hook.exe'
+        Assert-True (Set-AuDeskApolloHooks -ApolloDir $env:APOLLO_INSTALL_DIR -InstalledHook $hook -Manifest $manifest -ManifestPath $manifestFile) 'Custom Apollo hooks must install.'
+        $manifest = Get-AuDeskInstallManifest -Path $manifestFile
+        Assert-True ($manifest.apollo_conf_path -ceq $sunshineConf) 'Install manifest must record the absolute custom Apollo configuration.'
+        Assert-True ((Get-Content -LiteralPath $sunshineConf -Raw) -match 'audesk-hook\.exe') 'Custom Apollo must contain AuDesk hooks after install.'
+        # Migrate a legacy single-path manifest, then switch to a second custom installation.
+        $manifest = [ordered]@{ product = 'AuDeskHost'; files = @('audesk-hook.exe'); apollo_conf_path = $manifest.apollo_conf_path }
+        $env:APOLLO_INSTALL_DIR = Join-Path $tempRoot 'second-apollo'
+        $secondConf = Join-Path $env:APOLLO_INSTALL_DIR 'config\sunshine.conf'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $secondConf) | Out-Null
+        Set-Content -LiteralPath $secondConf -Value ('global_prep_cmd = ' + $userExisting)
+        Assert-True (Set-AuDeskApolloHooks -ApolloDir $env:APOLLO_INSTALL_DIR -InstalledHook $hook -Manifest $manifest -ManifestPath $manifestFile) 'Second custom installation must configure hooks.'
+        Assert-True (Set-AuDeskApolloHooks -ApolloDir $env:APOLLO_INSTALL_DIR -InstalledHook $hook -Manifest $manifest -ManifestPath $manifestFile) 'Repeated setup of the second Apollo must succeed.'
+        $manifest = Get-AuDeskInstallManifest -Path $manifestFile
+        Assert-True ($manifest.apollo_conf_path -ceq $secondConf -and ($manifest.apollo_conf_paths -join '|') -ceq "$sunshineConf|$secondConf") 'Manifest must retain both unique custom paths and the latest legacy path.'
+        $env:APOLLO_INSTALL_DIR = ''
+        Remove-AuDeskApolloHooks -Manifest $manifest -DefaultApolloDir (Join-Path $tempRoot 'unused-apollo')
+        foreach ($conf in @($sunshineConf, $secondConf)) {
+            $afterUninstall = Get-Content -LiteralPath $conf -Raw
+            Assert-True ($afterUninstall -match 'custom\.exe' -and $afterUninstall -notmatch 'audesk-hook\.exe') 'Uninstall must clean both custom paths and preserve their user hooks.'
+        }
+    } finally {
+        $env:APOLLO_INSTALL_DIR = $savedApolloDir
+    }
 
     Write-Host '=== 8. Upgrade and uninstall request tray exit before force-stopping survivors ==='
     foreach ($script in 'Install-AuDeskHost.ps1', 'Uninstall-AuDeskHost.ps1') {
@@ -378,6 +821,114 @@ try {
         $expected = 'request/1,request/2,wait/3/1,wait/3/2,force/2,force/3,wait/30/2,wait/30/3'
         Assert-True (($events -join ',') -eq $expected) "Unexpected stop order: $($events -join ',')"
         Assert-True (-not $sandbox.HasExited) 'A UI outside the installation directory must be left alone.'
+    }
+
+    Write-Host '=== Joint installer runs Apollo, installs hooks, and writes its manifest ==='
+    $joint = Join-Path $tempRoot 'joint'
+    $jointApp = Join-Path $joint 'app'
+    $jointData = Join-Path $joint 'data'
+    $jointApollo = Join-Path $joint 'custom-apollo'
+    $jointBin = Join-Path $joint 'bin'
+    New-Item -ItemType Directory -Path $jointBin -Force | Out-Null
+    foreach ($exe in @('audesk-host-service.exe', 'audesk-hook.exe', 'audesk-host-ui.exe')) {
+        [IO.File]::WriteAllText((Join-Path $jointBin $exe), 'fixture binary')
+    }
+    [IO.File]::WriteAllText((Join-Path $joint 'Stop-AuDeskExecutables.ps1'), 'function Stop-AuDeskExecutables { param($InstallDir) }')
+    [IO.File]::WriteAllText((Join-Path $joint 'Firewall-AuDesk.ps1'), 'function Set-AuDeskFirewallRules { param($Remove, $Add) }')
+    $jointInstall = Get-Content -LiteralPath (Join-Path $installerDir 'Install-AuDeskHost.ps1') -Raw -Encoding UTF8
+    $jointInstall = Replace-FixtureFunction $jointInstall 'Test-AuDeskAdministrator' 'return $true'
+    $jointInstall = Replace-FixtureFunction $jointInstall 'Get-AuDeskHostServiceForPreflight' 'return $null'
+    $jointInstall = Replace-FixtureFunction $jointInstall 'Set-ExactDirectoryAcl' 'param($Path, $Rules)'
+    $jointInstall = Replace-FixtureFunction $jointInstall 'Set-ServiceBinaryPath' 'param($Action, $Name, $BinaryPath)'
+    $jointStubs = @'
+Add-Type -AssemblyName System.ServiceProcess
+function Get-NetUDPEndpoint { [CmdletBinding()] param() }
+function Get-ItemProperty { [CmdletBinding()] param([string]$Path) }
+function Set-ItemProperty { [CmdletBinding()] param([string]$Path, [string]$Name, [string]$Value) }
+function sc.exe {
+    if ($args[1] -ne 'AuDeskHostService') { throw 'Unexpected fixture service' }
+}
+function Get-Service {
+    [CmdletBinding()] param([string]$Name)
+    if (($Name -eq 'ApolloService' -and (Test-Path -LiteralPath (Join-Path $env:APOLLO_INSTALL_DIR 'sunshine.exe'))) -or
+        ($Name -eq 'AuDeskHostService' -and $script:fixtureHostStarted)) {
+        $result = [pscustomobject]@{ Status = [ServiceProcess.ServiceControllerStatus]::Running }
+        $result | Add-Member ScriptMethod WaitForStatus {}
+        $result | Add-Member ScriptMethod Refresh {}
+        $result | Add-Member ScriptMethod Dispose {}
+        return $result
+    }
+}
+function Start-Service {
+    [CmdletBinding()] param([string]$Name)
+    if ($Name -ne 'AuDeskHostService') { throw 'Unexpected fixture service start' }
+    $script:fixtureHostStarted = $true
+}
+function Restart-Service {
+    [CmdletBinding()] param([string]$Name)
+    if ($Name -ne 'ApolloService' -or -not (Test-Path -LiteralPath (Join-Path $env:APOLLO_INSTALL_DIR 'config\sunshine.conf'))) {
+        throw 'Fixture Apollo restart must follow hook installation'
+    }
+    [IO.File]::WriteAllText((Join-Path $env:APOLLO_INSTALL_DIR 'restarted'), 'fixture')
+}
+function Start-Process {
+    [CmdletBinding()] param([string]$FilePath, [string]$ArgumentList, [switch]$Wait, [switch]$PassThru)
+    if ($FilePath -ne $env:AUDESK_FIXTURE_APOLLO_INSTALLER -or $ArgumentList -ne '/S' -or -not $Wait -or -not $PassThru) {
+        throw 'Unexpected fixture process'
+    }
+    New-Item -ItemType Directory -Path $env:APOLLO_INSTALL_DIR | Out-Null
+    [IO.File]::WriteAllText((Join-Path $env:APOLLO_INSTALL_DIR 'sunshine.exe'), 'fixture Apollo runtime')
+    return [pscustomobject]@{ ExitCode = 0 }
+}
+
+'@
+    $phase0 = $jointInstall.IndexOf('# ======================== PHASE 0:')
+    Assert-True ($phase0 -ge 0) 'Missing joint installer fixture boundary.'
+    $jointScript = Join-Path $joint 'Install-AuDeskHost.ps1'
+    [IO.File]::WriteAllText($jointScript, $jointInstall.Insert($phase0, $jointStubs))
+    $apolloScript = Get-Content -LiteralPath (Join-Path $installerDir 'Install-Apollo.ps1') -Raw -Encoding UTF8
+    [IO.File]::WriteAllText((Join-Path $joint 'Install-Apollo.ps1'), $apolloScript.Replace($Script:OfficialApolloSha256, $goodSha))
+    $powershellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $oldApolloDir = $env:APOLLO_INSTALL_DIR
+    $oldFixtureApolloInstaller = $env:AUDESK_FIXTURE_APOLLO_INSTALLER
+    try {
+        $env:APOLLO_INSTALL_DIR = $jointApollo
+        $env:AUDESK_FIXTURE_APOLLO_INSTALLER = $goodFile
+        & $powershellExe -NoProfile -ExecutionPolicy Bypass -File $jointScript -InstallApollo -ApolloInstallerPath $goodFile -InstallDir $jointApp -DataDir $jointData -BinariesDir $jointBin
+        Assert-True ($LASTEXITCODE -eq 0) 'The combined fresh Apollo and AuDesk installation must succeed.'
+        $jointConf = Join-Path $jointApollo 'config\sunshine.conf'
+        $jointManifest = Get-Content -LiteralPath (Join-Path $jointApp '.audesk-manifest.json') -Raw | ConvertFrom-Json
+        Assert-True ($jointManifest.apollo_conf_path -ceq $jointConf -and ($jointManifest.apollo_conf_paths -join '|') -ceq $jointConf) 'Both manifest fields must retain the configured Apollo directory.'
+        $hooks = Get-Content -LiteralPath $jointConf -Raw
+        Assert-True ($hooks -match 'global_prep_cmd\s*=.*audesk-hook\.exe' -and $hooks -match 'global_state_cmd\s*=.*audesk-hook\.exe') 'The new Apollo must receive both hooks automatically.'
+        Assert-True (Test-Path -LiteralPath (Join-Path $jointApollo 'restarted')) 'Only the newly installed Apollo should receive the restart.'
+    } finally {
+        $env:APOLLO_INSTALL_DIR = $oldApolloDir
+        $env:AUDESK_FIXTURE_APOLLO_INSTALLER = $oldFixtureApolloInstaller
+    }
+
+    $oldFixtureRoot = $env:AUDESK_INSTALLER_FIXTURE_ROOT
+    $oldFixtureFailure = $env:AUDESK_INSTALLER_FIXTURE_FAIL
+    try {
+        $env:AUDESK_INSTALLER_FIXTURE_ROOT = $tempRoot
+        $uninstallFixture = Join-Path $joint 'Uninstall-AuDeskHost.ps1'
+        New-FixtureUninstaller $uninstallFixture
+        $linkedParent = Join-Path $joint 'linked-parent'
+        $outsideData = Join-Path $joint 'outside\data'
+        New-Item -ItemType Directory -Path $outsideData -Force | Out-Null
+        $outsideSettings = Join-Path $outsideData 'settings.json'
+        [IO.File]::WriteAllText($outsideSettings, 'outside settings')
+        New-Item -ItemType Junction -Path $linkedParent -Target (Split-Path -Parent $outsideData) | Out-Null
+        try {
+            & $powershellExe -NoProfile -ExecutionPolicy Bypass -File $uninstallFixture -InstallDir (Join-Path $joint 'unused-app') -PurgeConfig -DataDir (Join-Path $linkedParent 'data')
+            Assert-True ($LASTEXITCODE -eq 0 -and [IO.File]::ReadAllText($outsideSettings) -ceq 'outside settings') 'PurgeConfig must preserve data beneath a linked parent.'
+        } finally { [IO.Directory]::Delete($linkedParent) }
+        if ($IsccPath) {
+            Test-InnoCleanup -Compiler $IsccPath -Root $tempRoot
+        }
+    } finally {
+        $env:AUDESK_INSTALLER_FIXTURE_ROOT = $oldFixtureRoot
+        $env:AUDESK_INSTALLER_FIXTURE_FAIL = $oldFixtureFailure
     }
 
     Write-Host 'All Windows installer regression tests passed.'

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -342,9 +343,14 @@ func (s *Server) handleGetLAN(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) authHost(w http.ResponseWriter, r *http.Request) (*store.HostRecord, bool) {
 	hostID := r.PathValue("hostId")
-	host, ok := s.store.AuthenticateHost(hostID, bearerToken(r))
-	if !ok {
+	host, err := s.store.AuthenticateHost(hostID, bearerToken(r))
+	if errors.Is(err, store.ErrUnauthorized) {
 		writeError(w, http.StatusUnauthorized, "unauthorized host")
+		return nil, false
+	}
+	if err != nil {
+		log.Printf("host authentication persistence failed: %v", err)
+		writeError(w, http.StatusServiceUnavailable, "host credential confirmation failed")
 		return nil, false
 	}
 	return host, true

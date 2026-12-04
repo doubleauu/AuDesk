@@ -217,3 +217,10 @@ jobs:
           fi
           gh release upload "$tag" --clobber "${files[@]}"
           gh release edit "$tag" --draft=false
+
+  sync_cnb:
+    needs: [publish]
+    uses: ./.github/workflows/sync-cnb.yml
+    with:
+      release_tag: ${{ github.ref_name }}
+    secrets: inherit

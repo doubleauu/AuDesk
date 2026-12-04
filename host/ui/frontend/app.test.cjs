@@ -4,7 +4,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-test('WireGuard controls refresh without losing a pending family selection', async () => {
+function mountDashboard(api) {
   const elements = new Map();
   function element(id) {
     if (!elements.has(id)) {
@@ -19,6 +19,21 @@ test('WireGuard controls refresh without losing a pending family selection', asy
   const family = element('selWGFamily');
   family.options = ['auto', 'ipv4', 'ipv6'].map((value) => ({ value }));
   element('selWlanAlias').options = [{ value: '' }];
+  let refresh;
+  const script = fs.readFileSync(path.join(__dirname, 'dist', 'app.js'), 'utf8');
+  vm.runInNewContext(script, {
+    window: { go: { main: { App: api } } },
+    document: {
+      getElementById: element, querySelectorAll: () => [], createElement: () => ({}),
+    },
+    setInterval: (handler) => { refresh = handler; },
+    setTimeout() {},
+    clearTimeout() {},
+  });
+  return { element, refresh };
+}
+
+test('WireGuard controls refresh without losing a pending family selection', async () => {
   const cfg = {
     enrolled: true,
     host_id: '0123456789abcdef',
@@ -29,8 +44,8 @@ test('WireGuard controls refresh without losing a pending family selection', asy
     relay_port_offset: 0,
   };
   let version = 1;
-  let refresh;
   let failReconnect = true;
+  let reconnectPending;
   const api = {
     async GetDashboard() {
       return { service_connected: true, status: { agent: { config_version: version, config: { ...cfg } } } };
@@ -38,18 +53,13 @@ test('WireGuard controls refresh without losing a pending family selection', asy
     async ReconnectWireGuard(selected) {
       assert.equal(selected, 'ipv6');
       if (failReconnect) throw new Error('test reconnect failure');
+      if (reconnectPending) await reconnectPending;
       cfg.wg_endpoint_family = selected;
       version++;
     },
   };
-  const script = fs.readFileSync(path.join(__dirname, 'dist', 'app.js'), 'utf8');
-  vm.runInNewContext(script, {
-    window: { go: { main: { App: api } } },
-    document: { getElementById: element, querySelectorAll: () => [] },
-    setInterval: (handler) => { refresh = handler; },
-    setTimeout() {},
-    clearTimeout() {},
-  });
+  const { element, refresh } = mountDashboard(api);
+  const family = element('selWGFamily');
   await refresh();
   assert.equal(family.options[1].disabled, false);
   assert.equal(family.options[2].disabled, true);
@@ -77,12 +87,19 @@ test('WireGuard controls refresh without losing a pending family selection', asy
   assert.equal(cfg.wg_endpoint_family, 'ipv4');
 
   failReconnect = false;
-  await element('btnWGReconnect').handlers.click();
+  let finishReconnect;
+  reconnectPending = new Promise((resolve) => { finishReconnect = resolve; });
+  const reconnecting = element('btnWGReconnect').handlers.click();
+  family.value = 'auto';
+  family.handlers.change();
+  finishReconnect();
+  await reconnecting;
   assert.equal(cfg.wg_endpoint_family, 'ipv6');
+  assert.equal(family.value, 'auto');
   cfg.wg_endpoint_family = 'ipv4';
   version++;
   await refresh();
-  assert.equal(family.value, 'ipv4');
+  assert.equal(family.value, 'auto');
 
   family.value = 'ipv6';
   family.handlers.change();
@@ -91,4 +108,57 @@ test('WireGuard controls refresh without losing a pending family selection', asy
   await refresh();
   assert.equal(family.options[2].disabled, true);
   assert.equal(family.value, 'ipv4');
+});
+
+test('settings and enrollment keep edits made while their requests are pending', async () => {
+  let version = 1;
+  const cfg = { auto_lock_delay_sec: 3, host_name: 'Original', enrolled: false };
+  const pending = {};
+  const { element, refresh } = mountDashboard({
+    async GetDashboard() {
+      return { service_connected: true, status: { agent: { config_version: version, config: { ...cfg } } } };
+    },
+    SaveSettings(_alias, _cursor, _lock, delay) {
+      assert.equal(delay, 7);
+      return new Promise((resolve) => {
+        pending.settings = () => { cfg.auto_lock_delay_sec = delay; version++; resolve(); };
+      });
+    },
+    EnrollHost(_url, token, name) {
+      assert.equal(token, 'first');
+      assert.equal(name, 'Submitted');
+      return new Promise((resolve) => {
+        pending.enroll = () => { cfg.host_name = name; cfg.enrolled = true; version++; resolve(); };
+      });
+    },
+  });
+  const event = { preventDefault() {} };
+  function edit(id, value) {
+    const field = element(id);
+    field.value = value;
+    field.handlers.input();
+  }
+
+  await refresh();
+  edit('inAutoLockDelay', '7');
+  const saving = element('settingsForm').handlers.submit(event);
+  edit('inAutoLockDelay', '15');
+  pending.settings();
+  await saving;
+  await refresh();
+  assert.equal(cfg.auto_lock_delay_sec, 7);
+  assert.equal(element('inAutoLockDelay').value, '15');
+
+  edit('inHostName', 'Submitted');
+  edit('inEnrollToken', 'first');
+  const enrolling = element('enrollForm').handlers.submit(event);
+  edit('inHostName', 'Still editing');
+  edit('inEnrollToken', 'second');
+  pending.enroll();
+  await enrolling;
+  await refresh();
+  assert.equal(cfg.host_name, 'Submitted');
+  assert.equal(element('inHostName').value, 'Still editing');
+  assert.equal(element('inEnrollToken').value, 'second');
+  assert.equal(element('inAutoLockDelay').value, '15');
 });

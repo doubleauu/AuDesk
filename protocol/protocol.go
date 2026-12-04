@@ -22,6 +22,8 @@ const (
 var (
 	reBase64URL = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	reHexLower  = regexp.MustCompile(`^[0-9a-f]+$`)
+	reDNSLabel  = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+	reDigits    = regexp.MustCompile(`^[0-9]+$`)
 )
 
 type HealthResponse struct {
@@ -209,13 +211,27 @@ func ValidateHTTPSURL(raw string) (string, error) {
 	if (u.Path != "" && u.Path != "/") || (u.RawPath != "" && u.RawPath != "/") {
 		return "", errors.New("server URL must be a root https:// origin without a path prefix")
 	}
-	if strings.HasPrefix(u.Host, "[") {
-		addr, err := netip.ParseAddr(u.Hostname())
-		if err != nil || !addr.Is6() || addr.Zone() != "" {
+	host := u.Hostname()
+	addr, ipErr := netip.ParseAddr(host)
+	switch {
+	case strings.HasPrefix(u.Host, "["):
+		if ipErr != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
 			return "", errors.New("server URL must contain a valid bracketed IPv6 address")
 		}
-	} else if strings.Contains(u.Hostname(), ":") {
-		return "", errors.New("server URL must enclose an IPv6 address in brackets")
+	case ipErr == nil:
+		if !addr.Is4() || addr.String() != host {
+			return "", errors.New("server URL must contain a canonical IPv4 or bracketed IPv6 address")
+		}
+	default:
+		labels := strings.Split(host, ".")
+		if len(host) > 253 || reDigits.MatchString(labels[len(labels)-1]) {
+			return "", errors.New("server URL must contain a valid DNS name or IP address")
+		}
+		for _, label := range labels {
+			if !reDNSLabel.MatchString(label) {
+				return "", errors.New("server URL must contain a valid DNS name or IP address")
+			}
+		}
 	}
 	if rawPort := u.Port(); rawPort != "" || strings.HasSuffix(u.Host, ":") {
 		if port, err := strconv.ParseUint(rawPort, 10, 16); err != nil || port == 0 {

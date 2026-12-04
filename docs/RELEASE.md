@@ -54,7 +54,14 @@
 
 - 推送 `main` 分支或 `v*` 标签会自动同步代码到 `https://cnb.cool/doubleauu/AuDesk`；
 - GitHub Release 发布或编辑时会自动将三端发布包与 `SHA256SUMS.txt` 同步至 CNB 对应 Release；
+- CI 使用默认 `GITHUB_TOKEN` 发布成功后，显式调用镜像工作流并传入本次标签。这样即使 GitHub 不派发 Release 工作流事件，也会同步代码与对应发布资产。未配置 `CNB_TOKEN` 时会跳过同步；
 - 第三方固定依赖（`gost_3.3.3_linux_amd64.tar.gz` 与 `Apollo-0.4.6.exe`）托管在 CNB `deps-v1` 预发布标签中，VPS 脚本与 Windows 安装器均内置官方 SHA-256 强制校验。
+
+Windows 自定义 Apollo 镜像使用签名 URL 时，可在向导中输入，或通过 `AUDESK_APOLLO_URL` 环境变量传给静默安装。Inno 启用 `/LOG` 后会在脚本运行前记录原始命令行，因此 `/APOLLOURL` 参数适合公开 URL。
+
+VPS 部署脚本始终从 GitHub 解析 `latest` 并读取权威 `SHA256SUMS.txt`。`--mirror cnb` 优先从 CNB 下载二进制，并使用可信摘要校验。GitHub 不可达时，需同时提供已独立核验的 `--version <tag> --server-sha256 <sha256>`。
+
+若 VPS 的 `8080` 已被其他服务占用，部署时可指定空闲的 `--http-port 18081`。该参数统一设置回环监听、健康检查、Caddy 上游和 `--https proxy` 生成的配置片段。升级时省略该参数会沿用已保存的端口。部署在安装依赖前检查端口归属。
 
 ## 下载校验
 

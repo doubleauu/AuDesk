@@ -15,6 +15,8 @@ import org.json.JSONObject;
 
 import java.io.IOException;
 import java.net.Proxy;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -27,6 +29,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import okhttp3.ConnectionPool;
 import okhttp3.HttpUrl;
@@ -46,6 +50,8 @@ public final class ApolloRouteStore {
     private static final String PREFS_NAME = "audesk_route_profiles_v2";
     private static final String KEY_PROFILES = "profiles_json";
     private static final String SIGNATURE_DOMAIN = "audesk-v2";
+    private static final Pattern ORIGIN_AUTHORITY = Pattern.compile("(\\[[0-9a-fA-F:.]+\\]|[a-zA-Z0-9.-]+)(?::[0-9]+)?");
+    private static final Pattern DNS_LABEL = Pattern.compile("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?");
     public static final String HEADER_CLIENT = "X-Audesk-Client";
     public static final String HEADER_TIME = "X-Audesk-Time";
     public static final String HEADER_NONCE = "X-Audesk-Nonce";
@@ -648,14 +654,41 @@ public final class ApolloRouteStore {
         if (trimmed.indexOf('?') >= 0 || trimmed.indexOf('#') >= 0) {
             return false;
         }
-        HttpUrl url = HttpUrl.parse(trimmed);
-        if (url == null || !url.isHttps() || !url.username().isEmpty() || !url.password().isEmpty()
-                || url.query() != null || url.fragment() != null || url.host().isEmpty()) {
+        URI origin;
+        try {
+            origin = new URI(trimmed);
+        } catch (URISyntaxException e) {
             return false;
         }
-        // Reject path prefixes so Go and Java canonical signing paths can never diverge (#32).
-        String encodedPath = url.encodedPath();
-        return encodedPath.isEmpty() || "/".equals(encodedPath);
+        String authority = origin.getRawAuthority();
+        String path = origin.getRawPath();
+        if (!"https".equalsIgnoreCase(origin.getScheme()) || authority == null
+                || !path.isEmpty() && !"/".equals(path)) {
+            return false;
+        }
+        Matcher match = ORIGIN_AUTHORITY.matcher(authority);
+        if (!match.matches()) return false;
+        HttpUrl url = HttpUrl.parse(trimmed);
+        if (url == null) return false;
+
+        String host = match.group(1);
+        if (host.startsWith("[")) {
+            // OkHttp validates IPv6 literals and canonicalizes mapped IPv4 to IPv4.
+            return url.host().indexOf(':') >= 0;
+        }
+        String[] labels = host.split("\\.", -1);
+        if (labels[labels.length - 1].matches("[0-9]+")) {
+            if (labels.length != 4) return false;
+            for (String part : labels) {
+                if (!part.matches("0|[1-9][0-9]{0,2}") || Integer.parseInt(part) > 255) return false;
+            }
+            return true;
+        }
+        if (host.length() > 253) return false;
+        for (String label : labels) {
+            if (!DNS_LABEL.matcher(label).matches()) return false;
+        }
+        return true;
     }
 
     public static String formatHostPort(String host, int port) {

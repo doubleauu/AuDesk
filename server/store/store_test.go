@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net/netip"
 	"os"
@@ -65,7 +66,7 @@ func TestStoreLifecycleRotateLockRollbackAndCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := st.AuthenticateHost(host.HostID, hostTok); !ok {
+	if _, err := st.AuthenticateHost(host.HostID, hostTok); err != nil {
 		t.Fatal("host auth failed")
 	}
 	// Rotate requires proving current host_token (#06).
@@ -76,8 +77,8 @@ func TestStoreLifecycleRotateLockRollbackAndCorruption(t *testing.T) {
 	if err != nil || rotatedHost.Name != "Main-PC-Renamed" || newTok == hostTok {
 		t.Fatalf("RotateHost failed: err=%v host=%+v", err, rotatedHost)
 	}
-	if _, ok := st.AuthenticateHost(host.HostID, hostTok); ok {
-		t.Fatal("old host token still valid after rotation")
+	if _, err := st.AuthenticateHost(host.HostID, hostTok); !errors.Is(err, ErrUnauthorized) {
+		t.Fatal("pending old token authorized a non-rotation request")
 	}
 	hostTok = newTok
 
@@ -146,6 +147,150 @@ func TestStoreLifecycleRotateLockRollbackAndCorruption(t *testing.T) {
 	}
 }
 
+func TestHostRotationConfirmationSurvivesStoreRestart(t *testing.T) {
+	dir := t.TempDir()
+	const enrollToken = "test-only-local-enroll-token"
+	st, err := Open(dir, enrollToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	host, original, err := st.EnrollHost(protocol.EnrollHostRequest{
+		Name: "Host", ApolloCertSHA256: strings.Repeat("ab", 32), WGPublicKey: testKey("a"),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pending, err := st.RotateHost(host.HostID, original, protocol.RotateHostRequest{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	statePath := st.statePath
+	st.statePath = filepath.Join(dir, "missing", "state.json")
+	if _, err := st.AuthenticateHost(host.HostID, pending); err == nil || errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected a confirmation write failure, got %v", err)
+	}
+	if st.hosts[host.HostID].PreviousTokenHash == "" {
+		t.Fatal("failed confirmation cleared the in-memory fallback")
+	}
+	st.statePath = statePath
+	st.Close()
+
+	reopened, err := Open(dir, enrollToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	_, replacement, err := reopened.RotateHost(host.HostID, original, protocol.RotateHostRequest{}, nil)
+	if err != nil {
+		t.Fatalf("rotation retry after restart failed: %v", err)
+	}
+	if _, err := reopened.AuthenticateHost(host.HostID, pending); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("superseded pending token was not rejected: %v", err)
+	}
+	if _, err := reopened.AuthenticateHost(host.HostID, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := reopened.RotateHost(host.HostID, original, protocol.RotateHostRequest{}, nil); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("confirmed rotation did not reject the original token: %v", err)
+	}
+}
+
+func TestHostRotationRetryPreservesStagedParametersAndDeadline(t *testing.T) {
+	st, err := Open(t.TempDir(), "test-only-local-enroll-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Unix(1_000_000, 0)
+	st.nowFunc = func() time.Time { return now }
+	host, original, err := st.EnrollHost(protocol.EnrollHostRequest{
+		Name: "Host", ApolloCertSHA256: strings.Repeat("ab", 32), WGPublicKey: testKey("a"),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := protocol.RotateHostRequest{
+		Name: "Staged", ApolloCertSHA256: strings.Repeat("de", 32), WGPublicKey: testKey("b"), ApolloHTTPPort: 47000,
+	}
+	staged, _, err := st.RotateHost(host.HostID, original, req, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := now.Add(hostRotationRetryTTL)
+	if staged.PreviousTokenExpiresAt != deadline.Unix() {
+		t.Fatal("initial rotation did not set the expected deadline")
+	}
+	before, err := os.ReadFile(st.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for field, edit := range map[string]func(*protocol.RotateHostRequest){
+		"name":        func(req *protocol.RotateHostRequest) { req.Name = "Another name" },
+		"certificate": func(req *protocol.RotateHostRequest) { req.ApolloCertSHA256 = strings.Repeat("ac", 32) },
+		"WireGuard":   func(req *protocol.RotateHostRequest) { req.WGPublicKey = testKey("c") },
+		"port":        func(req *protocol.RotateHostRequest) { req.ApolloHTTPPort = 47100 },
+	} {
+		t.Run(field, func(t *testing.T) {
+			changed := req
+			edit(&changed)
+			if _, _, err := st.RotateHost(host.HostID, original, changed, nil); !errors.Is(err, ErrUnauthorized) {
+				t.Fatalf("modified retry returned %v", err)
+			}
+			after, err := os.ReadFile(st.statePath)
+			if err != nil || string(after) != string(before) {
+				t.Fatal("modified retry changed persisted state")
+			}
+			if st.hosts[host.HostID].TokenSHA256 != staged.TokenSHA256 {
+				t.Fatal("modified retry changed in-memory credentials")
+			}
+		})
+	}
+	now = deadline.Add(-time.Second)
+	retried, replacement, err := st.RotateHost(host.HostID, original, req, func(_, _ *HostRecord) (func() error, error) {
+		t.Fatal("retry reapplied network state")
+		return nil, nil
+	})
+	if err != nil || retried.PreviousTokenExpiresAt != deadline.Unix() {
+		t.Fatalf("valid retry failed or extended the deadline: %v", err)
+	}
+	now = deadline
+	if _, _, err := st.RotateHost(host.HostID, original, req, nil); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expired retry returned %v", err)
+	}
+	confirmed, err := st.AuthenticateHost(host.HostID, replacement)
+	if err != nil || confirmed.PreviousTokenHash != "" || confirmed.PreviousTokenExpiresAt != 0 {
+		t.Fatalf("confirmation did not clear both fallback fields: %v", err)
+	}
+}
+
+func TestLoadRejectsIncompleteRotationFallback(t *testing.T) {
+	fingerprint := strings.Repeat("ab", 32)
+	hash := strings.Repeat("de", 32)
+	record := `{"version":2,"hosts":{"0123456789abcdef":{"host_id":"0123456789abcdef","name":"PC","apollo_http_port":47989,"apollo_cert_sha256":"` +
+		fingerprint + `","token_sha256":"` + hash + `"`
+	for _, fields := range []string{
+		`,"previous_token_sha256":"` + fingerprint + `"`,
+		`,"previous_token_expires_at":100`,
+		`,"previous_token_sha256":"` + fingerprint + `","previous_token_expires_at":-1`,
+		`,"previous_token_sha256":"bad","previous_token_expires_at":100`,
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(record+fields+"}}}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := Open(dir, "test-only-local-enroll-token")
+		if err == nil {
+			s.Close()
+			t.Fatal("accepted incomplete or malformed previous credential")
+		}
+		if !strings.Contains(err.Error(), "previous") {
+			t.Fatalf("unexpected load failure: %v", err)
+		}
+	}
+}
+
 func testKey(char string) string {
 	return base64.StdEncoding.EncodeToString([]byte(strings.Repeat(char, 32)))
 }
@@ -196,7 +341,7 @@ func TestSlotAllocationReuseAndDiskRollback(t *testing.T) {
 	if err == nil || len(nextKeys) != 2 || nextKeys[0] != testKey("c") || nextKeys[1] != testKey("a") {
 		t.Fatal("store did not compensate failed write")
 	}
-	if _, ok := st.AuthenticateHost(first.HostID, token); !ok {
+	if _, err := st.AuthenticateHost(first.HostID, token); err != nil {
 		t.Fatal("failed rotation invalidated token")
 	}
 	st.statePath = before

@@ -103,6 +103,32 @@ func TestValidateHTTPSURLStrictOrigin(t *testing.T) {
 	}
 }
 
+func TestHTTPSOriginHostBoundaries(t *testing.T) {
+	label := strings.Repeat("a", 63)
+	longHost := strings.Repeat(label+".", 3)
+	for _, valid := range []string{
+		"https://A-1.example", "https://localhost", "https://1.example", "https://a.1a",
+		"https://0.0.0.0", "https://255.255.255.255:65535", "https://[::1]:1",
+		"https://" + longHost + strings.Repeat("b", 61),
+	} {
+		if _, err := ValidateHTTPSURL(valid); err != nil {
+			t.Errorf("rejected %q: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{
+		"https://a..b.com", "https://.example.com", "https://example.com.",
+		"https://-a.example", "https://a-.example", "https://a_b.example", "https://é.example",
+		"https://a.1", "https://123", "https://203.0.113.256", "https://999.1.2.3",
+		"https://203.0.113.01", "https://[::ffff:203.0.113.1]", "https://[::ffff:cb00:7101]",
+		"https://[::1%25zone]", "https://example.com/.", "https://example.com:",
+		"https://" + label + "a.example", "https://" + longHost + strings.Repeat("b", 62),
+	} {
+		if _, err := ValidateHTTPSURL(invalid); err == nil {
+			t.Errorf("accepted %q", invalid)
+		}
+	}
+}
+
 func TestIPHTTPSPairURI(t *testing.T) {
 	for _, origin := range []string{
 		"https://203.0.113.10", "https://203.0.113.10:8443",

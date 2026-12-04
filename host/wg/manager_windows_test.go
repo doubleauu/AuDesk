@@ -16,13 +16,20 @@ func TestFirewallRulesBlockApolloWebManagement(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(script, " -Action Block -Profile Any -InterfaceAlias 'wg-audesk' -Protocol TCP -LocalPort "+blocked+" |") {
+		if !strings.Contains(script, "Action = 'Block'; InterfaceAlias = 'wg-audesk'; Protocol = 'TCP'; LocalPort = "+blocked+" }") {
 			t.Fatalf("missing management block for Apollo base %d", port)
 		}
 		for _, line := range strings.Split(script, "\n") {
-			if strings.Contains(line, "-Action Allow") && strings.Contains(line, "47990") {
-				t.Fatalf("management port allowed for Apollo base %d", port)
+			if strings.Contains(line, "Action = 'Allow'") &&
+				(strings.Contains(line, "47990") || !strings.Contains(line, "InterfaceAlias = 'wg-audesk'") ||
+					!strings.Contains(line, "RemoteAddress = '10.78.0.1'")) {
+				t.Fatalf("incorrect allow rule scope for Apollo base %d", port)
 			}
+		}
+		if !strings.Contains(script, "-WithdrawOnFailure "+firewallAllowNames) ||
+			!strings.Contains(script, "Protocol = 'ICMPv4'; IcmpType = 8") ||
+			strings.Index(script, "Action = 'Block'") > strings.Index(script, "Action = 'Allow'") {
+			t.Fatal("missing block-first, echo-only or failure withdrawal behavior")
 		}
 	}
 }

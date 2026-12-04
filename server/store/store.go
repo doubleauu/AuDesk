@@ -19,11 +19,12 @@ import (
 )
 
 const (
-	stateFormatVersion  = 2
-	maxPairCodesPerHost = 5
-	minPairTTL          = 60 * time.Second
-	maxPairTTL          = 600 * time.Second
-	defaultPairTTL      = 300 * time.Second
+	stateFormatVersion   = 2
+	maxPairCodesPerHost  = 5
+	minPairTTL           = 60 * time.Second
+	maxPairTTL           = 600 * time.Second
+	defaultPairTTL       = 300 * time.Second
+	hostRotationRetryTTL = 15 * time.Minute
 )
 
 type ClientRecord struct {
@@ -35,17 +36,19 @@ type ClientRecord struct {
 }
 
 type HostRecord struct {
-	WGPublicKey      string                   `json:"wg_public_key,omitempty"`
-	WGIP             string                   `json:"wg_ip,omitempty"`
-	PortSlot         int                      `json:"port_slot"`
-	ApolloHTTPPort   int                      `json:"apollo_http_port"`
-	HostID           string                   `json:"host_id"`
-	Name             string                   `json:"name"`
-	ApolloCertSHA256 string                   `json:"apollo_cert_sha256"`
-	TokenSHA256      string                   `json:"token_sha256"`
-	CreatedAt        int64                    `json:"created_at"`
-	LastSeenAt       int64                    `json:"last_seen_at,omitempty"`
-	Clients          map[string]*ClientRecord `json:"clients"`
+	WGPublicKey            string                   `json:"wg_public_key,omitempty"`
+	WGIP                   string                   `json:"wg_ip,omitempty"`
+	PortSlot               int                      `json:"port_slot"`
+	ApolloHTTPPort         int                      `json:"apollo_http_port"`
+	HostID                 string                   `json:"host_id"`
+	Name                   string                   `json:"name"`
+	ApolloCertSHA256       string                   `json:"apollo_cert_sha256"`
+	TokenSHA256            string                   `json:"token_sha256"`
+	PreviousTokenHash      string                   `json:"previous_token_sha256,omitempty"`
+	PreviousTokenExpiresAt int64                    `json:"previous_token_expires_at,omitempty"`
+	CreatedAt              int64                    `json:"created_at"`
+	LastSeenAt             int64                    `json:"last_seen_at,omitempty"`
+	Clients                map[string]*ClientRecord `json:"clients"`
 }
 
 type diskState struct {
@@ -245,27 +248,6 @@ func (s *Store) RotateHost(hostID, currentToken string, req protocol.RotateHostR
 	if !protocol.IsHexID(hostID, 16) || currentToken == "" {
 		return nil, "", ErrUnauthorized
 	}
-	var cleanName string
-	if strings.TrimSpace(req.Name) != "" {
-		var err error
-		cleanName, err = protocol.SanitizeLabel(req.Name, protocol.MaxHostNameLen)
-		if err != nil {
-			return nil, "", fmt.Errorf("host name: %w", err)
-		}
-	}
-	var cleanCert string
-	if strings.TrimSpace(req.ApolloCertSHA256) != "" {
-		var err error
-		cleanCert, err = protocol.NormalizeFingerprint(req.ApolloCertSHA256)
-		if err != nil {
-			return nil, "", fmt.Errorf("apollo_cert_sha256: %w", err)
-		}
-	}
-	newToken, err := protocol.RandomToken(32)
-	if err != nil {
-		return nil, "", err
-	}
-
 	s.mutationMu.Lock()
 	defer s.mutationMu.Unlock()
 	s.mu.Lock()
@@ -275,39 +257,88 @@ func (s *Store) RotateHost(hostID, currentToken string, req protocol.RotateHostR
 	}
 
 	existing, ok := s.hosts[hostID]
-	if !ok || !protocol.ConstantTimeSecretMatch(currentToken, existing.TokenSHA256) {
+	if !ok {
+		return nil, "", ErrUnauthorized
+	}
+	usingCurrent := protocol.ConstantTimeSecretMatch(currentToken, existing.TokenSHA256)
+	now := s.nowFunc()
+	if !usingCurrent && (now.Unix() >= existing.PreviousTokenExpiresAt ||
+		!protocol.ConstantTimeSecretMatch(currentToken, existing.PreviousTokenHash)) {
+		return nil, "", ErrUnauthorized
+	}
+	var cleanName string
+	if strings.TrimSpace(req.Name) != "" {
+		var err error
+		cleanName, err = protocol.SanitizeLabel(req.Name, protocol.MaxHostNameLen)
+		if err != nil {
+			if !usingCurrent {
+				return nil, "", ErrUnauthorized
+			}
+			return nil, "", fmt.Errorf("host name: %w", err)
+		}
+	}
+	var cleanCert string
+	if strings.TrimSpace(req.ApolloCertSHA256) != "" {
+		var err error
+		cleanCert, err = protocol.NormalizeFingerprint(req.ApolloCertSHA256)
+		if err != nil {
+			if !usingCurrent {
+				return nil, "", ErrUnauthorized
+			}
+			return nil, "", fmt.Errorf("apollo_cert_sha256: %w", err)
+		}
+	}
+	// Omitted parameters retain their staged values, as in an initial rotation.
+	// A retry may reissue a credential, but cannot change the staged host.
+	if !usingCurrent &&
+		((cleanName != "" && cleanName != existing.Name) ||
+			(cleanCert != "" && cleanCert != existing.ApolloCertSHA256) ||
+			(req.WGPublicKey != "" && req.WGPublicKey != existing.WGPublicKey) ||
+			(req.ApolloHTTPPort != 0 && req.ApolloHTTPPort != existing.ApolloHTTPPort)) {
 		return nil, "", ErrUnauthorized
 	}
 	candidateHosts := maps.Clone(s.hosts)
 	updated := *existing
 	rec := &updated
 	candidateHosts[hostID] = rec
-	if cleanName != "" {
-		rec.Name = cleanName
-	}
-	if cleanCert != "" {
-		rec.ApolloCertSHA256 = cleanCert
-	}
-	if req.WGPublicKey != "" {
-		if err := protocol.ValidateWGPublicKey(req.WGPublicKey); err != nil {
-			return nil, "", err
+	if usingCurrent {
+		if cleanName != "" {
+			rec.Name = cleanName
 		}
-		rec.WGPublicKey = req.WGPublicKey
-	}
-	if req.ApolloHTTPPort != 0 {
-		if _, err := protocol.ApolloPorts(req.ApolloHTTPPort); err != nil {
-			return nil, "", err
+		if cleanCert != "" {
+			rec.ApolloCertSHA256 = cleanCert
 		}
-		rec.ApolloHTTPPort = req.ApolloHTTPPort
-	}
-	if rec.WGPublicKey != "" {
-		if err := s.allocateNetworkLocked(rec); err != nil {
-			return nil, "", err
+		if req.WGPublicKey != "" {
+			if err := protocol.ValidateWGPublicKey(req.WGPublicKey); err != nil {
+				return nil, "", err
+			}
+			rec.WGPublicKey = req.WGPublicKey
 		}
-	}
+		if req.ApolloHTTPPort != 0 {
+			if _, err := protocol.ApolloPorts(req.ApolloHTTPPort); err != nil {
+				return nil, "", err
+			}
+			rec.ApolloHTTPPort = req.ApolloHTTPPort
+		}
+		if rec.WGPublicKey != "" {
+			if err := s.allocateNetworkLocked(rec); err != nil {
+				return nil, "", err
+			}
+		}
 
+		// Retain the caller's credential until confirmation or the retry deadline.
+		rec.PreviousTokenHash = existing.TokenSHA256
+		rec.PreviousTokenExpiresAt = now.Add(hostRotationRetryTTL).Unix()
+	} else {
+		// The first rotation already applied the staged network assignment.
+		change = nil
+	}
+	newToken, err := protocol.RandomToken(32)
+	if err != nil {
+		return nil, "", err
+	}
 	rec.TokenSHA256 = protocol.HashSecret(newToken)
-	rec.LastSeenAt = s.nowFunc().Unix()
+	rec.LastSeenAt = now.Unix()
 
 	if err := s.commitNetworkLocked(candidateHosts, existing, rec, change); err != nil {
 		return nil, "", err
@@ -315,19 +346,44 @@ func (s *Store) RotateHost(hostID, currentToken string, req protocol.RotateHostR
 	return cloneHost(rec), newToken, nil
 }
 
-func (s *Store) AuthenticateHost(hostID, bearerToken string) (*HostRecord, bool) {
+func (s *Store) AuthenticateHost(hostID, bearerToken string) (*HostRecord, error) {
 	if !protocol.IsHexID(hostID, 16) || bearerToken == "" {
-		return nil, false
+		return nil, ErrUnauthorized
 	}
 	s.mu.RLock()
-	rec, ok := s.hosts[hostID]
-	if !ok || !protocol.ConstantTimeSecretMatch(bearerToken, rec.TokenSHA256) {
+	rec := s.hosts[hostID]
+	if s.closed || rec == nil || !protocol.ConstantTimeSecretMatch(bearerToken, rec.TokenSHA256) {
 		s.mu.RUnlock()
-		return nil, false
+		return nil, ErrUnauthorized
 	}
-	cloned := cloneHost(rec)
+	if rec.PreviousTokenHash == "" {
+		cloned := cloneHost(rec)
+		s.mu.RUnlock()
+		return cloned, nil
+	}
 	s.mu.RUnlock()
-	return cloned, true
+
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec = s.hosts[hostID]
+	if s.closed || rec == nil || !protocol.ConstantTimeSecretMatch(bearerToken, rec.TokenSHA256) {
+		return nil, ErrUnauthorized
+	}
+	if rec.PreviousTokenHash != "" {
+		confirmed := *rec
+		confirmed.PreviousTokenHash = ""
+		confirmed.PreviousTokenExpiresAt = 0
+		candidate := maps.Clone(s.hosts)
+		candidate[hostID] = &confirmed
+		if err := s.saveHostsLocked(candidate); err != nil {
+			return nil, fmt.Errorf("confirm host credential rotation: %w", err)
+		}
+		s.hosts = candidate
+		rec = &confirmed
+	}
+	return cloneHost(rec), nil
 }
 
 func (s *Store) TouchHost(hostID string) {
@@ -613,6 +669,12 @@ func (s *Store) load() error {
 		}
 		if !protocol.IsHexID(h.TokenSHA256, 64) {
 			return fmt.Errorf("corrupt state: invalid token_sha256 for host %s", id)
+		}
+		if h.PreviousTokenHash != "" && !protocol.IsHexID(h.PreviousTokenHash, 64) {
+			return fmt.Errorf("corrupt state: invalid previous_token_sha256 for host %s", id)
+		}
+		if h.PreviousTokenExpiresAt < 0 || (h.PreviousTokenHash == "") != (h.PreviousTokenExpiresAt == 0) {
+			return fmt.Errorf("corrupt state: incomplete previous credential for host %s", id)
 		}
 		if _, err := protocol.NormalizeFingerprint(h.ApolloCertSHA256); err != nil {
 			return fmt.Errorf("corrupt state: invalid apollo_cert_sha256 for host %s", id)

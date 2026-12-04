@@ -44,6 +44,92 @@ func TestSandboxRejectsServiceDataPath(t *testing.T) {
 	}
 }
 
+func TestHostCredentialRotationRetriesAfterConfigWriteFailure(t *testing.T) {
+	dir := t.TempDir()
+	const enrollToken = "test-only-local-enroll-token"
+	st, err := store.Open(filepath.Join(dir, "server"), enrollToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_, pubkey, err := hostwg.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	forwarder, err := gost.New(gost.Config{Path: filepath.Join(dir, "gost.json"), BindIPv4: "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := api.NewServer(api.Config{WGServerPublicKey: pubkey, RelayIPv4: "203.0.113.2"}, st, &serverwg.Memory{}, forwarder)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	settings := filepath.Join(dir, "host", "settings.json")
+	agent, err := NewAgent(AgentOptions{ConfigPath: settings, AllowHTTPForTest: true, SandboxMode: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No workers should confirm the new token before the explicit status check.
+	agent.Stop()
+	enroll := func(name string) error {
+		_, err := agent.Enroll(t.Context(), server.URL, enrollToken, name, strings.Repeat("ab", 32), 0)
+		return err
+	}
+	if err := enroll("Original"); err != nil {
+		t.Fatal(err)
+	}
+	old := agent.Config()
+	for _, path := range []string{settings, CredentialsPathFor(settings)} {
+		// A directory in place of the file rejects the atomic rename on Windows and Linux.
+		if err := os.Rename(path, path+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := enroll("Rotating"); err == nil || !strings.Contains(err.Error(), "save host config") {
+			t.Fatalf("rotation should reach local persistence and fail: %v", err)
+		}
+		if current := agent.Config(); current.HostToken != old.HostToken || current.HostName != old.HostName {
+			t.Fatal("failed write changed the in-memory credential or host name")
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path+".saved", path); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := LoadConfig(settings)
+		if err != nil || saved.HostToken != old.HostToken {
+			t.Fatalf("failed write did not preserve the persisted credential: %v", err)
+		}
+	}
+	if err := enroll("Rotating"); err != nil {
+		t.Fatalf("retry with the original token failed: %v", err)
+	}
+	current := agent.Config()
+	if current.HostID != old.HostID || current.HostToken == old.HostToken {
+		t.Fatal("rotation changed host identity or reused the original credential")
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v2/hosts/"+old.HostID+"/status", nil)
+	req.Header.Set("Authorization", "Bearer "+current.HostToken)
+	result := httptest.NewRecorder()
+	handler.ServeHTTP(result, req)
+	if result.Code != http.StatusOK {
+		t.Fatalf("new credential status = %d", result.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/hosts/"+old.HostID+"/rotate", strings.NewReader("{}"))
+	req.Header.Set("Authorization", "Bearer "+old.HostToken)
+	result = httptest.NewRecorder()
+	handler.ServeHTTP(result, req)
+	if result.Code != http.StatusUnauthorized {
+		t.Fatalf("old credential rotation = %d after confirmation", result.Code)
+	}
+	state, err := os.ReadFile(filepath.Join(dir, "server", "state.json"))
+	if err != nil || strings.Contains(string(state), "previous_token_sha256") || strings.Contains(string(state), "previous_token_expires_at") {
+		t.Fatalf("confirmation did not persist old credential revocation: %v", err)
+	}
+}
+
 func TestAgentEnrollAndPairWithIPHTTPS(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

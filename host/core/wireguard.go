@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"os"
@@ -23,11 +24,29 @@ func (c HostConfig) tunnelConfig(family string) wg.TunnelConfig {
 	}
 }
 
-func (a *Agent) applyTunnel(cfg wg.TunnelConfig, apolloHTTPPort int) error {
+func (a *Agent) applyTunnel(cfg wg.TunnelConfig, apolloHTTPPort int) (wg.TunnelStatus, error) {
 	if err := a.tunnel.EnsureTunnel(cfg); err != nil {
-		return err
+		status := a.tunnel.Status()
+		status.Error = SanitizeLogMessage(err.Error())
+		return status, err
 	}
-	return a.tunnel.EnsureFirewall(cfg.ServerIP, apolloHTTPPort)
+	if err := a.tunnel.EnsureFirewall(cfg.ServerIP, apolloHTTPPort); err != nil {
+		if removeErr := a.tunnel.RemoveTunnel(); removeErr != nil {
+			err = errors.Join(err, fmt.Errorf("withdraw WireGuard tunnel: %w", removeErr))
+		}
+		stopped := a.tunnel.Status()
+		if stopped.Running || stopped.Connected {
+			err = errors.Join(err, errors.New("WireGuard tunnel is still running after firewall failure"))
+		} else if stopped.Error != "" {
+			err = errors.Join(err, fmt.Errorf("cannot confirm WireGuard tunnel stopped: %s", stopped.Error))
+		}
+		status := wg.TunnelStatus{Error: SanitizeLogMessage(err.Error())}
+		a.mu.Lock()
+		a.tunnelStatus = status
+		a.mu.Unlock()
+		return status, err
+	}
+	return a.tunnel.Status(), nil
 }
 
 func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
@@ -65,14 +84,10 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 			if applied.Endpoint != "" && applied != desired && a.tunnel.Status().Connected {
 				desired = applied
 			}
-			err := a.tunnel.EnsureTunnel(desired)
+			var err error
+			status, err = a.applyTunnel(desired, cfg.ApolloHTTPPort)
 			if err == nil {
 				applied = desired
-				err = a.tunnel.EnsureFirewall(cfg.WGServerIP, cfg.ApolloHTTPPort)
-			}
-			status = a.tunnel.Status()
-			if err != nil {
-				status.Error = SanitizeLogMessage(err.Error())
 			}
 			if status.Connected {
 				selectedAt = time.Now()
@@ -223,11 +238,13 @@ func (a *Agent) Reconnect(family string) (PublicConfig, error) {
 			return PublicConfig{}, err
 		}
 	}
-	if err := a.applyTunnel(target, candidate.ApolloHTTPPort); err != nil {
-		return PublicConfig{}, errors.Join(err, a.applyTunnel(previous, cfg.ApolloHTTPPort))
+	if _, err := a.applyTunnel(target, candidate.ApolloHTTPPort); err != nil {
+		_, restoreErr := a.applyTunnel(previous, cfg.ApolloHTTPPort)
+		return PublicConfig{}, errors.Join(err, restoreErr)
 	}
 	if err := SaveConfig(a.opts.ConfigPath, candidate); err != nil {
-		return PublicConfig{}, errors.Join(err, a.applyTunnel(previous, cfg.ApolloHTTPPort))
+		_, restoreErr := a.applyTunnel(previous, cfg.ApolloHTTPPort)
+		return PublicConfig{}, errors.Join(err, restoreErr)
 	}
 	a.setConfig(candidate)
 	return candidate.Public(), nil

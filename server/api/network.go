@@ -113,7 +113,11 @@ func (s *Server) enrollResponse(host *store.HostRecord, token string) protocol.E
 func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 	s.hostMu.Lock()
 	defer s.hostMu.Unlock()
-	id := r.PathValue("hostId")
+	host, ok := s.authHost(w, r)
+	if !ok {
+		return
+	}
+	id := host.HostID
 	if err := s.store.DeleteHost(id, bearerToken(r), s.changeNetwork); err != nil {
 		s.writeHostMutationError(w, err)
 		return
