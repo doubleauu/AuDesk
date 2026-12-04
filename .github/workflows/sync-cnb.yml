@@ -51,12 +51,28 @@ jobs:
           set -euo pipefail
           basic=$(printf 'cnb:%s' "$CNB_TOKEN" | base64 -w 0)
           echo "::add-mask::$basic"
+          cnb_url="https://cnb.cool/${CNB_REPO}.git"
           git -c "http.https://cnb.cool/.extraheader=Authorization: Basic $basic" \
-            push "https://cnb.cool/${CNB_REPO}.git" "refs/remotes/origin/main:refs/heads/main"
-          mapfile -t tags < <(git tag -l 'v*')
-          if ((${#tags[@]})); then
+            push "$cnb_url" "refs/remotes/origin/main:refs/heads/main"
+          git fetch --force origin 'refs/tags/v*:refs/tags/v*'
+          declare -A remote_tags=()
+          while read -r sha ref; do
+            [[ -n ${ref:-} ]] || continue
+            name=${ref#refs/tags/}
+            name=${name%\^\{\}}
+            remote_tags["$name"]=$sha
+          done < <(git -c "http.https://cnb.cool/.extraheader=Authorization: Basic $basic" ls-remote --tags "$cnb_url" 'refs/tags/v*')
+          to_push=()
+          while IFS= read -r tag; do
+            [[ -n $tag ]] || continue
+            local_commit=$(git rev-parse "refs/tags/${tag}^{commit}")
+            if [[ ${remote_tags[$tag]:-} != "$local_commit" ]]; then
+              to_push+=("refs/tags/$tag")
+            fi
+          done < <(git tag -l 'v*')
+          if ((${#to_push[@]})); then
             git -c "http.https://cnb.cool/.extraheader=Authorization: Basic $basic" \
-              push "https://cnb.cool/${CNB_REPO}.git" "${tags[@]/#/refs/tags/}"
+              push "$cnb_url" "${to_push[@]}"
           fi
 
       - name: Sync GitHub Release assets to CNB
