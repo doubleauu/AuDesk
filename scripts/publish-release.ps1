@@ -98,7 +98,8 @@ try {
     if ($target -ne $head -or @(Invoke-ReleaseCommand git status --porcelain).Count -gt 0) {
         throw 'The release tag must identify the current clean checkout.'
     }
-    $remoteTag = Invoke-ReleaseCommand git -c 'credential.https://github.com.helper=!gh auth git-credential' ls-remote --exit-code "https://github.com/$Repository.git" "refs/tags/$Tag^{}"
+    $remoteTag = & git -c 'credential.https://github.com.helper=!gh auth git-credential' ls-remote --exit-code "https://github.com/$Repository.git" "refs/tags/$Tag^{}"
+    if ($LASTEXITCODE -ne 0) { throw "git ls-remote failed with exit code $LASTEXITCODE." }
     if (($remoteTag -split '\s+')[0] -ne $target) { throw 'The remote annotated tag does not match HEAD.' }
     $assets = @($names + 'SHA256SUMS.txt' | ForEach-Object { Join-Path $OutputDirectory $_ })
     $savedErrorAction = $ErrorActionPreference
