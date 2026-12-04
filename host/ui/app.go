@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"log"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -35,12 +37,16 @@ type PairQRResult struct {
 }
 
 type App struct {
-	ctx        context.Context
 	pipeName   string
 	ipcClient  *ipc.Client
-	tray       *trayIcon
 	trayActive atomic.Bool
 	allowClose atomic.Bool
+
+	mu             sync.RWMutex
+	ctx            context.Context
+	tray           *trayIcon
+	stopActivation func()
+	closed         bool
 }
 
 func NewApp(pipeName string) *App {
@@ -53,25 +59,31 @@ func NewApp(pipeName string) *App {
 	}
 }
 
-func (a *App) startup(ctx context.Context) {
+func (a *App) startup(ctx context.Context, instance *uiInstance) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return
+	}
 	a.ctx = ctx
+	setMainWindowIcon(instanceWindowClass(a.pipeName))
+	stop, err := instance.watch(a.ShowWindow)
+	if err != nil {
+		log.Printf("Start UI activation listener: %v", err)
+	}
+	a.stopActivation = stop
 	a.tray = startTray(
-		func() { a.ShowWindow() },
+		a.ShowWindow,
 		func() { _ = a.RecoverDisplay() },
-		func() { a.QuitApp() },
-		func() {
-			// Explorer restart failed to re-add tray icon -> restore window so app stays reachable (#41).
-			a.trayActive.Store(false)
-			a.ShowWindow()
+		a.QuitApp,
+		func(available bool) {
+			a.trayActive.Store(available)
+			if !available {
+				// Keep the UI reachable if Explorer cannot register the tray icon (#41).
+				go a.ShowWindow()
+			}
 		},
 	)
-	if a.tray.WaitReady(2 * time.Second) {
-		a.trayActive.Store(true)
-	} else {
-		// If tray icon failed to register, never leave window hidden unreachable (#41).
-		a.trayActive.Store(false)
-		wailsruntime.WindowShow(ctx)
-	}
 }
 
 func (a *App) beforeClose(ctx context.Context) bool {
@@ -83,24 +95,38 @@ func (a *App) beforeClose(ctx context.Context) bool {
 	return true
 }
 
-func (a *App) shutdown(_ context.Context) {
-	if a.tray != nil {
-		a.tray.Stop()
+func (a *App) shutdown() {
+	a.mu.Lock()
+	a.closed = true
+	a.ctx = nil
+	stopActivation, tray := a.stopActivation, a.tray
+	a.mu.Unlock()
+	if stopActivation != nil {
+		stopActivation()
+	}
+	if tray != nil {
+		tray.Stop()
 	}
 }
 
+func (a *App) runtimeContext() context.Context {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.ctx
+}
+
 func (a *App) ShowWindow() {
-	if a.ctx == nil {
-		return
+	if ctx := a.runtimeContext(); ctx != nil {
+		// Wails restores an iconic window, shows a hidden one and sets foreground
+		// and keyboard focus together on the Windows UI thread.
+		wailsruntime.WindowShow(ctx)
 	}
-	wailsruntime.WindowUnminimise(a.ctx)
-	wailsruntime.WindowShow(a.ctx)
 }
 
 func (a *App) QuitApp() {
 	a.allowClose.Store(true)
-	if a.ctx != nil {
-		wailsruntime.Quit(a.ctx)
+	if ctx := a.runtimeContext(); ctx != nil {
+		wailsruntime.Quit(ctx)
 	}
 }
 
@@ -275,9 +301,10 @@ func (a *App) RestoreCursorNow() error {
 }
 
 func (a *App) OpenApolloWebUI() error {
-	if a.ctx == nil {
+	ctx := a.runtimeContext()
+	if ctx == nil {
 		return errors.New("UI runtime not initialized")
 	}
-	wailsruntime.BrowserOpenURL(a.ctx, syswin.ApolloWebUIURL(syswin.ApolloHTTPPort(syswin.ApolloInstallDir())))
+	wailsruntime.BrowserOpenURL(ctx, syswin.ApolloWebUIURL(syswin.ApolloHTTPPort(syswin.ApolloInstallDir())))
 	return nil
 }

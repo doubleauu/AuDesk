@@ -6,20 +6,23 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 const (
+	trayClassName  = "AuDeskHostTrayWndClass"
+	wmNull         = 0x0000
 	wmDestroy      = 0x0002
+	wmClose        = 0x0010
 	wmCommand      = 0x0111
 	wmApp          = 0x8000
 	wmTrayEvent    = wmApp + 1
 	wmLButtonDbl   = 0x0203
 	wmRButtonUp    = 0x0205
 	nimAdd         = 0x00000000
+	nimModify      = 0x00000001
 	nimDelete      = 0x00000002
 	nifMessage     = 0x00000001
 	nifIcon        = 0x00000002
@@ -28,35 +31,34 @@ const (
 	mfSeparator    = 0x00000800
 	tpmRightBtn    = 0x0002
 	tpmBottomAlign = 0x0020
-	idiApplication = 32512
 
 	cmdShowWindow = 1001
 	cmdRecover    = 1002
-	cmdQuit       = 1003
+	cmdQuit       = 1003 // Also used by the installer to request graceful shutdown.
 )
 
 var (
-	user32                    = windows.NewLazySystemDLL("user32.dll")
-	shell32                   = windows.NewLazySystemDLL("shell32.dll")
-	kernel32                  = windows.NewLazySystemDLL("kernel32.dll")
-	procRegisterClassExW      = user32.NewProc("RegisterClassExW")
-	procRegisterWindowMsgW    = user32.NewProc("RegisterWindowMessageW")
-	procCreateWindowExW       = user32.NewProc("CreateWindowExW")
-	procDefWindowProcW        = user32.NewProc("DefWindowProcW")
-	procGetMessageW           = user32.NewProc("GetMessageW")
-	procTranslateMessage      = user32.NewProc("TranslateMessage")
-	procDispatchMessageW      = user32.NewProc("DispatchMessageW")
-	procPostMessageW          = user32.NewProc("PostMessageW")
-	procPostQuitMessage       = user32.NewProc("PostQuitMessage")
-	procLoadIconW             = user32.NewProc("LoadIconW")
-	procCreatePopupMenu       = user32.NewProc("CreatePopupMenu")
-	procAppendMenuW           = user32.NewProc("AppendMenuW")
-	procTrackPopupMenu        = user32.NewProc("TrackPopupMenu")
-	procDestroyMenu           = user32.NewProc("DestroyMenu")
-	procGetCursorPos          = user32.NewProc("GetCursorPos")
-	procSetForegroundWindow   = user32.NewProc("SetForegroundWindow")
-	procShellNotifyIconW      = shell32.NewProc("Shell_NotifyIconW")
-	procGetModuleHandleW      = kernel32.NewProc("GetModuleHandleW")
+	user32                  = windows.NewLazySystemDLL("user32.dll")
+	shell32                 = windows.NewLazySystemDLL("shell32.dll")
+	kernel32                = windows.NewLazySystemDLL("kernel32.dll")
+	procRegisterClassExW    = user32.NewProc("RegisterClassExW")
+	procRegisterWindowMsgW  = user32.NewProc("RegisterWindowMessageW")
+	procCreateWindowExW     = user32.NewProc("CreateWindowExW")
+	procDestroyWindow       = user32.NewProc("DestroyWindow")
+	procDefWindowProcW      = user32.NewProc("DefWindowProcW")
+	procGetMessageW         = user32.NewProc("GetMessageW")
+	procTranslateMessage    = user32.NewProc("TranslateMessage")
+	procDispatchMessageW    = user32.NewProc("DispatchMessageW")
+	procPostMessageW        = user32.NewProc("PostMessageW")
+	procPostQuitMessage     = user32.NewProc("PostQuitMessage")
+	procCreatePopupMenu     = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW         = user32.NewProc("AppendMenuW")
+	procTrackPopupMenu      = user32.NewProc("TrackPopupMenu")
+	procDestroyMenu         = user32.NewProc("DestroyMenu")
+	procGetCursorPos        = user32.NewProc("GetCursorPos")
+	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
+	procShellNotifyIconW    = shell32.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW    = kernel32.NewProc("GetModuleHandleW")
 )
 
 type wndClassExW struct {
@@ -85,6 +87,7 @@ type msg struct {
 	LParam  uintptr
 	Time    uint32
 	Pt      point
+	Private uint32
 }
 
 type notifyIconDataW struct {
@@ -106,101 +109,84 @@ type notifyIconDataW struct {
 }
 
 type trayIcon struct {
-	mu                sync.Mutex
-	hwnd              uintptr
+	mu      sync.Mutex
+	hwnd    uintptr
+	stopped bool
+	done    chan struct{}
+
+	// The notification icon and its callbacks belong to the tray window thread.
 	nid               notifyIconDataW
+	added             bool
 	taskbarCreatedMsg uint32
 	onShow            func()
 	onRec             func()
 	onQuit            func()
-	onLost            func()
-	stopped           bool
-	readyCh           chan bool
-	readyOnce         sync.Once
+	onAvailability    func(bool)
 }
 
-var (
-	activeTrayMu sync.RWMutex
-	activeTray   *trayIcon
-)
-
-func startTray(onShow, onRecover, onQuit, onLost func()) *trayIcon {
+func startTray(onShow, onRecover, onQuit func(), onAvailability func(bool)) *trayIcon {
 	t := &trayIcon{
-		onShow:  onShow,
-		onRec:   onRecover,
-		onQuit:  onQuit,
-		onLost:  onLost,
-		readyCh: make(chan bool, 1),
+		onShow:         onShow,
+		onRec:          onRecover,
+		onQuit:         onQuit,
+		onAvailability: onAvailability,
+		done:           make(chan struct{}),
 	}
-	activeTrayMu.Lock()
-	activeTray = t
-	activeTrayMu.Unlock()
-
 	go t.runLoop()
 	return t
 }
 
-func (t *trayIcon) signalReady(ok bool) {
-	t.readyOnce.Do(func() {
-		t.readyCh <- ok
-	})
-}
-
-func (t *trayIcon) WaitReady(timeout time.Duration) bool {
-	select {
-	case ok := <-t.readyCh:
-		return ok
-	case <-time.After(timeout):
-		return false
-	}
-}
-
 func (t *trayIcon) Stop() {
 	t.mu.Lock()
-	if t.stopped {
-		t.mu.Unlock()
-		return
-	}
 	t.stopped = true
-	hwnd := t.hwnd
-	t.mu.Unlock()
-
-	if hwnd != 0 {
-		_, _, _ = procPostMessageW.Call(hwnd, wmDestroy, 0, 0)
+	if t.hwnd != 0 {
+		procPostMessageW.Call(t.hwnd, wmClose, 0, 0)
 	}
+	t.mu.Unlock()
+	<-t.done
 }
 
-func (t *trayIcon) readdIcon() {
-	t.mu.Lock()
-	nid := t.nid
-	stopped := t.stopped
-	onLost := t.onLost
-	t.mu.Unlock()
-	if !stopped && nid.Hwnd != 0 {
-		added, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
-		if added == 0 && onLost != nil {
-			go onLost()
+func (t *trayIcon) addIcon() {
+	if t.nid.HIcon != 0 {
+		added, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&t.nid)))
+		if added == 0 {
+			added, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&t.nid)))
 		}
+		t.added = added != 0
+	}
+	t.onAvailability(t.added)
+}
+
+func (t *trayIcon) removeIcon() {
+	if t.added {
+		procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&t.nid)))
+		t.added = false
 	}
 }
 
 func (t *trayIcon) runLoop() {
+	defer close(t.done)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
-	className, _ := syscall.UTF16PtrFromString("AuDeskHostTrayWndClass")
+	className := windows.StringToUTF16Ptr(trayClassName)
 	wc := wndClassExW{
 		Size:      uint32(unsafe.Sizeof(wndClassExW{})),
-		WndProc:   syscall.NewCallback(trayWndProc),
+		WndProc:   syscall.NewCallback(t.windowProc),
 		Instance:  hInst,
 		ClassName: className,
 	}
-	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	registered, _, _ := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	if registered == 0 {
+		t.onAvailability(false)
+		return
+	}
 
 	// Listen for Windows Explorer restart so tray icon is re-created automatically (#41).
 	tbMsgName, _ := syscall.UTF16PtrFromString("TaskbarCreated")
 	tbMsg, _, _ := procRegisterWindowMsgW.Call(uintptr(unsafe.Pointer(tbMsgName)))
+	t.taskbarCreatedMsg = uint32(tbMsg)
 
 	hwnd, _, _ := procCreateWindowExW.Call(
 		0,
@@ -209,12 +195,21 @@ func (t *trayIcon) runLoop() {
 		0, 0, 0, 0, 0, 0, 0, hInst, 0,
 	)
 	if hwnd == 0 {
-		t.signalReady(false)
+		t.onAvailability(false)
 		return
 	}
+	defer func() {
+		t.mu.Lock()
+		t.hwnd = 0
+		t.mu.Unlock()
+		procDestroyWindow.Call(hwnd)
+	}()
 
-	icon, _, _ := procLoadIconW.Call(0, idiApplication)
-	nid := notifyIconDataW{
+	icon, owned := loadTrayIcon(hInst)
+	if owned {
+		defer procDestroyIcon.Call(icon)
+	}
+	t.nid = notifyIconDataW{
 		CbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
 		Hwnd:             hwnd,
 		UID:              1,
@@ -223,29 +218,19 @@ func (t *trayIcon) runLoop() {
 		HIcon:            icon,
 	}
 	tip, _ := syscall.UTF16FromString("AuDesk Host 控制中心")
-	copy(nid.SzTip[:], tip)
+	copy(t.nid.SzTip[:], tip)
 
 	t.mu.Lock()
 	t.hwnd = hwnd
-	t.nid = nid
-	t.taskbarCreatedMsg = uint32(tbMsg)
 	alreadyStopped := t.stopped
 	t.mu.Unlock()
 
 	if alreadyStopped {
-		t.signalReady(false)
 		return
 	}
 
-	added, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
-	if added == 0 {
-		t.signalReady(false)
-		return
-	}
-	t.signalReady(true)
-	defer func() {
-		_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
-	}()
+	t.addIcon()
+	defer t.removeIcon()
 
 	var m msg
 	for {
@@ -258,13 +243,9 @@ func (t *trayIcon) runLoop() {
 	}
 }
 
-func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
-	activeTrayMu.RLock()
-	t := activeTray
-	activeTrayMu.RUnlock()
-
-	if t != nil && t.taskbarCreatedMsg != 0 && message == t.taskbarCreatedMsg {
-		t.readdIcon()
+func (t *trayIcon) windowProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
+	if t.nid.Hwnd != 0 && t.taskbarCreatedMsg != 0 && message == t.taskbarCreatedMsg {
+		t.addIcon()
 		return 0
 	}
 
@@ -272,9 +253,7 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case wmTrayEvent:
 		switch uint32(lParam) {
 		case wmLButtonDbl:
-			if t != nil && t.onShow != nil {
-				go t.onShow()
-			}
+			go t.onShow()
 		case wmRButtonUp:
 			showTrayMenu(hwnd)
 		}
@@ -282,20 +261,15 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case wmCommand:
 		switch uint32(wParam & 0xffff) {
 		case cmdShowWindow:
-			if t != nil && t.onShow != nil {
-				go t.onShow()
-			}
+			go t.onShow()
 		case cmdRecover:
-			if t != nil && t.onRec != nil {
-				go t.onRec()
-			}
+			go t.onRec()
 		case cmdQuit:
-			if t != nil && t.onQuit != nil {
-				go t.onQuit()
-			}
+			go t.onQuit()
 		}
 		return 0
 	case wmDestroy:
+		t.removeIcon()
 		_, _, _ = procPostQuitMessage.Call(0)
 		return 0
 	}
@@ -319,6 +293,7 @@ func showTrayMenu(hwnd uintptr) {
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	_, _, _ = procSetForegroundWindow.Call(hwnd)
 	_, _, _ = procTrackPopupMenu.Call(menu, tpmRightBtn|tpmBottomAlign, uintptr(pt.X), uintptr(pt.Y), 0, hwnd, 0)
+	procPostMessageW.Call(hwnd, wmNull, 0, 0)
 }
 
 func appendMenuItem(menu uintptr, id uint32, text string) {

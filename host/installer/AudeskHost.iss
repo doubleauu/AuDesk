@@ -31,6 +31,7 @@ OutputBaseFilename=AuDesk-Host-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\ui\build\windows\icon.ico
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -58,6 +59,7 @@ Source: "{#StageDir}\wireguard\wg.exe"; DestDir: "{tmp}\audesk-stage\wireguard";
 #endif
 #endif
 Source: "Install-Apollo.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "Stop-AuDeskExecutables.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "Uninstall-AuDeskHost.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "Install-AuDeskHost.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion; AfterInstall: RunAuDeskHostInstaller
 

@@ -32,7 +32,7 @@ function Get-FreeTcpPort {
 }
 
 Write-Host '=== 1. PowerShell AST syntax checks ==='
-foreach ($scriptName in @('Install-Apollo.ps1', 'Install-AuDeskHost.ps1', 'Uninstall-AuDeskHost.ps1', 'Stage-WireGuard.ps1', 'test-installer.ps1')) {
+foreach ($scriptName in @('Install-Apollo.ps1', 'Install-AuDeskHost.ps1', 'Uninstall-AuDeskHost.ps1', 'Stop-AuDeskExecutables.ps1', 'Stage-WireGuard.ps1', 'test-installer.ps1')) {
     $full = Join-Path $installerDir $scriptName
     $errors = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile($full, [ref]$null, [ref]$errors)
@@ -328,6 +328,57 @@ try {
     $stripped = Remove-AuDeskHooksFromJson -ExistingJson $mergedJson
     Assert-True ($stripped.Changed -and $stripped.RemainingCount -eq 1 -and ($stripped.Json -match 'custom\.exe') -and ($stripped.Json -notmatch 'audesk-hook\.exe')) `
         'Uninstall hook removal must strip ONLY AuDesk hooks and preserve user hooks.'
+
+    Write-Host '=== 8. Upgrade and uninstall request tray exit before force-stopping survivors ==='
+    foreach ($script in 'Install-AuDeskHost.ps1', 'Uninstall-AuDeskHost.ps1') {
+        $content = Get-Content -LiteralPath (Join-Path $installerDir $script) -Raw
+        Assert-True ($content -match "Stop-AuDeskExecutables\.ps1'" -and
+            $content -match '(?m)^Stop-AuDeskExecutables -InstallDir \$InstallDir\r?$') "$script must invoke the common shutdown helper."
+    }
+    Assert-True ($issText -match '(?m)^Source: "Stop-AuDeskExecutables\.ps1"') 'Setup must ship the shutdown helper.'
+
+    & {
+        . (Join-Path $installerDir 'Stop-AuDeskExecutables.ps1')
+        $installDir = Join-Path $tempRoot 'test-install'
+        $uiPath = Join-Path $installDir 'audesk-host-ui.exe'
+        $ui = [pscustomobject]@{ Id = 1; Path = $uiPath; HasExited = $false }
+        $hung = [pscustomobject]@{ Id = 2; Path = $uiPath; HasExited = $false }
+        $hook = [pscustomobject]@{ Id = 3; Path = (Join-Path $installDir 'audesk-hook.exe'); HasExited = $false }
+        $sandbox = [pscustomobject]@{ Id = 4; Path = (Join-Path $tempRoot 'audesk-host-ui.exe'); HasExited = $false }
+        $events = [System.Collections.Generic.List[string]]::new()
+
+        function Get-Process {
+            [CmdletBinding()]
+            param([string[]]$Name)
+            $ui, $hung, $hook, $sandbox
+        }
+        function Request-AuDeskUIExit {
+            param($Process)
+            $events.Add("request/$($Process.Id)")
+        }
+        function Wait-Process {
+            [CmdletBinding()]
+            param([Parameter(ValueFromPipeline = $true)]$InputObject, [int]$Timeout)
+            process {
+                $events.Add("wait/$Timeout/$($InputObject.Id)")
+                if ($InputObject.Id -eq $ui.Id) { $InputObject.HasExited = $true }
+            }
+        }
+        function Stop-Process {
+            [CmdletBinding()]
+            param([Parameter(ValueFromPipeline = $true)]$InputObject, [switch]$Force)
+            process {
+                Assert-True $Force 'Only the fallback stop may use Stop-Process.'
+                $events.Add("force/$($InputObject.Id)")
+                $InputObject.HasExited = $true
+            }
+        }
+
+        Stop-AuDeskExecutables -InstallDir $installDir
+        $expected = 'request/1,request/2,wait/3/1,wait/3/2,force/2,force/3,wait/30/2,wait/30/3'
+        Assert-True (($events -join ',') -eq $expected) "Unexpected stop order: $($events -join ',')"
+        Assert-True (-not $sandbox.HasExited) 'A UI outside the installation directory must be left alone.'
+    }
 
     Write-Host 'All Windows installer regression tests passed.'
 } finally {

@@ -19,6 +19,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $BinariesDir) { $BinariesDir = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'dist' }
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)
 $DataDir = [IO.Path]::GetFullPath($DataDir)
+. (Join-Path $PSScriptRoot 'Stop-AuDeskExecutables.ps1')
 
 # Dedicated exit codes so Inno Setup can strictly distinguish zero-mutation preflight exits
 # (never triggering uninstall/cleanup) from post-mutation installation failures (P0 #03).
@@ -128,16 +129,6 @@ function Assert-NoReparsePoint {
             # A new directory is expected to be missing. Its parents still need checking.
         }
         $current = Split-Path -Parent $current
-    }
-}
-
-function Stop-AuDeskExecutables {
-    $targets = @('audesk-host-ui.exe', 'audesk-hook.exe') | ForEach-Object { Join-Path $InstallDir $_ }
-    $processes = @(Get-Process -Name 'audesk-host-ui', 'audesk-hook' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -in $targets })
-    if ($processes.Count -gt 0) {
-        $processes | Stop-Process -Force -ErrorAction SilentlyContinue
-        $processes | Wait-Process -Timeout 30 -ErrorAction Stop
     }
 }
 
@@ -331,7 +322,7 @@ if ($service) {
         $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30))
     } finally { $service.Dispose() }
 }
-Stop-AuDeskExecutables
+Stop-AuDeskExecutables -InstallDir $InstallDir
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $installedService = Join-Path $InstallDir 'audesk-host-service.exe'
@@ -380,7 +371,7 @@ foreach ($name in $wireGuardFiles) {
         $manifestFiles.Add((Join-Path 'wireguard' $name))
     }
 }
-foreach ($relScript in @('scripts\Install-Apollo.ps1', 'scripts\Install-AuDeskHost.ps1', 'scripts\Uninstall-AuDeskHost.ps1')) {
+foreach ($relScript in @('scripts\Install-Apollo.ps1', 'scripts\Install-AuDeskHost.ps1', 'scripts\Uninstall-AuDeskHost.ps1', 'scripts\Stop-AuDeskExecutables.ps1')) {
     if (Test-Path -LiteralPath (Join-Path $InstallDir $relScript) -PathType Leaf) {
         $manifestFiles.Add($relScript)
     }

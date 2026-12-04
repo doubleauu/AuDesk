@@ -8,16 +8,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)
-
-function Stop-AuDeskExecutables {
-    $targets = @('audesk-host-ui.exe', 'audesk-hook.exe') | ForEach-Object { Join-Path $InstallDir $_ }
-    $processes = @(Get-Process -Name 'audesk-host-ui', 'audesk-hook' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -in $targets })
-    if ($processes.Count -gt 0) {
-        $processes | Stop-Process -Force -ErrorAction SilentlyContinue
-        $processes | Wait-Process -Timeout 30 -ErrorAction Stop
-    }
-}
+. (Join-Path $PSScriptRoot 'Stop-AuDeskExecutables.ps1')
 
 function Wait-AuDeskTunnelRemoval {
     $path = Join-Path $InstallDir 'wireguard\wireguard.exe'
@@ -129,7 +120,7 @@ if ($service) {
     & "$env:SystemRoot\System32\sc.exe" delete $svcName | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'AuDesk host service could not be removed.' }
 }
-Stop-AuDeskExecutables
+Stop-AuDeskExecutables -InstallDir $InstallDir
 $tunnelService = 'WireGuardTunnel$wg-audesk'
 if (Get-Service -Name $tunnelService -ErrorAction SilentlyContinue) {
     $wireguardExe = Join-Path $InstallDir 'wireguard\wireguard.exe'
