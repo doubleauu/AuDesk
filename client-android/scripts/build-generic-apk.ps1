@@ -5,8 +5,8 @@ param(
     [string]$NdkVersion = '28.2.13676358',
     [string]$SigningDirectory = (Join-Path $env:LOCALAPPDATA 'ArtemisAUReleaseSigning'),
     [string]$OutputDirectory,
-    [int]$VersionCode = 84,
-    [string]$VersionSuffix = '.15',
+    [int]$VersionCode = 85,
+    [string]$VersionSuffix = '.16',
     [string]$PackageFileName
 )
 

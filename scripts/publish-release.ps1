@@ -1,13 +1,13 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Tag = 'v0.2.2',
+    [ValidatePattern('^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Tag = 'v0.2.3',
     [string]$OutputDirectory,
     [string]$WireGuardBundleDir = (Join-Path $env:ProgramFiles 'WireGuard'),
     [string]$WailsPath = 'wails',
     [string]$IsccPath,
     [string]$JdkPath = (Join-Path $env:LOCALAPPDATA 'Programs\Android Studio\jbr'),
-    [int]$AndroidVersionCode = 84,
-    [ValidatePattern('^\.\d+$')][string]$AndroidVersionSuffix = '.15',
+    [int]$AndroidVersionCode = 85,
+    [ValidatePattern('^\.\d+$')][string]$AndroidVersionSuffix = '.16',
     [switch]$ReuseArtifacts,
     [switch]$Publish,
     [string]$Repository = 'doubleauu/AuDesk',

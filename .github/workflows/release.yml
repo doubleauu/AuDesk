@@ -105,7 +105,7 @@ jobs:
         env:
           WIREGUARD_BUNDLE: ${{ steps.wireguard.outputs.directory }}
         run: |
-          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.Substring(1) } else { '0.2.2' }
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.Substring(1) } else { '0.2.3' }
           ./scripts/build-windows-release.ps1 -Version $version -WireGuardBundleDir $env:WIREGUARD_BUNDLE
       - uses: actions/upload-artifact@v4
         with:
@@ -154,7 +154,7 @@ jobs:
           unset ARTEMIS_KEYSTORE_BASE64
           bash gradlew --no-daemon --console=plain -PgenericBuild=true \
             -Pandroid.injected.testOnly=false -PtouchpadNdkVersion=28.2.13676358 \
-            -PtouchpadVersionCode=84 -PtouchpadVersionSuffix=.15 \
+            -PtouchpadVersionCode=85 -PtouchpadVersionSuffix=.16 \
             :app:testNonRoot_gameTouchpadTestUnitTest :app:assembleNonRoot_gameTouchpadTest
           variant=$(find app/build/outputs/apk -name output-metadata.json -print -quit)
           apk="$(dirname "$variant")/$(jq -er '.elements | select(length == 1) | .[0].outputFile' "$variant")"
