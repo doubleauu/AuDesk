@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -27,6 +28,72 @@ import (
 	"audesk/protocol"
 	"audesk/server/store"
 )
+
+func TestPairedClientReceivesExplicitZeroAfterSlotMigration(t *testing.T) {
+	dir := t.TempDir()
+	subnet := netip.MustParsePrefix(store.DefaultWGSubnet)
+	st, err := store.OpenWithSubnet(dir, "", subnet, store.ReservedPorts{TCP: []int{47989}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	host, token, err := st.EnrollHost(protocol.EnrollHostRequest{
+		Name: "Host", ApolloCertSHA256: strings.Repeat("ab", 32), WGPublicKey: wgKey("a"),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host.PortSlot != 1 {
+		t.Fatalf("expected original Slot 1, got %d", host.PortSlot)
+	}
+	code, _, _, err := st.CreatePairCode(host.HostID, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, cert, fingerprint := makeClientIdentity(t)
+	if _, _, err := st.ClaimPairCode(code, "Tablet", cert); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// Match the offline migration: edit just the persisted host slot and reopen the state.
+	path := filepath.Join(dir, "state.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disk struct {
+		Version int                          `json:"version"`
+		Hosts   map[string]*store.HostRecord `json:"hosts"`
+	}
+	if err := json.Unmarshal(data, &disk); err != nil {
+		t.Fatal(err)
+	}
+	disk.Hosts[host.HostID].PortSlot = 0
+	data, err = json.Marshal(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := store.Open(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+	if current, ok := migrated.AuthenticateHost(host.HostID, token); !ok || current.WGIP != host.WGIP || current.WGPublicKey != host.WGPublicKey {
+		t.Fatal("host credentials or WireGuard assignment changed")
+	}
+	api := NewServer(Config{RelayIPv4: "203.0.113.2"}, migrated, &wg.Memory{}, nil)
+	server := httptest.NewServer(api)
+	defer server.Close()
+	var reply map[string]json.RawMessage
+	status, _, _ := doClientSignedJSON(t, server.URL, "GET", "/api/v2/hosts/"+host.HostID+"/lan", key, fingerprint, nil, &reply)
+	if status != http.StatusOK || string(reply["relay_port_offset"]) != "0" {
+		t.Fatalf("paired client did not receive explicit Slot 0: HTTP %d", status)
+	}
+}
 
 func TestHostStatusReflectsIPv6EnabledAfterEnrollment(t *testing.T) {
 	dir := t.TempDir()

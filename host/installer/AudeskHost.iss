@@ -1,10 +1,13 @@
-; AuDesk Host Unified Windows Installer (Inno Setup 6+)
-; Optionally place official stable Apollo runtime files in host\installer\apollo-bundle\
-; before compiling with ISCC.exe to produce an all-in-one AudeskHost-Setup.exe.
+; AuDesk Host installer for Inno Setup 6.
 
 #define MyAppName "AuDesk Host"
+#ifndef MyAppVersion
 #define MyAppVersion "0.2.0"
+#endif
 #define MyAppPublisher "AuDesk"
+#ifndef StageDir
+#define StageDir AddBackslash(SourcePath) + "..\..\dist"
+#endif
 
 [Setup]
 AppId={{B8A5C3D2-51F7-4B9E-8F4A-72A9E1C04D61}
@@ -16,29 +19,31 @@ DefaultGroupName={#MyAppName}
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-OutputDir=..\..\dist
-OutputBaseFilename=AuDeskHost-Setup-{#MyAppVersion}
+OutputDir={#StageDir}
+OutputBaseFilename=AuDesk-Host-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 
 [Languages]
-Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
+#ifdef ChineseMessagesFile
+Name: "chinesesimp"; MessagesFile: "{#ChineseMessagesFile}"
+#endif
 
 [Tasks]
-Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加选项:"
-Name: "configurehooks"; Description: "配置 Apollo 自动小光标与断开自动锁屏钩子"; GroupDescription: "附加选项:"
+Name: "desktopicon"; Description: "Create a desktop shortcut / 创建桌面快捷方式"; Flags: unchecked
+Name: "configurehooks"; Description: "Configure Apollo hooks / 配置 Apollo 钩子"; Flags: unchecked
 
 ; Stage executables in {tmp}\audesk-stage so Install-AuDeskHost.ps1 is the sole layer
 ; deploying binaries into {app} (prevents same-file Copy-Item failures, #03).
 [Files]
-Source: "..\..\dist\audesk-host-service.exe"; DestDir: "{tmp}\audesk-stage"; Flags: ignoreversion deleteafterinstall
-Source: "..\..\dist\audesk-hook.exe"; DestDir: "{tmp}\audesk-stage"; Flags: ignoreversion deleteafterinstall
-Source: "..\..\dist\audesk-host-ui.exe"; DestDir: "{tmp}\audesk-stage"; Flags: ignoreversion deleteafterinstall
-#if FileExists("..\..\dist\wireguard\wireguard.exe") && FileExists("..\..\dist\wireguard\wg.exe")
-Source: "..\..\dist\wireguard\wireguard.exe"; DestDir: "{tmp}\audesk-stage\wireguard"; Flags: ignoreversion deleteafterinstall
-Source: "..\..\dist\wireguard\wg.exe"; DestDir: "{tmp}\audesk-stage\wireguard"; Flags: ignoreversion deleteafterinstall
+Source: "{#StageDir}\audesk-host-service.exe"; DestDir: "{tmp}\audesk-stage"; Flags: ignoreversion deleteafterinstall
+Source: "{#StageDir}\audesk-hook.exe"; DestDir: "{tmp}\audesk-stage"; Flags: ignoreversion deleteafterinstall
+Source: "{#StageDir}\audesk-host-ui.exe"; DestDir: "{tmp}\audesk-stage"; Flags: ignoreversion deleteafterinstall
+#if FileExists(StageDir + "\wireguard\wireguard.exe") && FileExists(StageDir + "\wireguard\wg.exe")
+Source: "{#StageDir}\wireguard\wireguard.exe"; DestDir: "{tmp}\audesk-stage\wireguard"; Flags: ignoreversion deleteafterinstall
+Source: "{#StageDir}\wireguard\wg.exe"; DestDir: "{tmp}\audesk-stage\wireguard"; Flags: ignoreversion deleteafterinstall
 #else
 #ifndef AllowUnbundledWireGuard
 #error "Missing dist\wireguard binaries. Run Stage-WireGuard.ps1 first or define AllowUnbundledWireGuard."
@@ -46,15 +51,13 @@ Source: "..\..\dist\wireguard\wg.exe"; DestDir: "{tmp}\audesk-stage\wireguard"; 
 #endif
 Source: "Uninstall-AuDeskHost.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "Install-AuDeskHost.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion; AfterInstall: RunAuDeskHostInstaller
-; Uncomment when bundling official Apollo stable runtime:
-; Source: "apollo-bundle\*"; DestDir: "{tmp}\audesk-stage\apollo-bundle"; Flags: ignoreversion recursesubdirs createallsubdirs deleteafterinstall
 
 [Icons]
-Name: "{group}\AuDesk Host 控制中心"; Filename: "{app}\audesk-host-ui.exe"
-Name: "{autodesktop}\AuDesk Host 控制中心"; Filename: "{app}\audesk-host-ui.exe"; Tasks: desktopicon
+Name: "{group}\AuDesk Host"; Filename: "{app}\audesk-host-ui.exe"
+Name: "{autodesktop}\AuDesk Host"; Filename: "{app}\audesk-host-ui.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\audesk-host-ui.exe"; Description: "启动 AuDesk Host 控制中心"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: DidHostInstallSucceed
+Filename: "{app}\audesk-host-ui.exe"; Description: "Launch AuDesk Host / 启动 AuDesk Host"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: DidHostInstallSucceed
 
 [UninstallRun]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\Uninstall-AuDeskHost.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated; RunOnceId: "AuDeskHostUninstall"

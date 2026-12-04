@@ -1,5 +1,7 @@
 # AuDesk
 
+See [three-platform releases](docs/RELEASE.md) for local builds, Android signing and GitHub Actions. 三端构建、签名与发版维护见 [发版文档](docs/RELEASE.md)。
+
 AuDesk 是基于 Apollo 串流的三端自托管远程控制套件。Android 使用 Apollo 原生连接，优先进行局域网 UDP 49017 HMAC 探测，再依次尝试 VPS 的公网 IPv6 和 IPv4。Windows 被控端通过常驻 WireGuard 连接 VPS，GOST 将已注册主机的六个串流端口转发至对应的隧道 IP。
 
 AuDesk is a self-hosted remote control suite for Apollo. Android uses native Apollo connections and tries an HMAC-verified LAN route first, then the VPS's public IPv6 and IPv4 addresses. The Windows host maintains a WireGuard tunnel to the VPS, where GOST forwards six streaming ports per registered host.

@@ -1,5 +1,6 @@
 # Build outputs and local data
 /dist/
+/release/
 /host/ui/build/bin/
 /host/ui/dist/
 /host/ui/frontend/dist/wailsjs/
@@ -18,7 +19,9 @@
 *.pem
 *.key
 *.p12
+*.pfx
 *.jks
+*.keystore
 state.json
 enroll-token.txt
 config.json

@@ -1,0 +1,216 @@
+name: Three-platform release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish binaries when dispatched on a release tag
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - name: Build and inspect Linux AMD64 server
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o release/audesk-server-linux-amd64 ./server/cmd/audesk-server
+          go version -m release/audesk-server-linux-amd64
+          file release/audesk-server-linux-amd64 | grep 'ELF 64-bit.*x86-64'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server
+          path: release/audesk-server-linux-amd64
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            host/ui/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check Windows host and UI
+        shell: pwsh
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go test -count=1 ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location host/ui
+          go vet ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go test -count=1 ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --test frontend/app.test.cjs
+      - name: Prepare Inno Setup and Wails
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          Set-Location host/ui
+          $version = go list -m -f '{{.Version}}' github.com/wailsapp/wails/v2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go install "github.com/wailsapp/wails/v2/cmd/wails@$version"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          (go env GOPATH) + '\bin' | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Stage the signed WireGuard for Windows distribution
+        id: wireguard
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = Join-Path $env:RUNNER_TEMP 'wireguard-amd64.msi'
+          $expanded = Join-Path $env:RUNNER_TEMP 'wireguard-extracted'
+          Invoke-WebRequest https://download.wireguard.com/windows-client/wireguard-amd64-1.1.1.msi -OutFile $msi
+          $signature = Get-AuthenticodeSignature $msi
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '\bWireGuard LLC\b') {
+            throw 'WireGuard distribution signature validation failed.'
+          }
+          $process = Start-Process msiexec.exe -ArgumentList "/a ""$msi"" /qn TARGETDIR=""$expanded""" -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "WireGuard MSI extraction failed ($($process.ExitCode))." }
+          $bundle = @(Get-ChildItem $expanded -Recurse -Filter wireguard.exe | Where-Object {
+            Test-Path (Join-Path $_.DirectoryName 'wg.exe') -PathType Leaf
+          })
+          if ($bundle.Count -ne 1) { throw 'Expected one signed WireGuard runtime bundle.' }
+          "directory=$($bundle[0].DirectoryName)" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Build Windows binaries and Inno installer
+        shell: pwsh
+        env:
+          WIREGUARD_BUNDLE: ${{ steps.wireguard.outputs.directory }}
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.Substring(1) } else { '0.2.0' }
+          ./scripts/build-windows-release.ps1 -Version $version -WireGuardBundleDir $env:WIREGUARD_BUNDLE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/audesk-host-service.exe
+            dist/audesk-hook.exe
+            dist/audesk-host-ui.exe
+            dist/AuDesk-Host-Setup.exe
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client-android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare Android SDK
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+      - name: Test, build and inspect the generic arm64 APK
+        env:
+          ARTEMIS_KEYSTORE_BASE64: ${{ secrets.ARTEMIS_KEYSTORE_BASE64 }}
+          ARTEMIS_TOUCHPAD_KEYSTORE_PASSWORD: ${{ secrets.ARTEMIS_KEYSTORE_PASSWORD }}
+        run: |
+          umask 077
+          if [[ -n "$ARTEMIS_KEYSTORE_BASE64" && -n "$ARTEMIS_TOUCHPAD_KEYSTORE_PASSWORD" ]]; then
+            export ARTEMIS_TOUCHPAD_KEYSTORE="$RUNNER_TEMP/artemis-release.p12"
+            trap 'rm -f -- "$ARTEMIS_TOUCHPAD_KEYSTORE"' EXIT
+            printf '%s' "$ARTEMIS_KEYSTORE_BASE64" | base64 --decode > "$ARTEMIS_TOUCHPAD_KEYSTORE"
+            suffix=''
+          elif [[ -z "$ARTEMIS_KEYSTORE_BASE64" && -z "$ARTEMIS_TOUCHPAD_KEYSTORE_PASSWORD" ]]; then
+            echo '::notice::Android release signing secrets are unset. Building an unsigned APK.'
+            suffix='-unsigned'
+          else
+            echo '::error::Set both Android signing secrets or leave both unset.'
+            exit 1
+          fi
+          unset ARTEMIS_KEYSTORE_BASE64
+          bash gradlew --no-daemon --console=plain -PgenericBuild=true \
+            -Pandroid.injected.testOnly=false -PtouchpadNdkVersion=28.2.13676358 \
+            -PtouchpadVersionCode=84 -PtouchpadVersionSuffix=.15 \
+            :app:testNonRoot_gameTouchpadTestUnitTest :app:assembleNonRoot_gameTouchpadTest
+          variant=$(find app/build/outputs/apk -name output-metadata.json -print -quit)
+          apk="$(dirname "$variant")/$(jq -er '.elements | select(length == 1) | .[0].outputFile' "$variant")"
+          version=$(jq -er '.elements[0].versionName' "$variant")
+          sdk_tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$sdk_tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/artemis-badging.txt"
+          grep -q "^package: name='io\.github\.doubleauu\.artemis'" "$RUNNER_TEMP/artemis-badging.txt"
+          grep -qx "native-code: 'arm64-v8a'" "$RUNNER_TEMP/artemis-badging.txt"
+          if [[ -z "$suffix" ]]; then "$sdk_tools/apksigner" verify "$apk"; fi
+          mkdir -p ../release
+          cp -- "$apk" "../release/Artemis-AU-$version-generic-arm64$suffix.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: release/Artemis-AU-*.apk
+          if-no-files-found: error
+
+  publish:
+    needs: [server, windows, android]
+    if: >
+      github.ref_type == 'tag' && github.ref_name != 'v0.2.0' &&
+      (github.event_name == 'push' || inputs.publish)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Checksum and publish the three-platform release
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          apks=(Artemis-AU-*-generic-arm64*.apk)
+          [[ ${#apks[@]} -eq 1 ]]
+          files=(
+            audesk-server-linux-amd64 audesk-host-service.exe audesk-hook.exe
+            audesk-host-ui.exe AuDesk-Host-Setup.exe "${apks[0]}"
+          )
+          sha256sum -- "${files[@]}" > SHA256SUMS.txt
+          sha256sum --strict --check SHA256SUMS.txt
+          files+=(SHA256SUMS.txt)
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" --json isDraft > "$RUNNER_TEMP/audesk-release.json" 2>/dev/null; then
+            if [[ $(jq -r .isDraft "$RUNNER_TEMP/audesk-release.json") != true ]]; then
+              echo 'This release is already published. Leaving existing assets in place.'
+              exit 0
+            fi
+          else
+            note='Linux server, Windows host and installer, and Android arm64 APK.'
+            if [[ "${apks[0]}" == *-unsigned.apk ]]; then
+              note+=' The Android APK is unsigned and requires signing before installation.'
+            fi
+            gh release create "$tag" --verify-tag --draft --title "AuDesk $tag" --generate-notes --notes "$note"
+          fi
+          gh release upload "$tag" --clobber "${files[@]}"
+          gh release edit "$tag" --draft=false
