@@ -198,6 +198,12 @@ button:disabled, select:disabled { cursor: default; }
 .host { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px 24px; }
 h1 { font-size: 26px; line-height: 34px; letter-spacing: .5px; }
 .state p, .page-head p { margin-top: 5px; color: var(--muted); }
+.stream-route { margin-top: 10px; }
+.stream-route h2 { color: var(--secondary); font-size: 12px; font-weight: 600; }
+.stream-route ul { display: grid; gap: 6px; margin: 5px 0 0; padding: 0; list-style: none; }
+.stream-route li { display: flex; flex-wrap: wrap; gap: 0 8px; overflow-wrap: anywhere; }
+.stream-route li strong { font-weight: 600; }
+.stream-route li span { color: var(--muted); }
 .pair { text-align: right; }
 .pair p, .pair a { margin-top: 5px; font-size: 12px; color: var(--muted); }
 .pair a { display: inline-block; text-underline-offset: 3px; }
@@ -314,13 +320,12 @@ h1 { font-size: 26px; line-height: 34px; letter-spacing: .5px; }
 .callout p { margin: 3px 0 0 17px; font-size: 12px; }
 
 .toolbar { margin-bottom: 12px; }
-.main:has(#logs:not([hidden])) { display: flex; flex-direction: column; }
+.main:has(#logs:not([hidden])) { display: flex; flex-direction: column; scrollbar-gutter: auto; }
 #logs { display: flex; flex: 1; flex-direction: column; min-height: 0; container-type: inline-size; }
 .log-surface {
-  flex: 1;
-  min-height: 8rem;
+  flex: 0 1 auto;
+  min-height: 0;
   overflow: auto;
-  scrollbar-gutter: stable;
   border: 1px solid var(--line);
   border-radius: 7px;
   background: var(--log-surface);

@@ -121,7 +121,8 @@ public class ServerHelper {
         return createStartIntent(parent, app, computer, managerBinder.getUniqueId(), withVDisplay,
                 computer.activeAddress, computer.httpsPort, computer.portOffset,
                 computer.viaAuDeskRelay && computer.activeAddress != null ?
-                        computer.activeAddress.port - computer.portOffset : 0, null);
+                        computer.activeAddress.port - computer.portOffset : 0,
+                computer.activeAuDeskRoute);
     }
 
     private static Intent createStartIntent(Activity parent, NvApp app, ComputerDetails computer,

@@ -545,6 +545,7 @@ public class ComputerManagerService extends Service {
                 if (refreshed != null && networkGeneration.get() == generation) {
                     applyServerInfo(candidate, refreshed, address, httpsPort, http.getPortOffset(), relay);
                 } else {
+                    candidate.activeAuDeskRoute = null;
                     candidate.viaAuDeskRelay = relay;
                     candidate.portOffset = http.getPortOffset();
                     candidate.activeAddress = address;
@@ -879,6 +880,7 @@ public class ComputerManagerService extends Service {
             ComputerDetails result = http.getPollingRouteDetails();
             if (result.uuid == null || (seed.uuid != null && !seed.uuid.equalsIgnoreCase(result.uuid))) return null;
             result.activeAddress = route.address;
+            result.activeAuDeskRoute = route.step;
             result.portOffset = route.portOffset;
             result.viaAuDeskRelay = route.step != ApolloRouteSelector.RouteStep.DIRECT;
             if (result.viaAuDeskRelay) {
@@ -899,6 +901,7 @@ public class ComputerManagerService extends Service {
             for (PollingTuple tuple : snapshotTuples()) {
                 tuple.lastSuccessfulPollMs = 0;
                 tuple.computer.state = state;
+                tuple.computer.activeAuDeskRoute = null;
                 tuple.computer.httpsServerInfoSynced = false;
                 publishSnapshot(tuple.computer);
             }
@@ -1013,6 +1016,10 @@ public class ComputerManagerService extends Service {
         refreshed.viaAuDeskRelay = relay;
         refreshed.portOffset = portOffset;
         refreshed.activeAddress = address;
+        if (address != null && address.equals(current.activeAddress) &&
+                portOffset == current.portOffset && relay == current.viaAuDeskRelay) {
+            refreshed.activeAuDeskRoute = current.activeAuDeskRoute;
+        }
         if (relay) {
             refreshed.localAddress = null;
             refreshed.remoteAddress = null;

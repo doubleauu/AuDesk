@@ -36,7 +36,11 @@
             <div class="state">
               <h1 id="valApolloStream">正在检测串流状态</h1>
               <p id="valStreamDetail"></p>
-              <p id="valStreamRoute" hidden></p>
+              <section class="stream-route" id="valStreamRoute" aria-labelledby="streamRouteTitle" hidden>
+                <h2 id="streamRouteTitle">当前串流线路</h2>
+                <p id="streamRouteNotice" role="status"></p>
+                <ul id="streamRouteList" hidden></ul>
+              </section>
             </div>
             <div class="pair">
               <button class="btn primary" type="button" id="btnOpenInviteOverview" data-open-invite disabled>

@@ -8,6 +8,7 @@ import org.json.JSONObject;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
@@ -18,6 +19,8 @@ import okhttp3.Response;
 
 /** Sends a short-lived connection sample to the host's own control plane. */
 public final class AuDeskStreamReporter implements AutoCloseable {
+    private static final int REPORT_INTERVAL_SECONDS = 5;
+    private static final int RETRY_INTERVAL_SECONDS = 15;
     private static final OkHttpClient HTTP = new OkHttpClient.Builder()
             .callTimeout(3, TimeUnit.SECONDS)
             .followRedirects(false)
@@ -55,7 +58,7 @@ public final class AuDeskStreamReporter implements AutoCloseable {
             return null;
         }
         AuDeskStreamReporter reporter = new AuDeskStreamReporter(endpoint, kind, crypto, renderer);
-        reporter.worker.scheduleWithFixedDelay(reporter::report, 0, 5, TimeUnit.SECONDS);
+        reporter.worker.execute(reporter::report);
         return reporter;
     }
 
@@ -63,6 +66,7 @@ public final class AuDeskStreamReporter implements AutoCloseable {
         if (closed) {
             return;
         }
+        int delaySeconds = RETRY_INTERVAL_SECONDS;
         try {
             JSONObject body = new JSONObject().put("route", route);
             int loss = renderer.getNetworkFrameLossBasisPoints();
@@ -82,15 +86,21 @@ public final class AuDeskStreamReporter implements AutoCloseable {
                 return;
             }
             try (Response response = call.execute()) {
-                int status = response.code();
-                if (status == 401 || status == 403 || status == 404 || status == 405) {
-                    close();
+                if (response.isSuccessful()) {
+                    delaySeconds = REPORT_INTERVAL_SECONDS;
                 }
             }
         } catch (Exception ignored) {
             // Signaling failure does not affect the stream or its route.
         } finally {
             pending = null;
+            if (!closed) {
+                try {
+                    worker.schedule(this::report, delaySeconds, TimeUnit.SECONDS);
+                } catch (RejectedExecutionException ignored) {
+                    // The stream closed while the report was being sent.
+                }
+            }
         }
     }
 

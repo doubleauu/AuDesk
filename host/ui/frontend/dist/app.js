@@ -5,6 +5,8 @@
   let allLogs = [];
   let logError = '';
   let logsLoading = false;
+  let renderedLogFilter = null;
+  const logScrollPositions = new Map();
   let apolloLoginBusy = false;
   let qrTimer = null;
   let qrExpiresAt = 0;
@@ -27,6 +29,8 @@
   let activePage = 'overview';
   let lastClientRefresh = 0;
   let renderedDevices = '';
+  let streamReportEpoch = 0;
+  let renderedStreamReports = '';
 
   const $ = (id) => document.getElementById(id);
 
@@ -116,6 +120,7 @@
     if (main) main.scrollTop = 0;
     if (focusPage) $(activePage).focus({ preventScroll: true });
     if (activePage === 'devices') refreshClients();
+    if (showingStreamReports()) refreshClients();
     if (activePage === 'logs') refreshLogs();
   }
   window.addEventListener('hashchange', () => navigate(true));
@@ -126,6 +131,16 @@
   function streamState(apollo) {
     if (apollo.stream_state === 'unknown') return 'unknown';
     return apollo.stream_active ? 'active' : apollo.stream_state || 'unknown';
+  }
+
+  function streamReportingState(dash) {
+    if (streamState(dash?.status?.apollo || {}) !== 'active') return 'idle';
+    if (!dash.service_connected) return 'service_offline';
+    return dash.status?.agent?.config?.enrolled ? 'ready' : 'not_enrolled';
+  }
+
+  function showingStreamReports() {
+    return activePage === 'overview' && streamReportingState(currentDash) === 'ready';
   }
 
   function relayFamilies(config) {
@@ -147,7 +162,7 @@
     });
   }
 
-  async function refreshDashboard() {
+  async function refreshDashboard(forceReports = false) {
     if (!api()) return;
     const epoch = enrollmentEpoch;
     const request = ++dashboardRequest;
@@ -158,6 +173,9 @@
       const previous = currentDash?.status?.agent?.config;
       const config = dash.status?.agent?.config;
       const becameAvailable = !currentDash?.service_connected || previous?.host_id !== config?.host_id;
+      const reportState = streamReportingState(dash);
+      const reportContextChanged = reportState !== streamReportingState(currentDash) ||
+        previous?.host_id !== config?.host_id || previous?.server_url !== config?.server_url;
       if (dash.service_connected && previous?.enrolled &&
           (!config?.enrolled || previous.host_id !== config.host_id || previous.server_url !== config.server_url)) {
         resetInvite();
@@ -165,7 +183,19 @@
       }
       currentDash = dash;
       renderDashboard(dash);
-      if (activePage === 'devices' && becameAvailable && dash.service_connected) refreshClients();
+      if (reportContextChanged) {
+        streamReportEpoch++;
+        const notices = {
+          ready: '正在读取客户端的线路报告…',
+          not_enrolled: '绑定 VPS 后，可接收已授权客户端的线路报告。',
+          service_offline: '后台服务未连接，暂时无法读取线路报告。',
+        };
+        updateStreamReports([], notices[reportState]);
+      }
+      if ((activePage === 'devices' && becameAvailable && dash.service_connected) ||
+          (showingStreamReports() && (reportContextChanged || forceReports))) {
+        await refreshClients();
+      }
     } catch (e) {
       showToast('状态获取失败: ' + e, true);
     }
@@ -371,18 +401,23 @@
     if (!currentDash) return;
     lastClientRefresh = Date.now();
     if (!currentDash.service_connected) {
-      updateStreamReports([]);
       renderedDevices = '';
       setMessage('deviceSyncNotice');
       setTableStatus(body, 5, '后台服务未连接');
       return;
     }
     const epoch = enrollmentEpoch;
+    const reportEpoch = streamReportEpoch;
     try {
       const result = await api().ListDevices();
       if (epoch !== enrollmentEpoch || request !== clientRequest) return;
       const clients = result.devices || [];
-      updateStreamReports(clients);
+      if (reportEpoch === streamReportEpoch && streamReportingState(currentDash) === 'ready') {
+        const unavailable = result.vps_source === 'unavailable';
+        updateStreamReports(unavailable ? [] : clients, unavailable
+          ? '暂时无法从 VPS 读取线路报告。'
+          : '等待客户端上报线路。仅通过 IP 配对的设备需要先绑定 AuDesk。');
+      }
       const notices = [];
       if (result.apollo_source === 'unavailable') notices.push('暂时无法读取本机 Apollo 配对记录。');
       if (result.vps_source === 'unavailable') notices.push('暂时无法读取 VPS 授权，Apollo 记录仍可查看。');
@@ -452,7 +487,9 @@
       body.replaceChildren(...rows);
     } catch (e) {
       if (epoch === enrollmentEpoch && request === clientRequest) {
-        updateStreamReports([]);
+        if (reportEpoch === streamReportEpoch && streamReportingState(currentDash) === 'ready') {
+          updateStreamReports([], '暂时无法读取线路报告。');
+        }
         renderedDevices = '';
         setMessage('deviceSyncNotice');
         setTableStatus(body, 5, '获取设备列表失败: ' + e);
@@ -461,7 +498,7 @@
   }
 
   function formatStreamReport(report) {
-    const labels = { direct: '直连', relay_ipv4: 'VPS IPv4 中继', relay_ipv6: 'VPS IPv6 中继' };
+    const labels = { direct: '局域网直连', relay_ipv4: 'VPS IPv4 中继', relay_ipv6: 'VPS IPv6 中继' };
     const label = labels[report?.route];
     if (!label) return '';
     const fields = [label];
@@ -470,10 +507,27 @@
     return fields.join(' · ');
   }
 
-  function updateStreamReports(clients) {
-    const reports = clients.map((client) => formatStreamReport(client.stream)).filter(Boolean);
-    const text = reports.length ? '客户端上报 · ' + reports.join(' / ') : '暂未收到客户端的串流线路报告。';
-    $('valStreamRoute').textContent = text;
+  function updateStreamReports(clients, notice = '') {
+    const reports = clients.flatMap((client) => {
+      const route = formatStreamReport(client.stream);
+      return route ? [{ name: client.device_name || '未命名设备', route }] : [];
+    });
+    const message = reports.length ? '' : notice;
+    const snapshot = JSON.stringify([reports, message]);
+    if (snapshot === renderedStreamReports) return;
+    renderedStreamReports = snapshot;
+    setMessage('streamRouteNotice', message);
+    const list = $('streamRouteList');
+    list.hidden = reports.length === 0;
+    list.replaceChildren(...reports.map(({ name, route }) => {
+      const row = document.createElement('li');
+      const device = document.createElement('strong');
+      const detail = document.createElement('span');
+      device.textContent = name;
+      detail.textContent = route;
+      row.append(device, detail);
+      return row;
+    }));
   }
 
   async function refreshLogs() {
@@ -481,10 +535,11 @@
     logsLoading = true;
     try {
       const entries = (await api().GetLogs()) || [];
-      if (!logError && JSON.stringify(entries) === JSON.stringify(allLogs)) return;
+      if (activePage !== 'logs' || (!logError && JSON.stringify(entries) === JSON.stringify(allLogs))) return;
       allLogs = entries;
       logError = '';
     } catch (_) {
+      if (activePage !== 'logs') return;
       allLogs = [];
       logError = '后台服务未连接，暂无日志';
     } finally {
@@ -501,14 +556,19 @@
   function renderLogs() {
     const entries = filteredLogs();
     const body = $('logRows');
+    const box = $('logBox');
+    const filter = $('logFilter').value;
+    const scrollLimit = box.scrollHeight - box.clientHeight;
+    if (renderedLogFilter !== null && scrollLimit > 0) {
+      const atEnd = scrollLimit - box.scrollTop < 24;
+      logScrollPositions.set(renderedLogFilter, atEnd ? null : box.scrollTop);
+    }
+    renderedLogFilter = filter;
     $('btnCopyLogs').disabled = entries.length === 0;
     if (!entries.length) {
       setTableStatus(body, 4, logError || '暂无日志记录');
       return;
     }
-    const box = $('logBox');
-    const oldTop = box.scrollTop;
-    const follow = box.scrollHeight - box.clientHeight - oldTop < 24;
     const rows = entries.map((entry) => {
       const row = document.createElement('tr');
       row.setAttribute('role', 'row');
@@ -523,7 +583,7 @@
       return row;
     });
     body.replaceChildren(...rows);
-    box.scrollTop = follow ? box.scrollHeight : oldTop;
+    box.scrollTop = logScrollPositions.get(filter) ?? box.scrollHeight;
   }
 
   // Active stream guard modal
@@ -544,7 +604,7 @@
   }
 
   // Event bindings
-  $('btnRefresh').addEventListener('click', refreshDashboard);
+  $('btnRefresh').addEventListener('click', () => refreshDashboard(true));
   $('btnProbeServer').addEventListener('click', async () => {
     try {
       const rtt = await api().ProbeServer();
@@ -990,10 +1050,9 @@
   setInterval(async () => {
     await refreshDashboard();
     if (activePage === 'logs') await refreshLogs();
-    const showingStream = activePage === 'overview' && currentDash?.status?.agent?.config?.enrolled &&
-      streamState(currentDash.status.apollo || {}) === 'active';
+    const showingStream = showingStreamReports();
     if ((activePage === 'devices' || showingStream) && currentDash?.service_connected &&
-        !enrollmentBusy && Date.now() - lastClientRefresh >= 6000) {
+        !enrollmentBusy && Date.now() - lastClientRefresh >= (showingStream ? 3000 : 6000)) {
       await refreshClients();
     }
   }, 3000);

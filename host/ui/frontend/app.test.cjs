@@ -11,9 +11,9 @@ function mountDashboard(api) {
       handlers: {},
       classList: { toggle() {} },
       addEventListener(event, handler) { this.handlers[event] = handler; },
-      append() {},
+      append(...children) { this.children = [...(this.children || []), ...children]; },
       appendChild() {},
-      replaceChildren() {},
+      replaceChildren(...children) { this.children = children; },
       removeAttribute(name) { delete this[name]; },
       focus() {},
     };
@@ -50,6 +50,67 @@ function mountDashboard(api) {
   });
   return { element, refresh };
 }
+
+test('overview shows per-device routes only during a stream and refreshes on demand', async () => {
+  const config = { enrolled: true, host_id: '0123456789abcdef' };
+  let streamState = 'idle';
+  let vpsSource = 'ready';
+  let devices = [];
+  let reads = 0;
+  const { element, refresh } = mountDashboard({
+    async GetDashboard() {
+      return {
+        service_connected: true,
+        status: { agent: { config }, apollo: { stream_state: streamState } },
+      };
+    },
+    async ListDevices() {
+      reads++;
+      return { devices, apollo_source: 'ready', vps_source: vpsSource };
+    },
+  });
+  const route = element('valStreamRoute');
+  const list = element('streamRouteList');
+  const notice = element('streamRouteNotice');
+  const manualRefresh = element('btnRefresh').handlers.click;
+  await refresh();
+  assert.equal(route.hidden, true);
+  assert.equal(reads, 0);
+
+  streamState = 'active';
+  await refresh();
+  assert.equal(route.hidden, false);
+  assert.equal(reads, 1);
+  assert.match(notice.textContent, /等待客户端上报线路/);
+  assert.equal(list.hidden, true);
+
+  devices = [
+    { device_name: '手机', stream: { route: 'direct', control_rtt_ms: 0, frame_loss_bp: 25 } },
+    { device_name: '平板', stream: { route: 'relay_ipv6', control_rtt_ms: 40 } },
+    { device_name: '笔记本', stream: { route: 'relay_ipv4' } },
+    { device_name: '已配对设备' },
+  ];
+  await manualRefresh();
+  assert.equal(notice.hidden, true);
+  assert.equal(list.hidden, false);
+  const rows = Array.from(list.children, (row) => Array.from(row.children, (cell) => cell.textContent));
+  assert.deepEqual(rows, [
+    ['手机', '局域网直连 · 控制通道 RTT 0 ms · 网络丢帧 0.25%'],
+    ['平板', 'VPS IPv6 中继 · 控制通道 RTT 40 ms'],
+    ['笔记本', 'VPS IPv4 中继'],
+  ]);
+
+  vpsSource = 'unavailable';
+  await manualRefresh();
+  assert.equal(list.hidden, true);
+  assert.match(notice.textContent, /无法从 VPS 读取/);
+
+  streamState = 'idle';
+  await refresh();
+  assert.equal(route.hidden, true);
+  assert.equal(list.children.length, 0);
+  assert.equal(reads, 3);
+});
 
 test('WireGuard controls refresh without losing a pending family selection', async () => {
   const cfg = {

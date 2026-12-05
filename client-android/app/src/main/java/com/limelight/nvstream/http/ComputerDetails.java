@@ -2,6 +2,8 @@ package com.limelight.nvstream.http;
 
 import androidx.annotation.NonNull;
 
+import com.limelight.nvstream.ApolloRouteSelector.RouteStep;
+
 import java.security.cert.X509Certificate;
 import java.util.List;
 import java.util.Objects;
@@ -74,6 +76,7 @@ public class ComputerDetails {
     public State state;
     public int permission = -1;
     public AddressTuple activeAddress;
+    public RouteStep activeAuDeskRoute;
     public boolean viaAuDeskRelay;
     public int portOffset;
     public int httpsPort;
@@ -131,6 +134,7 @@ public class ComputerDetails {
         this.permission = details.permission;
         if (details.activeAddress != null) {
             this.activeAddress = details.activeAddress;
+            this.activeAuDeskRoute = details.activeAuDeskRoute;
             this.viaAuDeskRelay = details.viaAuDeskRelay;
             this.portOffset = details.portOffset;
         }
