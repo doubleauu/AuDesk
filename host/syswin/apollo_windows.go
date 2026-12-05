@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -51,16 +50,25 @@ var (
 )
 
 type ApolloStatus struct {
-	Installed      bool           `json:"installed"`
-	InstallDir     string         `json:"install_dir"`
-	ServiceState   string         `json:"service_state"` // "running", "stopped", "starting", "stopping", "missing", "unknown"
-	StreamState    StreamActivity `json:"stream_state"`  // "idle", "active", "unknown"
-	StreamActive   bool           `json:"stream_active"`
-	ActiveUDPPorts []uint16       `json:"active_udp_ports,omitempty"`
-	CertSHA256     string         `json:"cert_sha256,omitempty"`
-	WebUIURL       string         `json:"web_ui_url"`
-	HTTPPort       int            `json:"http_port"`
-	Elevated       bool           `json:"elevated"`
+	Installed           bool           `json:"installed"`
+	InstallDir          string         `json:"install_dir"`
+	ServiceState        string         `json:"service_state"` // "running", "stopped", "starting", "stopping", "missing", "unknown"
+	StreamState         StreamActivity `json:"stream_state"`  // "idle", "active", "unknown"
+	StreamActive        bool           `json:"stream_active"`
+	ActiveUDPPorts      []uint16       `json:"active_udp_ports,omitempty"`
+	CertSHA256          string         `json:"cert_sha256,omitempty"`
+	WebUIURL            string         `json:"web_ui_url"`
+	HTTPPort            int            `json:"http_port"`
+	Elevated            bool           `json:"elevated"`
+	SessionSource       string         `json:"session_source"`
+	WebSignedIn         bool           `json:"web_signed_in"`
+	WebCredentialsSaved bool           `json:"web_credentials_saved"`
+	DriverPnP           string         `json:"driver_pnp"`
+	DriverApollo        string         `json:"driver_apollo"`
+	VirtualDisplay      string         `json:"virtual_display"`
+	DisplayName         string         `json:"display_name,omitempty"`
+	Headless            bool           `json:"headless"`
+	LogReadable         bool           `json:"log_readable"`
 }
 
 func ApolloInstallDir() string {
@@ -71,19 +79,10 @@ func ApolloInstallDir() string {
 }
 
 func ApolloHTTPPort(installDir string) int {
-	raw, _ := os.ReadFile(filepath.Join(installDir, "config", "sunshine.conf"))
-	port := protocol.DefaultApolloHTTPPort
-	for _, line := range strings.Split(string(raw), "\n") {
-		key, value, found := strings.Cut(line, "=")
-		if !found || strings.TrimSpace(key) != "port" {
-			continue
-		}
-		value, _, _ = strings.Cut(value, "#")
-		if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && n >= 6 && n <= 65535-21 {
-			port = n
-		}
+	if port := apolloConfiguredPort(installDir); port != 0 {
+		return port
 	}
-	return port
+	return protocol.DefaultApolloHTTPPort
 }
 
 func ApolloWebUIURL(httpPort int) string {
@@ -95,15 +94,22 @@ func IsElevated() bool {
 }
 
 func DetectApolloStatus(allowLoopbackFallback bool) ApolloStatus {
+	return ReadApolloStatus(context.Background(), nil, allowLoopbackFallback)
+}
+
+func ReadApolloStatus(ctx context.Context, web *ApolloWebSession, allowLoopbackFallback bool) ApolloStatus {
 	dir := ApolloInstallDir()
 	_, exeErr := os.Stat(filepath.Join(dir, "sunshine.exe"))
 	httpPort := ApolloHTTPPort(dir)
-	state, ports, _ := probeStreamActivity(httpPort)
+	if web != nil {
+		web.ReconnectAfterRestart(ctx)
+	}
+	state, ports, source := probeApolloSessions(ctx, web, httpPort)
 	certFP, _ := readApolloCertFingerprint(dir, allowLoopbackFallback, os.ReadFile, func() (string, error) {
 		return cachedLoopbackApolloCert(uint16(httpPort - 5))
 	})
 
-	return ApolloStatus{
+	status := ApolloStatus{
 		Installed:      exeErr == nil,
 		InstallDir:     dir,
 		ServiceState:   QueryServiceState(ApolloServiceName),
@@ -114,7 +120,25 @@ func DetectApolloStatus(allowLoopbackFallback bool) ApolloStatus {
 		WebUIURL:       ApolloWebUIURL(httpPort),
 		HTTPPort:       httpPort,
 		Elevated:       IsElevated(),
+		SessionSource:  source,
+		DriverPnP:      SudoVDADeviceState(),
+		DriverApollo:   "unknown",
+		VirtualDisplay: "unknown",
+		Headless:       apolloConfigEnabled(dir, "headless_mode"),
 	}
+	if web != nil && web.SignedIn() {
+		var err error
+		status.DriverApollo, err = web.DriverState(ctx)
+		status.WebSignedIn = web.SignedIn() && (source == "apollo" || err == nil)
+	}
+	if web != nil {
+		status.WebCredentialsSaved = web.HasSavedCredentials()
+	}
+	if logs, err := ReadApolloLog(dir); err == nil {
+		status.LogReadable = true
+		status.VirtualDisplay, status.DisplayName = latestVirtualDisplay(logs, apolloEngineStarted())
+	}
+	return status
 }
 
 func QueryServiceState(serviceName string) string {
@@ -177,8 +201,20 @@ func ProbeStreamActivity() (StreamActivity, []uint16, error) {
 }
 
 func probeStreamActivity(httpPort int) (StreamActivity, []uint16, error) {
+	ports, foreign, err := apolloMediaPorts(httpPort)
+	if err != nil || foreign {
+		return StreamUnknown, ports, err
+	}
+	if len(ports) != 0 {
+		return StreamActive, ports, nil
+	}
+	return StreamIdle, ports, nil
+}
+
+func apolloMediaPorts(httpPort int) ([]uint16, bool, error) {
 	first, last := uint16(httpPort+9), uint16(httpPort+11)
-	found := make(map[uint16]bool)
+	found := make(map[uint16]uint32)
+	ambiguous := false
 	type familySpec struct {
 		family     uint32
 		rowSize    int
@@ -195,7 +231,7 @@ func probeStreamActivity(httpPort int) (StreamActivity, []uint16, error) {
 			continue
 		}
 		if r1 != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) {
-			return StreamUnknown, nil, fmt.Errorf("GetExtendedUdpTable size query failed (%d)", r1)
+			return nil, false, fmt.Errorf("GetExtendedUdpTable size query failed (%d)", r1)
 		}
 		var buf []byte
 		var res uintptr
@@ -214,35 +250,125 @@ func probeStreamActivity(httpPort int) (StreamActivity, []uint16, error) {
 			}
 		}
 		if res != 0 || len(buf) < 4 {
-			return StreamUnknown, nil, fmt.Errorf("GetExtendedUdpTable read failed (%d)", res)
+			return nil, false, fmt.Errorf("GetExtendedUdpTable read failed (%d)", res)
 		}
 		count := int(binary.LittleEndian.Uint32(buf[:4]))
 		if 4+count*spec.rowSize > len(buf) {
-			return StreamUnknown, nil, errors.New("GetExtendedUdpTable returned truncated table")
+			return nil, false, errors.New("GetExtendedUdpTable returned truncated table")
 		}
 		for i := 0; i < count; i++ {
 			off := 4 + i*spec.rowSize + spec.portOffset
 			port := binary.BigEndian.Uint16(buf[off : off+2])
 			if port >= first && port <= last {
-				found[port] = true
+				owner := binary.LittleEndian.Uint32(buf[off+4 : off+8])
+				if previous, ok := found[port]; ok && previous != owner {
+					ambiguous = true
+				}
+				found[port] = owner
 			}
 		}
 	}
+	if len(found) == 0 {
+		return nil, false, nil
+	}
+	service, err := queryServiceProcess(ApolloServiceName)
+	if err != nil {
+		return nil, true, err
+	}
+	engine, err := apolloServiceEnginePID(service.ProcessId)
+	if err != nil {
+		return nil, true, err
+	}
 	var out []uint16
 	for p := first; p <= last; p++ {
-		if found[p] {
+		if owner, exists := found[p]; exists && owner == engine {
 			out = append(out, p)
+		} else if exists {
+			ambiguous = true
 		}
 	}
-	if len(out) > 0 {
-		return StreamActive, out, nil
-	}
-	return StreamIdle, nil, nil
+	return out, ambiguous, nil
 }
 
 func ActiveStreamUDPPorts() ([]uint16, error) {
 	_, ports, err := ProbeStreamActivity()
 	return ports, err
+}
+
+func probeApolloSessions(ctx context.Context, web *ApolloWebSession, port int) (StreamActivity, []uint16, string) {
+	service := QueryServiceState(ApolloServiceName)
+	var connected *int
+	if service == "running" && web != nil && web.SignedIn() {
+		if count, err := web.ConnectedClients(ctx); err == nil {
+			connected = &count
+		}
+	}
+	// Read the media sockets after checking the API, near the action.
+	ports, foreign, err := apolloMediaPorts(port)
+	if QueryServiceState(ApolloServiceName) != service {
+		return StreamUnknown, ports, "unknown"
+	}
+	state, source := reconcileApolloSessions(service, connected, len(ports) != 0, foreign || err != nil)
+	return state, ports, source
+}
+
+func reconcileApolloSessions(service string, connected *int, media, uncertainMedia bool) (StreamActivity, string) {
+	if connected != nil && *connected > 0 {
+		return StreamActive, "apollo"
+	}
+	if media {
+		return StreamActive, "windows_udp"
+	}
+	if uncertainMedia {
+		return StreamUnknown, "unknown"
+	}
+	if service == "stopped" || service == "missing" {
+		return StreamIdle, "service_stopped"
+	}
+	if connected != nil && service == "running" {
+		return StreamIdle, "apollo"
+	}
+	return StreamUnknown, "unknown"
+}
+
+func ApolloActionState(ctx context.Context, web *ApolloWebSession) StreamActivity {
+	state, _, _ := probeApolloSessions(ctx, web, ApolloHTTPPort(ApolloInstallDir()))
+	return state
+}
+
+func CheckApolloAction(ctx context.Context, web *ApolloWebSession, force bool) error {
+	switch ApolloActionState(ctx, web) {
+	case StreamIdle:
+		return nil
+	case StreamActive:
+		if force {
+			return nil
+		}
+		return ErrStreamActive
+	default:
+		return ErrStreamStateUnknown
+	}
+}
+
+func apolloEngineStarted() time.Time {
+	service, err := queryServiceProcess(ApolloServiceName)
+	if err != nil {
+		return time.Time{}
+	}
+	pid, err := apolloServiceEnginePID(service.ProcessId)
+	if err != nil {
+		return time.Time{}
+	}
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return time.Time{}
+	}
+	defer windows.CloseHandle(handle)
+	var created, exited, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(handle, &created, &exited, &kernel, &user); err != nil {
+		return time.Time{}
+	}
+	return time.Unix(0, created.Nanoseconds())
 }
 
 func ReadApolloCertFingerprint(installDir string, allowLoopbackFallback bool) (string, error) {
@@ -358,28 +484,49 @@ func apolloLoopbackListenerPID(port uint16) (uint32, error) {
 	if status.CurrentState != windows.SERVICE_RUNNING || status.ProcessId == 0 {
 		return 0, errors.New("ApolloService has no running process")
 	}
+	owner, err := apolloServiceEnginePID(status.ProcessId)
+	if err != nil {
+		return 0, err
+	}
+	table, err := readTCPListenerTable(windows.AF_INET)
+	if err != nil {
+		return 0, err
+	}
+	if err := verifyApolloLoopbackListener(table, owner, port); !errors.Is(err, errApolloListenerMissing) {
+		return owner, err
+	}
+	table, err = readTCPListenerTable(windows.AF_INET6)
+	if err != nil {
+		return 0, err
+	}
+	return owner, verifyApolloLoopback6Listener(table, owner, port)
+}
+
+func readTCPListenerTable(family uintptr) ([]byte, error) {
 	const tcpTableOwnerPIDListener = 3
 	size := uint32(0)
 	var table []byte
 	for range 4 {
 		result, _, _ := procGetExtendedTCPTable.Call(
 			uintptr(unsafe.Pointer(unsafe.SliceData(table))), uintptr(unsafe.Pointer(&size)),
-			0, windows.AF_INET, tcpTableOwnerPIDListener, 0,
+			0, family, tcpTableOwnerPIDListener, 0,
 		)
 		switch result {
 		case 0:
 			if uint64(size) > uint64(len(table)) {
-				return 0, errors.New("GetExtendedTcpTable returned invalid size")
+				return nil, errors.New("GetExtendedTcpTable returned invalid size")
 			}
-			return status.ProcessId, verifyApolloLoopbackListener(table[:size], status.ProcessId, port)
+			return table[:size], nil
 		case uintptr(windows.ERROR_INSUFFICIENT_BUFFER):
 			table = make([]byte, size)
 		default:
-			return 0, fmt.Errorf("GetExtendedTcpTable: %w", syscall.Errno(result))
+			return nil, fmt.Errorf("GetExtendedTcpTable: %w", syscall.Errno(result))
 		}
 	}
-	return 0, errors.New("TCP listener table changed during lookup")
+	return nil, errors.New("TCP listener table changed during lookup")
 }
+
+var errApolloListenerMissing = errors.New("Apollo loopback listener was not found")
 
 func verifyApolloLoopbackListener(table []byte, servicePID uint32, port uint16) error {
 	const rowSize = 24 // MIB_TCPROW_OWNER_PID
@@ -400,7 +547,31 @@ func verifyApolloLoopbackListener(table []byte, servicePID uint32, port uint16) 
 		found = true
 	}
 	if !found {
-		return errors.New("Apollo loopback listener was not found")
+		return errApolloListenerMissing
+	}
+	return nil
+}
+
+func verifyApolloLoopback6Listener(table []byte, enginePID uint32, port uint16) error {
+	const rowSize = 56 // MIB_TCP6ROW_OWNER_PID
+	if len(table) < 4 || uint64(binary.LittleEndian.Uint32(table[:4])) > uint64((len(table)-4)/rowSize) {
+		return errors.New("GetExtendedTcpTable returned a truncated IPv6 table")
+	}
+	found := false
+	for i := range int(binary.LittleEndian.Uint32(table[:4])) {
+		row := table[4+i*rowSize:][:rowSize]
+		address := [16]byte(row[:16])
+		mappedLoopback := [16]byte{10: 255, 11: 255, 12: 127, 15: 1}
+		if binary.BigEndian.Uint16(row[20:22]) != port || (address != [16]byte{} && address != mappedLoopback) {
+			continue
+		}
+		if enginePID == 0 || binary.LittleEndian.Uint32(row[52:56]) != enginePID {
+			return errors.New("Apollo loopback listener is not owned by ApolloService")
+		}
+		found = true
+	}
+	if !found {
+		return errApolloListenerMissing
 	}
 	return nil
 }
@@ -423,17 +594,8 @@ func probeLoopbackApolloCert(addr string) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// RestartApolloService safely restarts ApolloService; refuses on BOTH StreamActive and StreamUnknown unless force=true (#19).
-func RestartApolloService(ctx context.Context, force bool) error {
-	if !force {
-		state, _, _ := ProbeStreamActivity()
-		if state == StreamActive {
-			return ErrStreamActive
-		}
-		if state == StreamUnknown {
-			return ErrStreamStateUnknown
-		}
-	}
+// RestartApolloService requires a known state, even for an explicit force request.
+func RestartApolloService(ctx context.Context, web *ApolloWebSession, force bool) error {
 	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
 		return fmt.Errorf("open SCM: %w", err)
@@ -447,129 +609,36 @@ func RestartApolloService(ctx context.Context, force bool) error {
 	}
 	defer windows.CloseServiceHandle(svc)
 
+	if err := CheckApolloAction(ctx, web, force); err != nil {
+		return err
+	}
 	var st windows.SERVICE_STATUS
-	_ = windows.ControlService(svc, windows.SERVICE_CONTROL_STOP, &st)
-
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if QueryServiceState(ApolloServiceName) == "stopped" {
-			break
-		}
-		time.Sleep(300 * time.Millisecond)
+	if err := windows.ControlService(svc, windows.SERVICE_CONTROL_STOP, &st); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+		return fmt.Errorf("stop ApolloService: %w", err)
+	}
+	if err := waitApolloService(ctx, "stopped"); err != nil {
+		return err
 	}
 
 	if err := windows.StartService(svc, 0, nil); err != nil {
 		return fmt.Errorf("start %s: %w", ApolloServiceName, err)
 	}
-	deadline = time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if QueryServiceState(ApolloServiceName) == "running" {
-			return nil
-		}
-		time.Sleep(300 * time.Millisecond)
-	}
-	return errors.New("ApolloService did not reach running state in time")
+	return waitApolloService(ctx, "running")
 }
 
-// WaitIdleAndRestartApollo counts ONLY confirmed StreamIdle samples before restarting (#19).
-func WaitIdleAndRestartApollo(ctx context.Context) error {
-	idleCount := 0
-	ticker := time.NewTicker(time.Second)
+func waitApolloService(ctx context.Context, want string) error {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(300 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		state, _, _ := ProbeStreamActivity()
-		if state == StreamIdle {
-			idleCount++
-			if idleCount >= 3 {
-				return RestartApolloService(ctx, false)
-			}
-		} else {
-			idleCount = 0
+		if QueryServiceState(ApolloServiceName) == want {
+			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return fmt.Errorf("ApolloService did not reach %s: %w", want, ctx.Err())
 		case <-ticker.C:
 		}
 	}
-}
-
-func SwitchToInternalDisplay() error {
-	cmd := exec.Command("DisplaySwitch.exe", "/internal")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
-}
-
-// ResetVirtualDisplay restarts strictly SudoMaker VDD devices via pnputil (#19).
-func ResetVirtualDisplay(ctx context.Context, force bool) error {
-	if !force {
-		state, _, _ := ProbeStreamActivity()
-		if state == StreamActive {
-			return ErrStreamActive
-		}
-		if state == StreamUnknown {
-			return ErrStreamStateUnknown
-		}
-	}
-	listCmd := exec.CommandContext(ctx, "pnputil.exe", "/enum-devices", "/class", "Display")
-	listCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	out, err := listCmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("enumerate display devices: %w", err)
-	}
-	instances := findSudoMakerInstances(string(out))
-	if len(instances) == 0 {
-		return errors.New("SudoMaker virtual display adapter not found")
-	}
-	for _, id := range instances {
-		restartCmd := exec.CommandContext(ctx, "pnputil.exe", "/restart-device", id)
-		restartCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		if rOut, err := restartCmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("restart VDD %s: %v (%s)", id, err, strings.TrimSpace(string(rOut)))
-		}
-	}
-	return nil
-}
-
-// findSudoMakerInstances matches strictly SudoMaker VDD identifiers (never broad generic "virtual display").
-func findSudoMakerInstances(pnputilOutput string) []string {
-	var ids []string
-	var currentID string
-	var isSudoMaker bool
-	flush := func() {
-		if currentID != "" && isSudoMaker {
-			ids = append(ids, currentID)
-		}
-		currentID = ""
-		isSudoMaker = false
-	}
-	for _, rawLine := range strings.Split(pnputilOutput, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" {
-			flush()
-			continue
-		}
-		lower := strings.ToLower(line)
-		if strings.HasPrefix(lower, "instance id:") || strings.HasPrefix(line, "实例 ID:") {
-			parts := strings.SplitN(line, ":", 2)
-			if len(parts) == 2 {
-				currentID = strings.TrimSpace(parts[1])
-			}
-		}
-		if strings.Contains(lower, "sudomaker") || strings.Contains(lower, "suy_vdd") || strings.Contains(lower, "sudovda") {
-			isSudoMaker = true
-		}
-	}
-	flush()
-	return ids
 }

@@ -92,10 +92,20 @@ type ClaimPairResponse struct {
 }
 
 type ClientSummary struct {
-	ClientCertSHA256 string `json:"client_cert_sha256"`
-	DeviceName       string `json:"device_name"`
-	PairedAt         int64  `json:"paired_at"`
-	LastSeenAt       int64  `json:"last_seen_at,omitempty"`
+	ClientCertSHA256 string              `json:"client_cert_sha256"`
+	DeviceName       string              `json:"device_name"`
+	PairedAt         int64               `json:"paired_at"`
+	LastSeenAt       int64               `json:"last_seen_at,omitempty"`
+	ApolloPairing    string              `json:"apollo_pairing,omitempty"`
+	Stream           *ClientStreamReport `json:"stream,omitempty"`
+}
+
+// ClientStreamReport carries a current client-side sample without network addresses.
+type ClientStreamReport struct {
+	Route        string `json:"route"`
+	FrameLossBP  *int   `json:"frame_loss_bp,omitempty"`
+	ControlRTTMS *int   `json:"control_rtt_ms,omitempty"`
+	ObservedAt   int64  `json:"observed_at,omitempty"`
 }
 
 type ListClientsResponse struct {

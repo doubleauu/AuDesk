@@ -405,6 +405,27 @@ func TestEnrollmentPairLANStatusRotationAndRemoval(t *testing.T) {
 	if bound.ClientCertSHA256 != clientFP || bound.HostID != second.HostID || bound.RelayPortOffset != 100 || bound.RelayIPv6 != "2001:db8::2" {
 		t.Fatal("claim assignment mismatch")
 	}
+	streamPath := host + "/clients/self/stream"
+	if code := doHostJSON(t, base, "PUT", streamPath, second.HostToken, protocol.ClientStreamReport{Route: "direct"}, nil); code != 401 {
+		t.Fatalf("unsigned stream report: %d", code)
+	}
+	if code, _, _ := doClientSignedJSON(t, base, "PUT", streamPath, key, clientFP, protocol.ClientStreamReport{Route: "invalid"}, nil); code != 400 {
+		t.Fatalf("invalid stream route: %d", code)
+	}
+	frameLoss := 137
+	if code, _, _ := doClientSignedJSON(t, base, "PUT", streamPath, key, clientFP, protocol.ClientStreamReport{
+		Route: "relay_ipv6", FrameLossBP: &frameLoss,
+	}, nil); code != 204 {
+		t.Fatalf("signed stream report: %d", code)
+	}
+	var clients protocol.ListClientsResponse
+	if code := doHostJSON(t, base, "GET", host+"/clients", second.HostToken, nil, &clients); code != 200 || len(clients.Clients) != 1 {
+		t.Fatalf("list clients with stream report: %d", code)
+	}
+	if sample := clients.Clients[0].Stream; sample == nil || sample.Route != "relay_ipv6" ||
+		sample.FrameLossBP == nil || *sample.FrameLossBP != frameLoss || sample.ObservedAt == 0 {
+		t.Fatalf("unexpected stream report: %+v", sample)
+	}
 	var lan protocol.LanRouteResponse
 	probeKey, _ := protocol.RandomToken(32)
 	if doHostJSON(t, base, "PUT", host+"/lan", second.HostToken,
@@ -443,6 +464,9 @@ func TestEnrollmentPairLANStatusRotationAndRemoval(t *testing.T) {
 	}
 	if code, _, _ := doClientSignedJSON(t, base, "GET", host+"/lan", key, clientFP, nil, nil); code != 401 {
 		t.Fatalf("LAN after revocation: %d", code)
+	}
+	if code, _, _ := doClientSignedJSON(t, base, "PUT", streamPath, key, clientFP, protocol.ClientStreamReport{Route: "direct"}, nil); code != 401 {
+		t.Fatalf("report after revocation: %d", code)
 	}
 	configPath := filepath.Join(dir, "gost.json")
 	beforeDelete, err := os.ReadFile(configPath)

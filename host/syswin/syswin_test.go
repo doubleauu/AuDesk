@@ -94,19 +94,61 @@ func TestVerifyApolloLoopbackListener(t *testing.T) {
 	}
 }
 
-func TestFindSudoMakerInstances(t *testing.T) {
-	sample := `
-Instance ID:                PCI\VEN_10DE&DEV_2820\4&1234
-Device Description:         NVIDIA GeForce RTX 4070
+func TestSudoVDAHardwareIdentification(t *testing.T) {
+	if !isSudoVDAID([]string{`ROOT\SuDoMaKeR\SudoVDA`}) {
+		t.Fatal("did not match the installed SudoMaker hardware ID")
+	}
+	if isSudoVDAID([]string{`ROOT\DISPLAY\0002`, "SudoMaker Virtual Display Adapter"}) {
+		t.Fatal("matched display description or instance ID")
+	}
+}
 
-Instance ID:                ROOT\DISPLAY\0002
-Device Description:         Other Vendor Virtual Display Adapter
+func TestApolloSessionSafety(t *testing.T) {
+	idle, active := 0, 1
+	for _, test := range []struct {
+		name    string
+		service string
+		api     *int
+		media   bool
+		foreign bool
+		want    StreamActivity
+	}{
+		{"API active with no sockets", "running", &active, false, false, StreamActive},
+		{"unverified idle", "running", nil, false, false, StreamUnknown},
+		{"verified idle", "running", &idle, false, false, StreamIdle},
+		{"ports left open", "running", &idle, true, false, StreamActive},
+		{"foreign ports", "running", &idle, false, true, StreamUnknown},
+		{"service stopped", "stopped", nil, false, false, StreamIdle},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got, _ := reconcileApolloSessions(test.service, test.api, test.media, test.foreign); got != test.want {
+				t.Fatalf("state = %s, want %s", got, test.want)
+			}
+		})
+	}
+}
 
-Instance ID:                ROOT\DISPLAY\0001
-Device Description:         SudoMaker Virtual Display Adapter
+func TestApolloDiagnosticLogAllowlist(t *testing.T) {
+	raw := `[2026-01-02 03:04:05.123]: Info: Virtual Display created at \\.\DISPLAY20
+[2026-01-02 03:04:06.123]: Info: Session resuming for app [private app].
+[2026-01-02 03:04:07.123]: Debug: Cookie -- auth=private
+[2026-01-02 03:04:08.123]: Error: token=private-value
+[2026-01-02 03:04:09.123]: Warning: Virtual Display creation failed, client private-name
 `
-	ids := findSudoMakerInstances(sample)
-	if len(ids) != 1 || ids[0] != `ROOT\DISPLAY\0001` {
-		t.Fatalf("expected strictly SudoMaker VDD only, got: %+v", ids)
+	entries := parseApolloLogs(raw)
+	if len(entries) != 3 || entries[0].Message != `Virtual Display created at \\.\DISPLAY20` ||
+		entries[1].Message != "Apollo session resuming" || entries[2].Message != "Apollo could not create or enumerate the virtual display" {
+		t.Fatalf("unexpected sanitized entries: %+v", entries)
+	}
+}
+
+func TestApolloPairingRequiresMatchingLiveAndStoredIDs(t *testing.T) {
+	index := map[string][]string{"fingerprint": {"first-id"}}
+	if !sameClientPairs(index, map[string]bool{"first-id": true}) {
+		t.Fatal("matching Apollo identities were rejected")
+	}
+	if sameClientPairs(index, map[string]bool{"second-id": true}) ||
+		sameClientPairs(index, map[string]bool{"first-id": true, "second-id": true}) {
+		t.Fatal("an unknown live UUID was treated as a verified pairing")
 	}
 }

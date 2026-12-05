@@ -361,7 +361,7 @@ try {
         Assert-NoReparsePoint -Path (Join-Path $InstallDir $relative)
     }
     foreach ($relative in @('settings.json', 'config.json', 'credentials.json', 'secrets\credentials.json',
-        'secrets\wg-audesk.conf', 'host-service.log', 'host-service.log.prev', 'autolock-state.json')) {
+        'secrets\wg-audesk.conf', 'secrets\apollo-session.dpapi', 'host-service.log', 'host-service.log.prev', 'autolock-state.json')) {
         Assert-NoReparsePoint -Path (Join-Path $DataDir $relative)
     }
     if (Test-Path -LiteralPath $InstallDir -PathType Container) {
@@ -492,7 +492,12 @@ if ($InstallApollo) {
                     -LocalInstallerPath $installerPath -SearchDir $searchPath
             } $apolloHelper $apolloDir $ApolloDownloadUrl $ApolloInstallerPath $BinariesDir
             Write-Host $apolloResult.Message
-            if ($apolloResult.Installed) { $apolloFreshInstalled = $true }
+            if ($apolloResult.Installed) {
+                $apolloFreshInstalled = $true
+                if ($apolloResult.DriverState -and $apolloResult.DriverState -ne 'ready') {
+                    Write-Host 'APOLLO_VDD_NOT_CONFIRMED'
+                }
+            }
         } catch {
             Write-Warning "Optional official Apollo installation did not complete (continuing with AuDesk Host installation): $($_.Exception.Message)"
         }

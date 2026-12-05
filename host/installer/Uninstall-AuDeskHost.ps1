@@ -289,6 +289,7 @@ if ($PurgeConfig -and (Test-Path -LiteralPath $DataDir -PathType Container)) {
             'credentials.json',
             'secrets\credentials.json',
             'secrets\wg-audesk.conf',
+            'secrets\apollo-session.dpapi',
             'host-service.log',
             'host-service.log.prev',
             'autolock-state.json'

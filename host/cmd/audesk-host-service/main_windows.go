@@ -13,6 +13,7 @@ import (
 
 	"audesk/host/core"
 	"audesk/host/ipc"
+	"audesk/host/syswin"
 	"audesk/host/wg"
 	"audesk/protocol"
 
@@ -47,7 +48,7 @@ func (m *hostService) Execute(_ []string, r <-chan svc.ChangeRequest, changes ch
 	agent.Start()
 	defer agent.Stop()
 
-	ipcSrv, err := ipc.StartServerWithOperator(m.pipeName, m.operatorSID, agent)
+	ipcSrv, err := ipc.StartServerWithOperator(m.pipeName, m.operatorSID, filepath.Join(dir, syswin.ApolloSessionFile), agent)
 	if err != nil {
 		agent.LogBuffer().Error("ipc", "Failed to start Named Pipe IPC: %v", err)
 		return false, 2
@@ -131,7 +132,7 @@ func main() {
 	agent.Start()
 	defer agent.Stop()
 
-	ipcSrv, err := ipc.StartServerWithOperator(*pipeName, *operatorSID, agent)
+	ipcSrv, err := ipc.StartServerWithOperator(*pipeName, *operatorSID, "", agent)
 	if err != nil {
 		log.Fatalf("start IPC server: %v", err)
 	}

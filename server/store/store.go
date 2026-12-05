@@ -33,6 +33,7 @@ type ClientRecord struct {
 	DeviceName string `json:"device_name"`
 	PairedAt   int64  `json:"paired_at"`
 	LastSeenAt int64  `json:"last_seen_at,omitempty"`
+	stream     *protocol.ClientStreamReport
 }
 
 type HostRecord struct {
@@ -562,19 +563,36 @@ func (s *Store) ListClients(hostID string) ([]protocol.ClientSummary, error) {
 		return nil, errors.New("host not found")
 	}
 	out := make([]protocol.ClientSummary, 0, len(host.Clients))
+	minObservedAt := s.nowFunc().Add(-15 * time.Second).Unix()
 	for _, c := range host.Clients {
 		if c == nil {
 			continue
 		}
-		out = append(out, protocol.ClientSummary{
+		summary := protocol.ClientSummary{
 			ClientCertSHA256: c.CertSHA256,
 			DeviceName:       c.DeviceName,
 			PairedAt:         c.PairedAt,
 			LastSeenAt:       c.LastSeenAt,
-		})
+		}
+		if c.stream != nil && c.stream.ObservedAt >= minObservedAt {
+			summary.Stream = c.stream
+		}
+		out = append(out, summary)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].PairedAt > out[j].PairedAt })
 	return out, nil
+}
+
+func (s *Store) ReportClientStream(hostID, fingerprint string, report protocol.ClientStreamReport) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	host := s.hosts[hostID]
+	if host == nil || host.Clients[fingerprint] == nil {
+		return false
+	}
+	report.ObservedAt = s.nowFunc().Unix()
+	host.Clients[fingerprint].stream = &report
+	return true
 }
 
 // HasAuthorizedClient performs a fast read-locked authorization check under sessionGate (#07).

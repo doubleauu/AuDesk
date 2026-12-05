@@ -36,6 +36,7 @@
             <div class="state">
               <h1 id="valApolloStream">正在检测串流状态</h1>
               <p id="valStreamDetail"></p>
+              <p id="valStreamRoute" hidden></p>
             </div>
             <div class="pair">
               <button class="btn primary" type="button" id="btnOpenInviteOverview" data-open-invite disabled>
@@ -119,13 +120,14 @@
         </section>
         <section class="block" aria-labelledby="clientsTitle">
           <div class="section-head">
-            <h2 id="clientsTitle">已授权设备</h2>
+            <h2 id="clientsTitle">设备列表</h2>
             <button class="btn compact" type="button" id="btnRefreshClients" disabled>刷新列表</button>
           </div>
           <table class="grid-table">
-            <thead><tr><th scope="col">设备名称</th><th scope="col">绑定时间</th><th scope="col">操作</th></tr></thead>
-            <tbody id="clientsList"><tr><td colspan="3">尚未接入 VPS</td></tr></tbody>
+            <thead><tr><th scope="col">设备名称</th><th scope="col">AuDesk 绑定时间</th><th scope="col">Apollo 配对</th><th scope="col">VPS 授权</th><th scope="col">操作</th></tr></thead>
+            <tbody id="clientsList"><tr><td colspan="5">正在读取设备</td></tr></tbody>
           </table>
+          <p class="note" id="deviceSyncNotice" hidden></p>
         </section>
         <section class="block" aria-labelledby="enrollmentHeading">
           <div class="section-head"><h2 id="enrollmentHeading">VPS 接入</h2></div>
@@ -198,18 +200,33 @@
         <section class="block" aria-labelledby="recoveryHeading">
           <div class="section-head"><h2 id="recoveryHeading">恢复操作</h2></div>
           <div class="line-item">
+            <div><strong>Apollo 管理连接</strong><p id="valApolloManagement">尚未连接 Apollo。</p></div>
+            <div class="end">
+              <button class="btn" type="button" id="btnApolloLogin" hidden>重新连接</button>
+              <button class="btn" type="button" id="btnApolloLogout" hidden>忘记登录信息</button>
+            </div>
+          </div>
+          <form class="apollo-login-form" id="apolloLoginForm" hidden>
+            <label class="dialog-field">Apollo 管理用户名<input class="field" id="apolloUsername" autocomplete="off" required></label>
+            <label class="dialog-field">Apollo 管理密码<input class="field" id="apolloPassword" type="password" autocomplete="off" required></label>
+            <button class="btn primary" type="submit" id="btnSubmitApolloLogin">连接并保存</button>
+            <p class="note">Windows 加密保存账号密码，供之后自动重连。</p>
+          </form>
+          <p class="dialog-error" id="apolloLoginError" role="alert" hidden></p>
+          <div class="line-item">
             <div><strong>切回物理屏</strong><p>虚拟屏黑屏或卡住时，将画面切回本机物理屏。</p></div>
             <div class="end"><button class="btn" type="button" id="btnRecoverDisplay" data-recover-display disabled>切回物理屏</button></div>
           </div>
           <div class="line-item">
-            <div><strong>重启 Apollo 服务</strong><p>优先在串流空闲时执行。</p></div>
+            <div><strong>重启 Apollo 服务</strong><p id="valRestartJob" role="status">优先在串流空闲时执行。</p></div>
             <div class="end">
               <button class="btn" type="button" id="btnRestartApollo" disabled>立即重启</button>
               <button class="btn primary" type="button" id="btnRestartApolloIdle" disabled>预约空闲后重启</button>
+              <button class="btn" type="button" id="btnCancelApolloRestart" hidden>取消预约</button>
             </div>
           </div>
           <div class="line-item">
-            <div><strong>重置虚拟屏驱动</strong><p>用来恢复 SudoMaker 虚拟显示设备。</p></div>
+            <div><strong>重置虚拟屏驱动</strong><p id="valVirtualDriver">正在读取 SudoMaker 驱动状态。</p><p id="valVirtualDisplay"></p></div>
             <div class="end"><button class="btn" type="button" id="btnResetVDD" disabled>重置虚拟屏</button></div>
           </div>
           <div class="line-item">
@@ -221,12 +238,13 @@
 
       <section class="page-view" id="logs" tabindex="-1" hidden>
         <header class="page-head">
-          <div><h1>日志</h1><p>查看 AuDesk 后台服务、配对、局域网探测与恢复操作。</p></div>
+          <div><h1>日志</h1><p>自动刷新 AuDesk 事件与经过安全筛选的 Apollo 串流、虚拟屏诊断。</p></div>
           <div class="actions">
             <button class="btn" type="button" id="btnCopyLogs" disabled>复制脱敏日志</button>
             <button class="btn primary" type="button" id="btnRefreshLogs">刷新</button>
           </div>
         </header>
+        <p class="note" id="apolloLogNotice" hidden></p>
         <div class="toolbar">
           <label for="logFilter">组件</label>
           <select class="field" id="logFilter">
@@ -234,13 +252,14 @@
             <option value="ipc">ipc</option><option value="enroll">enroll</option>
             <option value="config">config</option><option value="pair">pair</option>
             <option value="lan">lan</option><option value="hook">hook</option>
-            <option value="apollo">apollo</option><option value="display">display</option>
+            <option value="apollo">AuDesk 的 Apollo 操作</option><option value="apollo-native">Apollo 原生诊断</option>
+            <option value="display">display</option>
           </select>
         </div>
         <div class="log-surface" id="logBox">
-          <table class="grid-table log-grid">
-            <thead><tr><th scope="col">时间</th><th scope="col">级别</th><th scope="col">组件</th><th scope="col">事件</th></tr></thead>
-            <tbody id="logRows"><tr><td colspan="4">暂无日志记录</td></tr></tbody>
+          <table class="grid-table log-grid" role="table" aria-label="诊断日志">
+            <thead role="rowgroup"><tr role="row"><th scope="col">时间</th><th scope="col">级别</th><th scope="col">组件</th><th scope="col">事件</th></tr></thead>
+            <tbody id="logRows" role="rowgroup"><tr role="row"><td role="cell" colspan="4">暂无日志记录</td></tr></tbody>
           </table>
         </div>
       </section>

@@ -254,6 +254,18 @@ function Resolve-ApolloInstallerFile {
     throw ("Failed to download and verify official Apollo installer from all sources ({0})." -f ($errors -join '; '))
 }
 
+function Get-ApolloVirtualDisplayState {
+    try {
+        $devices = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPClass = 'Display' AND Present = TRUE" -ErrorAction Stop |
+            Where-Object { $_.HardwareID -contains 'root\sudomaker\sudovda' -or $_.HardwareID -contains 'sudomaker\sudovda' })
+        if ($devices.Count -eq 0) { return 'missing' }
+        if (@($devices | Where-Object { $_.ConfigManagerErrorCode -ne 0 }).Count -gt 0) { return 'not_ready' }
+        return 'ready'
+    } catch {
+        return 'unknown'
+    }
+}
+
 function Invoke-ApolloInstallation {
     [CmdletBinding()]
     param(
@@ -271,7 +283,8 @@ function Invoke-ApolloInstallation {
         [int]$ServiceWaitSeconds = 20,
         [scriptblock]$ServiceProbe,
         [scriptblock]$UninstallKeyProbe,
-        [scriptblock]$InstallerRunner
+        [scriptblock]$InstallerRunner,
+        [scriptblock]$DriverProbe
     )
 
     if (-not $ApolloDir) { $ApolloDir = Get-DefaultApolloDir }
@@ -331,9 +344,11 @@ function Invoke-ApolloInstallation {
             throw "Apollo installer finished, but neither ApolloService nor $ApolloDir\sunshine.exe was detected."
         }
 
+        $driverState = if ($DriverProbe) { & $DriverProbe } else { Get-ApolloVirtualDisplayState }
         return [pscustomobject]@{
             Status    = 'Installed'
             Installed = $true
+            DriverState = $driverState
             Source    = $resolved.Source
             Path      = $ApolloDir
             Sha256    = $resolved.Sha256
@@ -357,4 +372,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         -PreferCnbMirror:$PreferCnbMirror -DownloadOnly:$DownloadOnly `
         -AllowLoopbackHttpForTest:$AllowLoopbackHttpForTest
     Write-Host $result.Message
+    if ($result.Installed -and $result.DriverState -ne 'ready') {
+        Write-Warning "Apollo virtual display driver was not confirmed ready ($($result.DriverState))."
+    }
 }

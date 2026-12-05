@@ -4,6 +4,8 @@
   let currentDash = null;
   let allLogs = [];
   let logError = '';
+  let logsLoading = false;
+  let apolloLoginBusy = false;
   let qrTimer = null;
   let qrExpiresAt = 0;
   let qrRequest = 0;
@@ -23,6 +25,8 @@
   let dashboardApplied = 0;
   let clientRequest = 0;
   let activePage = 'overview';
+  let lastClientRefresh = 0;
+  let renderedDevices = '';
 
   const $ = (id) => document.getElementById(id);
 
@@ -184,16 +188,18 @@
     setStatus('badgeApollo', serviceLabels[apollo.service_state] || '状态未知', apollo.service_state === 'running' ? 'ok' : 'warn');
     $('valApolloInstalled').textContent = apollo.installed ? '已安装' : '未检测到';
     const stream = streamState(apollo);
+    $('valStreamRoute').hidden = stream !== 'active';
     if (stream === 'active') {
       const ports = apollo.active_udp_ports?.join('、');
-      $('valApolloStream').textContent = '串流进行中';
-      $('valStreamDetail').textContent = ports ? `检测到串流 UDP 端口 ${ports}，本次线路未识别。` : '本次线路未识别。';
+      $('valApolloStream').textContent = apollo.session_source === 'apollo' ? '串流进行中' : '检测到串流端口活动';
+      $('valStreamDetail').textContent = ports ? `Apollo 占用媒体 UDP 端口 ${ports}。` : 'Apollo 已确认客户端会话。';
     } else if (stream === 'idle') {
       $('valApolloStream').textContent = '串流空闲';
-      $('valStreamDetail').textContent = '当前未检测到串流使用的 UDP 端口。';
+      $('valStreamDetail').textContent = apollo.session_source === 'apollo'
+        ? 'Apollo 已确认无连接，媒体端口空闲。' : 'Apollo 服务未运行，媒体端口空闲。';
     } else {
       $('valApolloStream').textContent = '串流状态未知';
-      $('valStreamDetail').textContent = '执行恢复操作前请确认当前连接状态。';
+      $('valStreamDetail').textContent = '在故障恢复中连接本机 Apollo，可确认实际会话状态。';
     }
     $('valHostName').textContent = cfg.host_name || '本机';
     $('valApolloCert').textContent = shortHash(apollo.cert_sha256);
@@ -256,7 +262,7 @@
     setControlsDisabled(['btnOpenEnroll', 'btnEnroll'], !connected || enrollmentBusy);
     $('btnCancelEnroll').disabled = enrollmentBusy;
     $('btnUnenroll').disabled = !connected || !cfg.enrolled || enrollmentBusy;
-    $('btnRefreshClients').disabled = !connected || !cfg.enrolled || enrollmentBusy;
+    $('btnRefreshClients').disabled = !connected || enrollmentBusy;
     $('btnProbeServer').disabled = !connected || !cfg.server_url;
     $('btnSaveSettings').disabled = !connected;
     updateInviteControls();
@@ -268,6 +274,29 @@
     $('recoveryNoticeTitle').textContent = stream === 'unknown' ? '无法确认串流状态' : '检测到活跃串流';
     $('btnRestartApollo').textContent = stream === 'idle' ? '立即重启' : '重启选项';
     $('btnResetVDD').textContent = stream === 'idle' ? '重置虚拟屏' : '重置选项';
+    const restart = st.apollo_restart || {};
+    const restartLabels = {
+      waiting: '已预约，等待确认空闲', running: '正在重启 Apollo', cancelled: '重启预约已取消',
+      succeeded: 'Apollo 已重启', failed: 'Apollo 重启未完成',
+    };
+    $('valRestartJob').textContent = [restartLabels[restart.state] || '优先在串流空闲时执行。', restart.message].filter(Boolean).join(' · ');
+    $('btnCancelApolloRestart').hidden = restart.state !== 'waiting';
+    $('btnCancelApolloRestart').disabled = !connected || !!agent.sandbox_mode;
+    if (restart.state === 'waiting' || restart.state === 'running') {
+      setControlsDisabled(['btnRestartApollo', 'btnRestartApolloIdle'], true);
+    }
+    if (restart.state === 'running' || stream === 'unknown') $('btnResetVDD').disabled = true;
+    renderApolloLogin();
+    const driverLabels = { ready: '就绪', missing: '未找到', not_ready: '未就绪', failed: '初始化失败',
+      incompatible: '驱动版本不兼容', watchdog_failed: '驱动监视失败', unknown: '未知' };
+    $('valVirtualDriver').textContent = `Windows 驱动 · ${driverLabels[apollo.driver_pnp] || '未知'}　Apollo 驱动 · ${driverLabels[apollo.driver_apollo] || '未知'}`;
+    const displayLabels = { created: '虚拟屏已创建', removed: '虚拟屏已移除', failed: '虚拟屏创建或恢复失败' };
+    $('valVirtualDisplay').textContent = [displayLabels[apollo.virtual_display] || '暂无可确认的虚拟屏事件', apollo.display_name]
+      .filter(Boolean).join(' · ');
+    if (displayLabels[apollo.virtual_display]) $('valVirtualDisplay').textContent = '最近事件 · ' + $('valVirtualDisplay').textContent;
+    if (apollo.headless) $('valVirtualDisplay').textContent += ' · 已开启无头模式';
+    setMessage('apolloLogNotice', connected && !agent.sandbox_mode && apollo.log_readable === false
+      ? '无法读取 Apollo 原生日志，请检查 Apollo 是否已启动以及日志路径。' : '');
     const family = $('selWGFamily');
     const endpoints = { ipv6: cfg.wg_endpoint_ipv6, ipv4: cfg.wg_endpoint_ipv4 };
     for (const option of family.options) {
@@ -340,20 +369,31 @@
     const body = $('clientsList');
     const request = ++clientRequest;
     if (!currentDash) return;
+    lastClientRefresh = Date.now();
     if (!currentDash.service_connected) {
-      setTableStatus(body, 3, '后台服务未连接');
-      return;
-    }
-    if (!currentDash.status.agent.config.enrolled) {
-      setTableStatus(body, 3, '尚未接入 VPS');
+      updateStreamReports([]);
+      renderedDevices = '';
+      setMessage('deviceSyncNotice');
+      setTableStatus(body, 5, '后台服务未连接');
       return;
     }
     const epoch = enrollmentEpoch;
     try {
-      const clients = (await api().ListClients()) || [];
+      const result = await api().ListDevices();
       if (epoch !== enrollmentEpoch || request !== clientRequest) return;
+      const clients = result.devices || [];
+      updateStreamReports(clients);
+      const notices = [];
+      if (result.apollo_source === 'unavailable') notices.push('暂时无法读取本机 Apollo 配对记录。');
+      if (result.vps_source === 'unavailable') notices.push('暂时无法读取 VPS 授权，Apollo 记录仍可查看。');
+      setMessage('deviceSyncNotice', notices.join(' '));
+      // Stream reports update their timestamps even when the displayed data
+      // stays the same. Avoid replacing the table and disrupting keyboard focus.
+      const snapshot = JSON.stringify(clients, (key, value) => key === 'observed_at' ? undefined : value);
+      if (snapshot === renderedDevices) return;
+      renderedDevices = snapshot;
       if (clients.length === 0) {
-        setTableStatus(body, 3, '暂无绑定设备');
+        setTableStatus(body, 5, '暂无可显示的设备');
         return;
       }
       const rows = clients.map((c) => {
@@ -364,43 +404,91 @@
         const fingerprint = document.createElement('small');
         fingerprint.textContent = `证书 ${shortHash(c.client_cert_sha256)}`;
         name.append(title, fingerprint);
+        const report = formatStreamReport(c.stream);
+        if (report) {
+          const route = document.createElement('small');
+          route.textContent = report;
+          name.appendChild(route);
+        }
         const paired = document.createElement('td');
         paired.textContent = fmtTime(c.paired_at);
+        const apolloPair = document.createElement('td');
+        const pairedLabels = { paired: '已配对', unpaired: '未配对', unknown: '无法确认' };
+        apolloPair.textContent = c.vps_authorization === 'none' && c.apollo_pairing === 'paired'
+          ? '仅 Apollo 配对' : pairedLabels[c.apollo_pairing] || '无法确认';
+        const authorization = document.createElement('td');
+        const authorizationLabels = { authorized: '已授权', none: '未授权', unknown: '无法确认' };
+        authorization.textContent = authorizationLabels[c.vps_authorization] || '无法确认';
         const action = document.createElement('td');
+        row.append(name, paired, apolloPair, authorization, action);
+        if (c.vps_authorization !== 'authorized') {
+          action.textContent = '只读';
+          return row;
+        }
         const revokeBtn = document.createElement('button');
         revokeBtn.className = 'btn danger compact';
         revokeBtn.type = 'button';
         revokeBtn.textContent = '撤销授权';
         revokeBtn.addEventListener('click', async () => {
-          if (!window.confirm(`确定撤销设备「${c.device_name}」的 AuDesk 访问权限？\n\n此操作只撤销 AuDesk 控制面的设备授权。GOST 中转不校验客户端证书。要切断该设备的远程中转和局域网访问，请同时在 Apollo Web 管理台移除其配对。`)) return;
+          if (!currentDash?.status?.apollo?.web_signed_in) {
+            window.location.hash = 'recovery';
+            return;
+          }
+          if (!window.confirm(`确定解除设备「${c.device_name}」的 Apollo 配对并撤销 AuDesk 授权？此设备正在串流时会断开连接。`)) return;
+          revokeBtn.disabled = true;
           try {
             await api().RevokeClient(c.client_cert_sha256);
-            showToast('已撤销 AuDesk 授权。请在 Apollo Web 管理台移除该设备配对。');
-            refreshClients();
+            showToast('已解除 Apollo 配对并撤销 AuDesk 授权');
           } catch (e) {
             showToast('撤销失败: ' + e, true);
+          } finally {
+            revokeBtn.disabled = false;
+            refreshClients();
           }
         });
         action.appendChild(revokeBtn);
-        row.append(name, paired, action);
         return row;
       });
       body.replaceChildren(...rows);
     } catch (e) {
       if (epoch === enrollmentEpoch && request === clientRequest) {
-        setTableStatus(body, 3, '获取设备列表失败: ' + e);
+        updateStreamReports([]);
+        renderedDevices = '';
+        setMessage('deviceSyncNotice');
+        setTableStatus(body, 5, '获取设备列表失败: ' + e);
       }
     }
   }
 
+  function formatStreamReport(report) {
+    const labels = { direct: '直连', relay_ipv4: 'VPS IPv4 中继', relay_ipv6: 'VPS IPv6 中继' };
+    const label = labels[report?.route];
+    if (!label) return '';
+    const fields = [label];
+    if (Number.isInteger(report.control_rtt_ms)) fields.push(`控制通道 RTT ${report.control_rtt_ms} ms`);
+    if (Number.isInteger(report.frame_loss_bp)) fields.push(`网络丢帧 ${(report.frame_loss_bp / 100).toFixed(2)}%`);
+    return fields.join(' · ');
+  }
+
+  function updateStreamReports(clients) {
+    const reports = clients.map((client) => formatStreamReport(client.stream)).filter(Boolean);
+    const text = reports.length ? '客户端上报 · ' + reports.join(' / ') : '暂未收到客户端的串流线路报告。';
+    $('valStreamRoute').textContent = text;
+  }
+
   async function refreshLogs() {
-    if (!api()) return;
+    if (!api() || logsLoading) return;
+    logsLoading = true;
     try {
-      allLogs = (await api().GetLogs()) || [];
+      const entries = (await api().GetLogs()) || [];
+      if (!logError && JSON.stringify(entries) === JSON.stringify(allLogs)) return;
+      allLogs = entries;
       logError = '';
     } catch (_) {
       allLogs = [];
       logError = '后台服务未连接，暂无日志';
+    } finally {
+      logsLoading = false;
     }
     renderLogs();
   }
@@ -418,11 +506,16 @@
       setTableStatus(body, 4, logError || '暂无日志记录');
       return;
     }
+    const box = $('logBox');
+    const oldTop = box.scrollTop;
+    const follow = box.scrollHeight - box.clientHeight - oldTop < 24;
     const rows = entries.map((entry) => {
       const row = document.createElement('tr');
+      row.setAttribute('role', 'row');
       const level = (entry.level || '').toLowerCase();
       [entry.timestamp, entry.level, entry.component, entry.message].forEach((value, column) => {
         const cell = document.createElement('td');
+        cell.setAttribute('role', 'cell');
         cell.textContent = value || '--';
         if (column === 1) cell.className = level === 'error' ? 'level error' : level === 'warn' ? 'level warn' : 'level';
         row.appendChild(cell);
@@ -430,7 +523,7 @@
       return row;
     });
     body.replaceChildren(...rows);
-    $('logBox').scrollTop = $('logBox').scrollHeight;
+    box.scrollTop = follow ? box.scrollHeight : oldTop;
   }
 
   // Active stream guard modal
@@ -441,6 +534,7 @@
     const forceBtn = $('btnGuardForce');
     const cancelBtn = $('btnGuardCancel');
     waitBtn.hidden = !showWaitIdle;
+    forceBtn.hidden = !onForce;
 
     const close = () => closeDialog('guardModal');
     cancelBtn.onclick = close;
@@ -542,7 +636,8 @@
       appliedCfgVersion = -1;
       $('inEnrollToken').value = '';
       $('inApolloCert').value = '';
-      setTableStatus($('clientsList'), 3, '尚未接入 VPS');
+      renderedDevices = '';
+      setTableStatus($('clientsList'), 5, '正在读取设备');
       resetInvite();
       closeDialog('enrollDialog');
       showToast('已解除本机注册');
@@ -550,6 +645,7 @@
       setMessage('enrollError', String(err));
     } finally {
       await refreshDashboard();
+      if (activePage === 'devices') refreshClients();
       setEnrollmentBusy(false);
     }
   });
@@ -743,11 +839,59 @@
     }
   });
 
+  function renderApolloLogin() {
+    const apollo = currentDash?.status?.apollo || {};
+    const available = currentDash?.service_connected && !currentDash.status.agent.sandbox_mode;
+    const saved = !!apollo.web_credentials_saved;
+    const connected = !!apollo.web_signed_in;
+    $('apolloLoginForm').hidden = !available || saved;
+    $('btnApolloLogin').hidden = !available || !saved || connected;
+    $('btnApolloLogout').hidden = !available || (!saved && !connected);
+    setControlsDisabled(['btnApolloLogin', 'btnApolloLogout', 'btnSubmitApolloLogin'], apolloLoginBusy);
+    $('valApolloManagement').textContent = connected
+      ? (saved ? '已连接，登录信息已加密保存。' : '已连接。填写一次账号密码即可启用自动重连。')
+      : (saved ? '已保存登录信息，可以直接重新连接。' : '首次连接时填写本机 Apollo 的管理账号与密码。');
+  }
+
+  async function runApolloLoginAction(action) {
+    if (apolloLoginBusy) return;
+    apolloLoginBusy = true;
+    renderApolloLogin();
+    setMessage('apolloLoginError');
+    try {
+      await action();
+      $('apolloUsername').value = '';
+    } catch (error) {
+      setMessage('apolloLoginError', String(error));
+    } finally {
+      await refreshDashboard();
+      apolloLoginBusy = false;
+      renderApolloLogin();
+    }
+  }
+
+  $('btnApolloLogin').addEventListener('click', () => runApolloLoginAction(() => api().LoginApollo('', '')));
+  $('btnApolloLogout').addEventListener('click', () => runApolloLoginAction(() => api().LogoutApollo()));
+  $('apolloLoginForm').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const password = $('apolloPassword').value;
+    $('apolloPassword').value = '';
+    return runApolloLoginAction(() => api().LoginApollo($('apolloUsername').value, password));
+  });
+  $('btnCancelApolloRestart').addEventListener('click', async () => {
+    try {
+      await api().CancelApolloRestart();
+      await refreshDashboard();
+    } catch (error) {
+      showToast(String(error), true);
+    }
+  });
+
   document.querySelectorAll('[data-recover-display]').forEach((button) => {
     button.addEventListener('click', async () => {
       try {
         await api().RecoverDisplay();
-        showToast('已触发切回内置物理屏幕');
+        showToast('Windows 已确认切回本机屏幕');
       } catch (e) {
         showToast('切换失败: ' + e, true);
       }
@@ -769,21 +913,21 @@
             showToast('预约失败: ' + e, true);
           }
         },
-        onForce: async () => {
+        onForce: stream === 'active' ? async () => {
           try {
             await api().RestartApollo(true, false);
-            showToast('ApolloService 已重启');
+            showToast('已开始重启 Apollo');
             refreshDashboard();
           } catch (e) {
             showToast('重启失败: ' + e, true);
           }
-        },
+        } : null,
       });
       return;
     }
     try {
       await api().RestartApollo(false, false);
-      showToast('ApolloService 已安全重启');
+      showToast('已开始重启 Apollo');
       refreshDashboard();
     } catch (e) {
       showToast('重启失败: ' + e, true);
@@ -793,7 +937,8 @@
   $('btnRestartApolloIdle').addEventListener('click', async () => {
     try {
       await api().RestartApollo(false, true);
-      showToast('已预约：检测到串流空闲 3 秒后自动重启 Apollo');
+      showToast('已预约，确认空闲后重启 Apollo');
+      refreshDashboard();
     } catch (e) {
       showToast('预约失败: ' + e, true);
     }
@@ -842,5 +987,14 @@
   bindTheme();
   navigate();
   refreshDashboard();
-  setInterval(refreshDashboard, 3000);
+  setInterval(async () => {
+    await refreshDashboard();
+    if (activePage === 'logs') await refreshLogs();
+    const showingStream = activePage === 'overview' && currentDash?.status?.agent?.config?.enrolled &&
+      streamState(currentDash.status.apollo || {}) === 'active';
+    if ((activePage === 'devices' || showingStream) && currentDash?.service_connected &&
+        !enrollmentBusy && Date.now() - lastClientRefresh >= 6000) {
+      await refreshClients();
+    }
+  }, 3000);
 })();

@@ -231,6 +231,12 @@ func (a *App) ListClients() ([]protocol.ClientSummary, error) {
 	return a.ipcClient.ListClients(ctx)
 }
 
+func (a *App) ListDevices() (ipc.DeviceList, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return a.ipcClient.ListDevices(ctx)
+}
+
 func (a *App) ReconnectWireGuard(family string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -244,9 +250,27 @@ func (a *App) UnenrollHost(forceLocal bool) error {
 }
 
 func (a *App) RevokeClient(certSHA256 string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	return a.ipcClient.RevokeClient(ctx, certSHA256)
+}
+
+func (a *App) LoginApollo(username, password string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	return a.ipcClient.LoginApollo(ctx, username, password)
+}
+
+func (a *App) LogoutApollo() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return a.ipcClient.LogoutApollo(ctx)
+}
+
+func (a *App) CancelApolloRestart() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return a.ipcClient.CancelApolloRestart(ctx)
 }
 
 func (a *App) ProbeServer() (int64, error) {
@@ -271,7 +295,9 @@ func (a *App) RecoverDisplay() error {
 	if !strings.EqualFold(a.pipeName, ipc.DefaultPipeName) {
 		return errors.New("local display recovery requires the production AuDesk service")
 	}
-	if err := syswin.SwitchToInternalDisplay(); err != nil {
+	displayCtx, cancelDisplay := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancelDisplay()
+	if err := syswin.SwitchToInternalDisplay(displayCtx); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)

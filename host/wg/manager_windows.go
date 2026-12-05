@@ -59,7 +59,7 @@ func ProtectSecrets(dir string) error {
 	if err := setSecretACL(dir, secretDirSDDL); err != nil {
 		return err
 	}
-	for _, file := range []string{"credentials.json", TunnelName + ".conf"} {
+	for _, file := range []string{"credentials.json", TunnelName + ".conf", "apollo-session.dpapi"} {
 		if err := setSecretACL(filepath.Join(dir, file), secretFileSDDL); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}

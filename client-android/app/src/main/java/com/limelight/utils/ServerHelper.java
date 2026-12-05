@@ -121,12 +121,13 @@ public class ServerHelper {
         return createStartIntent(parent, app, computer, managerBinder.getUniqueId(), withVDisplay,
                 computer.activeAddress, computer.httpsPort, computer.portOffset,
                 computer.viaAuDeskRelay && computer.activeAddress != null ?
-                        computer.activeAddress.port - computer.portOffset : 0);
+                        computer.activeAddress.port - computer.portOffset : 0, null);
     }
 
     private static Intent createStartIntent(Activity parent, NvApp app, ComputerDetails computer,
                                             String uniqueId, boolean withVDisplay,
-                                            ComputerDetails.AddressTuple address, int httpsPort, int portOffset, int apolloHttpPort) {
+                                            ComputerDetails.AddressTuple address, int httpsPort, int portOffset, int apolloHttpPort,
+                                            RouteStep selectedRoute) {
         Intent gameIntent = null;
         PreferenceConfiguration prefConfig = PreferenceConfiguration.readPreferences(parent);
         // Try to add secondary DisplayContext if supported and connected
@@ -142,6 +143,9 @@ public class ServerHelper {
         gameIntent.putExtra(Game.EXTRA_HOST, address.address);
         gameIntent.putExtra(Game.EXTRA_PORT_OFFSET, portOffset);
         gameIntent.putExtra(Game.EXTRA_APOLLO_HTTP_PORT, apolloHttpPort);
+        if (selectedRoute != null) {
+            gameIntent.putExtra(Game.EXTRA_AUDESK_STREAM_ROUTE, selectedRoute.name());
+        }
         gameIntent.putExtra(Game.EXTRA_PORT, address.port);
         gameIntent.putExtra(Game.EXTRA_HTTPS_PORT, httpsPort);
         gameIntent.putExtra(Game.EXTRA_APP_NAME, app.getAppName());
@@ -217,7 +221,7 @@ public class ServerHelper {
         if (!ApolloRouteSelector.appliesTo(computer.serverCert)) {
             if (originalRouteAvailable) {
                 parent.startActivity(createStartIntent(parent, app, computer, uniqueId, withVDisplay,
-                        computer.activeAddress, computer.httpsPort, 0, 0));
+                        computer.activeAddress, computer.httpsPort, 0, 0, null));
             } else {
                 Toast.makeText(parent, parent.getString(R.string.pair_pc_offline), Toast.LENGTH_SHORT).show();
             }
@@ -311,7 +315,8 @@ public class ServerHelper {
                         Toast.LENGTH_SHORT).show();
                 int offset = route == null ? 0 : route.portOffset;
                 parent.startActivity(createStartIntent(parent, app, target, uniqueId, withVDisplay,
-                        address, httpsPort, offset, route == null ? 0 : address.port - offset));
+                        address, httpsPort, offset, route == null ? 0 : address.port - offset,
+                        route == null ? null : route.step));
                 notifyDone.run();
             });
         }, "Apollo route preparation");

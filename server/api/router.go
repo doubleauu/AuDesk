@@ -85,8 +85,29 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/clients", s.handleListClients)
 	s.mux.HandleFunc("DELETE /api/v2/hosts/{hostId}/clients/{clientId}", s.handleRevokeClient)
 	s.mux.HandleFunc("DELETE /api/v2/hosts/{hostId}/clients/self", s.handleRevokeSelf)
+	s.mux.HandleFunc("PUT /api/v2/hosts/{hostId}/clients/self/stream", s.handleReportClientStream)
 	s.mux.HandleFunc("PUT /api/v2/hosts/{hostId}/lan", s.handlePublishLAN)
 	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/lan", s.handleGetLAN)
+}
+
+func (s *Server) handleReportClientStream(w http.ResponseWriter, r *http.Request) {
+	host, fingerprint, body, ok := s.authClient(w, r)
+	if !ok {
+		return
+	}
+	var report protocol.ClientStreamReport
+	if len(body) > 512 || json.Unmarshal(body, &report) != nil ||
+		(report.Route != "direct" && report.Route != "relay_ipv4" && report.Route != "relay_ipv6") ||
+		(report.FrameLossBP != nil && (*report.FrameLossBP < 0 || *report.FrameLossBP > 10000)) ||
+		(report.ControlRTTMS != nil && (*report.ControlRTTMS < 0 || *report.ControlRTTMS > 60000)) {
+		writeError(w, http.StatusBadRequest, "invalid stream sample")
+		return
+	}
+	if !s.store.ReportClientStream(host.HostID, fingerprint, report) {
+		writeError(w, http.StatusUnauthorized, "client authorization not found")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {

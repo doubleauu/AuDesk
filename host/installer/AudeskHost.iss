@@ -632,8 +632,12 @@ begin
     Exit;
   end;
   for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+  begin
     if Pos('Optional official Apollo installation did not complete', Output.StdOut[I]) > 0 then
-      ApolloWarningMsg := 'Optional Apollo installation failed. AuDesk Host installation continued.';
+      ApolloWarningMsg := 'Optional Apollo installation failed. AuDesk Host installation continued.'
+    else if (Trim(Output.StdOut[I]) = 'APOLLO_VDD_NOT_CONFIRMED') and (ApolloWarningMsg = '') then
+      ApolloWarningMsg := 'Apollo 已安装，但未能确认 SudoVDA 虚拟显示驱动已就绪。请在控制面板的故障恢复页检查驱动状态。';
+  end;
   HostInstallSucceeded := True;
 end;
 

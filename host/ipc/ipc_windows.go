@@ -12,7 +12,9 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"audesk/host/core"
@@ -56,6 +58,7 @@ type StatusPayload struct {
 	LANInterfaces []string            `json:"lan_interfaces"`
 	ServicePID    int                 `json:"service_pid"`
 	PipeName      string              `json:"pipe_name"`
+	ApolloRestart RestartStatus       `json:"apollo_restart"`
 }
 
 type EnrollPayload struct {
@@ -84,17 +87,22 @@ type HookEventPayload struct {
 }
 
 type Server struct {
-	pipeName string
-	agent    *core.Agent
-	listener net.Listener
-	httpSrv  *http.Server
+	pipeName      string
+	agent         *core.Agent
+	listener      net.Listener
+	httpSrv       *http.Server
+	apollo        syswin.ApolloWebSession
+	actionMu      sync.Mutex
+	restart       RestartStatus
+	cancelRestart context.CancelFunc
+	pairMu        sync.Mutex
 }
 
 func StartServer(pipeName string, agent *core.Agent) (*Server, error) {
-	return StartServerWithOperator(pipeName, "", agent)
+	return StartServerWithOperator(pipeName, "", "", agent)
 }
 
-func StartServerWithOperator(pipeName, operatorSID string, agent *core.Agent) (*Server, error) {
+func StartServerWithOperator(pipeName, operatorSID, apolloSessionPath string, agent *core.Agent) (*Server, error) {
 	sandbox := agent.Snapshot().SandboxMode
 	if pipeName == "" {
 		pipeName = DefaultPipeName
@@ -129,6 +137,11 @@ func StartServerWithOperator(pipeName, operatorSID string, agent *core.Agent) (*
 		agent:    agent,
 		listener: ln,
 	}
+	if !sandbox && apolloSessionPath != "" {
+		if err := s.apollo.Restore(apolloSessionPath); err != nil {
+			agent.LogBuffer().Warn("apollo", "Could not restore the saved Apollo management session")
+		}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", s.handleStatus)
 	mux.HandleFunc("GET /logs", s.handleLogs)
@@ -138,9 +151,13 @@ func StartServerWithOperator(pipeName, operatorSID string, agent *core.Agent) (*
 	mux.HandleFunc("POST /settings", s.handleSettings)
 	mux.HandleFunc("POST /pair-code", s.handlePairCode)
 	mux.HandleFunc("GET /clients", s.handleClients)
+	mux.HandleFunc("GET /devices", s.handleDevices)
 	mux.HandleFunc("DELETE /clients/{id}", s.handleRevokeClient)
+	mux.HandleFunc("POST /apollo/session", s.handleApolloLogin)
+	mux.HandleFunc("DELETE /apollo/session", s.handleApolloLogout)
 	mux.HandleFunc("POST /actions/probe-server", s.handleProbeServer)
 	mux.HandleFunc("POST /actions/restart-apollo", s.handleRestartApollo)
+	mux.HandleFunc("DELETE /actions/restart-apollo", s.handleCancelApolloRestart)
 	mux.HandleFunc("POST /actions/reset-vdd", s.handleResetVDD)
 	mux.HandleFunc("POST /actions/recover-display", s.handleRecoverDisplay)
 	mux.HandleFunc("POST /events/hook", s.handleHookEvent)
@@ -156,13 +173,14 @@ func StartServerWithOperator(pipeName, operatorSID string, agent *core.Agent) (*
 }
 
 func (s *Server) Close() error {
+	s.cancelPendingRestart()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = s.httpSrv.Shutdown(ctx)
 	return s.listener.Close()
 }
 
-func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	cands, _ := lan.ListCandidates()
 	names := make([]string, 0, len(cands))
 	seen := make(map[string]bool)
@@ -173,16 +191,31 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	status := s.agent.Snapshot()
+	ctx, cancel := context.WithTimeout(r.Context(), 1300*time.Millisecond)
+	defer cancel()
+	var web *syswin.ApolloWebSession
+	if !status.SandboxMode {
+		web = &s.apollo
+	}
 	writeJSON(w, http.StatusOK, StatusPayload{
 		Agent:         status,
-		Apollo:        syswin.DetectApolloStatus(status.SandboxMode),
+		Apollo:        syswin.ReadApolloStatus(ctx, web, status.SandboxMode),
 		LANInterfaces: names,
 		PipeName:      s.pipeName,
+		ApolloRestart: s.restartSnapshot(),
 	})
 }
 
 func (s *Server) handleLogs(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"entries": s.agent.Logs()})
+	entries := s.agent.Logs()
+	if !s.agent.Snapshot().SandboxMode {
+		native, err := syswin.ReadApolloLog(syswin.ApolloInstallDir())
+		if err == nil {
+			entries = append(entries, native...)
+			sort.SliceStable(entries, func(i, j int) bool { return entries[i].Timestamp < entries[j].Timestamp })
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 }
 
 func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
@@ -191,6 +224,8 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid enroll JSON")
 		return
 	}
+	s.pairMu.Lock()
+	defer s.pairMu.Unlock()
 	if strings.TrimSpace(req.ApolloCertSHA256) == "" {
 		if fp, err := syswin.ReadApolloCertFingerprint("", s.agent.Snapshot().SandboxMode); err == nil {
 			req.ApolloCertSHA256 = fp
@@ -226,6 +261,8 @@ func (s *Server) handleReconnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUnenroll(w http.ResponseWriter, r *http.Request) {
+	s.pairMu.Lock()
+	defer s.pairMu.Unlock()
 	if err := s.agent.Unenroll(r.Context(), r.URL.Query().Get("force") == "1"); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -264,11 +301,52 @@ func (s *Server) handleClients(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !s.agent.Snapshot().SandboxMode {
+		fingerprints := make([]string, 0, len(clients))
+		for _, client := range clients {
+			fingerprints = append(fingerprints, client.ClientCertSHA256)
+		}
+		pairs, _ := s.apollo.ClientPairs(r.Context(), fingerprints)
+		for i := range clients {
+			clients[i].ApolloPairing = pairs[clients[i].ClientCertSHA256]
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"clients": clients})
 }
 
 func (s *Server) handleRevokeClient(w http.ResponseWriter, r *http.Request) {
-	if err := s.agent.RevokeClient(r.Context(), r.PathValue("id")); err != nil {
+	if s.agent.Snapshot().SandboxMode {
+		writeErr(w, http.StatusForbidden, "Apollo device management is disabled in sandbox mode")
+		return
+	}
+	fingerprint, err := protocol.NormalizeFingerprint(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid client certificate fingerprint")
+		return
+	}
+	s.pairMu.Lock()
+	defer s.pairMu.Unlock()
+	clients, err := s.agent.ListClients(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "could not confirm AuDesk device authorization")
+		return
+	}
+	authorized := false
+	for _, client := range clients {
+		if client.ClientCertSHA256 == fingerprint {
+			authorized = true
+			break
+		}
+	}
+	if !authorized {
+		writeErr(w, http.StatusNotFound, "device is no longer authorized by AuDesk")
+		return
+	}
+	if err := s.apollo.RevokeClient(r.Context(), fingerprint); err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err := s.agent.RevokeClient(r.Context(), fingerprint); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -284,52 +362,27 @@ func (s *Server) handleProbeServer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]int64{"rtt_ms": rtt})
 }
 
-func (s *Server) handleRestartApollo(w http.ResponseWriter, r *http.Request) {
-	if s.agent.Snapshot().SandboxMode {
-		writeErr(w, http.StatusForbidden, "Apollo and display actions are disabled in sandbox mode")
-		return
-	}
-	var opt ActionOptions
-	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&opt)
-	if opt.WaitIdle {
-		go func() {
-			s.agent.LogBuffer().Info("apollo", "Scheduled safe Apollo restart when stream becomes idle")
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-			defer cancel()
-			if err := syswin.WaitIdleAndRestartApollo(ctx); err != nil {
-				s.agent.LogBuffer().Error("apollo", "Idle restart failed: %v", err)
-			} else {
-				s.agent.LogBuffer().Info("apollo", "ApolloService restarted after becoming idle")
-			}
-		}()
-		writeJSON(w, http.StatusAccepted, map[string]string{"status": "scheduled_when_idle"})
-		return
-	}
-	if err := syswin.RestartApolloService(r.Context(), opt.Force); err != nil {
-		code := http.StatusInternalServerError
-		if errors.Is(err, syswin.ErrStreamActive) || errors.Is(err, syswin.ErrStreamStateUnknown) {
-			code = http.StatusConflict
-		}
-		writeErr(w, code, err.Error())
-		return
-	}
-	s.agent.LogBuffer().Info("apollo", "ApolloService restarted safely")
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
 func (s *Server) handleResetVDD(w http.ResponseWriter, r *http.Request) {
 	if s.agent.Snapshot().SandboxMode {
 		writeErr(w, http.StatusForbidden, "Apollo and display actions are disabled in sandbox mode")
 		return
 	}
 	var opt ActionOptions
-	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&opt)
-	if err := syswin.ResetVirtualDisplay(r.Context(), opt.Force); err != nil {
-		code := http.StatusInternalServerError
-		if errors.Is(err, syswin.ErrStreamActive) || errors.Is(err, syswin.ErrStreamStateUnknown) {
-			code = http.StatusConflict
-		}
-		writeErr(w, code, err.Error())
+	if !decodeAction(w, r, &opt) {
+		return
+	}
+	s.actionMu.Lock()
+	defer s.actionMu.Unlock()
+	if s.restart.State == "running" {
+		writeErr(w, http.StatusConflict, "Apollo restart is in progress")
+		return
+	}
+	if err := syswin.CheckApolloAction(r.Context(), &s.apollo, opt.Force); err != nil {
+		writeApolloActionError(w, err)
+		return
+	}
+	if err := syswin.RestartSudoVDA(r.Context()); err != nil {
+		writeApolloActionError(w, err)
 		return
 	}
 	s.agent.LogBuffer().Info("display", "SudoMaker virtual display adapter restarted")
@@ -337,16 +390,7 @@ func (s *Server) handleResetVDD(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRecoverDisplay(w http.ResponseWriter, _ *http.Request) {
-	if s.agent.Snapshot().SandboxMode {
-		writeErr(w, http.StatusForbidden, "Apollo and display actions are disabled in sandbox mode")
-		return
-	}
-	if err := syswin.SwitchToInternalDisplay(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	s.agent.LogBuffer().Info("display", "Triggered SwitchToInternalDisplay (/internal)")
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeErr(w, http.StatusForbidden, "display recovery must run in the interactive AuDesk window")
 }
 
 func (s *Server) handleHookEvent(w http.ResponseWriter, r *http.Request) {

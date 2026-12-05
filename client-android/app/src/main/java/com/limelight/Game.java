@@ -30,6 +30,8 @@ import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.binding.video.PerfOverlayListener;
 import com.limelight.nvstream.NvConnection;
+import com.limelight.nvstream.AuDeskStreamReporter;
+import com.limelight.nvstream.ApolloRouteStore;
 import com.limelight.nvstream.NvConnectionListener;
 import com.limelight.nvstream.StreamConfiguration;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -236,6 +238,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     private TextView performanceOverlayBig;
 
     private MediaCodecDecoderRenderer decoderRenderer;
+    private AuDeskStreamReporter routeReporter;
     private boolean reportedCrash;
 
     private WifiManager.WifiLock highPerfWifiLock;
@@ -260,6 +263,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     public static final String EXTRA_HOST = "Host";
     public static final String EXTRA_PORT_OFFSET = "ApolloPortOffset";
+    public static final String EXTRA_AUDESK_STREAM_ROUTE = "AuDeskStreamRoute";
     public static final String EXTRA_APOLLO_HTTP_PORT = "ApolloHttpPort";
     public static final String EXTRA_PORT = "Port";
     public static final String EXTRA_HTTPS_PORT = "HttpsPort";
@@ -1604,6 +1608,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     @Override
     protected void onDestroy() {
+        stopRouteReporter();
         cancelLocalTouchpad("destroy");
         releaseAllRemoteKeys("destroy");
         super.onDestroy();
@@ -3450,6 +3455,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     }
 
     private void stopConnection() {
+        stopRouteReporter();
         cancelLocalTouchpad("disconnect");
         releaseAllRemoteKeys("disconnect");
         if (connecting || connected) {
@@ -3480,6 +3486,13 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                     }
                 }
             }.start();
+        }
+    }
+
+    private void stopRouteReporter() {
+        if (routeReporter != null) {
+            routeReporter.close();
+            routeReporter = null;
         }
     }
 
@@ -3560,6 +3573,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     @Override
     public void connectionTerminated(final int errorCode) {
+        runOnUiThread(this::stopRouteReporter);
         // Perform a connection test if the failure could be due to a blocked port
         // This does network I/O, so don't do it on the main thread.
         final int portFlags = MoonBridge.getPortFlagsFromTerminationErrorCode(errorCode);
@@ -3683,6 +3697,11 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
                 connected = true;
                 connecting = false;
+                String streamRoute = getIntent().getStringExtra(EXTRA_AUDESK_STREAM_ROUTE);
+                if (streamRoute != null && routeReporter == null && !isFinishing() && !isDestroyed()) {
+                    routeReporter = AuDeskStreamReporter.start(ApolloRouteStore.findByCert(serverCert),
+                            streamRoute, PlatformBinding.getCryptoProvider(Game.this), decoderRenderer);
+                }
                 updatePipAutoEnter();
 
                 // Hide the mouse cursor now after a short delay.

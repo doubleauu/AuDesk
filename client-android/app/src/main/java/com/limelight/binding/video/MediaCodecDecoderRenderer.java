@@ -114,6 +114,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private VideoStats activeWindowVideoStats;
     private VideoStats lastWindowVideoStats;
     private VideoStats globalVideoStats;
+    private volatile int networkFrameLossBasisPoints = -1;
+    private volatile int controlRttMs = -1;
 
     private long lastTimestampUs;
     private int lastFrameNumber;
@@ -1451,6 +1453,12 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         // Flip stats windows roughly every second
         long nowMs = SystemClock.uptimeMillis();
         if (nowMs >= activeWindowVideoStats.measurementStartTimestamp + 1000) {
+            long totalFrames = (long) lastWindowVideoStats.totalFrames + activeWindowVideoStats.totalFrames;
+            long lostFrames = (long) lastWindowVideoStats.framesLost + activeWindowVideoStats.framesLost;
+            networkFrameLossBasisPoints = totalFrames > 0 && lostFrames >= 0 && lostFrames <= totalFrames
+                    ? (int) (lostFrames * 10000 / totalFrames) : -1;
+            int rtt = (int) (MoonBridge.getEstimatedRttInfo() >> 32);
+            controlRttMs = rtt >= 0 && rtt <= 60000 ? rtt : -1;
             if (prefs.enablePerfOverlay || prefs.enablePerfLogging) {
                 VideoStats lastTwo = new VideoStats();
                 lastTwo.add(lastWindowVideoStats);
@@ -1804,6 +1812,14 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         }
 
         return MoonBridge.DR_OK;
+    }
+
+    public int getNetworkFrameLossBasisPoints() {
+        return networkFrameLossBasisPoints;
+    }
+
+    public int getControlRttMs() {
+        return controlRttMs;
     }
 
     private boolean replaySps() {
