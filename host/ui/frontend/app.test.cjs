@@ -6,14 +6,20 @@ const vm = require('node:vm');
 
 function mountDashboard(api) {
   const elements = new Map();
+  function makeElement() {
+    return {
+      handlers: {},
+      classList: { toggle() {} },
+      addEventListener(event, handler) { this.handlers[event] = handler; },
+      append() {},
+      appendChild() {},
+      replaceChildren() {},
+      removeAttribute(name) { delete this[name]; },
+      focus() {},
+    };
+  }
   function element(id) {
-    if (!elements.has(id)) {
-      elements.set(id, {
-        handlers: {},
-        classList: { add() {}, remove() {} },
-        addEventListener(event, handler) { this.handlers[event] = handler; },
-      });
-    }
+    if (!elements.has(id)) elements.set(id, makeElement());
     return elements.get(id);
   }
   const family = element('selWGFamily');
@@ -22,11 +28,23 @@ function mountDashboard(api) {
   let refresh;
   const script = fs.readFileSync(path.join(__dirname, 'dist', 'app.js'), 'utf8');
   vm.runInNewContext(script, {
-    window: { go: { main: { App: api } } },
+    window: {
+      go: { main: { App: api } },
+      location: { hash: '' },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      localStorage: { getItem: () => null },
+      addEventListener() {},
+      confirm: () => true,
+    },
     document: {
-      getElementById: element, querySelectorAll: () => [], createElement: () => ({}),
+      documentElement: { dataset: {} },
+      getElementById: element,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: makeElement,
     },
     setInterval: (handler) => { refresh = handler; },
+    clearInterval() {},
     setTimeout() {},
     clearTimeout() {},
   });
@@ -108,6 +126,37 @@ test('WireGuard controls refresh without losing a pending family selection', asy
   await refresh();
   assert.equal(family.options[2].disabled, true);
   assert.equal(family.value, 'ipv4');
+});
+
+test('a pending binding invitation cannot reappear after host unenrollment', async () => {
+  const config = { enrolled: true, host_id: 'test-host' };
+  let finishInvite;
+  let inviteRequests = 0;
+  const { element, refresh } = mountDashboard({
+    async GetDashboard() {
+      return { service_connected: true, status: { agent: { config: { ...config } } } };
+    },
+    GeneratePairQR(ttl) {
+      assert.equal(ttl, 300);
+      inviteRequests++;
+      return new Promise((resolve) => { finishInvite = resolve; });
+    },
+    async UnenrollHost(force) {
+      assert.equal(force, false);
+      config.enrolled = false;
+    },
+  });
+
+  await refresh();
+  const request = element('btnGenQR').handlers.click();
+  await element('btnGenQR').handlers.click();
+  assert.equal(inviteRequests, 1);
+  await element('btnUnenroll').handlers.click();
+  finishInvite({ expires_at: Math.floor(Date.now() / 1000) + 300, pair_uri: 'audesk-test://pair', qr_data_url: 'test-image' });
+  await request;
+  assert.equal(element('qrUriText').value, '');
+  assert.equal(element('qrMeta').hidden, true);
+  assert.equal(element('btnGenQR').disabled, true);
 });
 
 test('settings and enrollment keep edits made while their requests are pending', async () => {
