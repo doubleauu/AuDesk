@@ -491,6 +491,11 @@
             android:title="@string/title_audesk_hosts"
             android:summary="@string/summary_audesk_hosts_empty"
             app:iconSpaceReserved="false" />
+        <Preference
+            android:key="pref_audesk_app_update"
+            android:title="@string/artemis_update_title"
+            android:persistent="false"
+            app:iconSpaceReserved="false" />
         <ListPreference
             android:key="list_apollo_route_mode"
             android:defaultValue="auto"

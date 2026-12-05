@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Version = '0.2.3',
+    [ValidatePattern('^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Version = '0.2.4',
     [string]$OutputDirectory,
     [string]$WireGuardBundleDir = (Join-Path $env:ProgramFiles 'WireGuard'),
     [string]$IsccPath,
@@ -36,7 +36,7 @@ try {
     Invoke-BuildCommand go build -trimpath -o (Join-Path $OutputDirectory 'audesk-hook.exe') ./host/cmd/audesk-hook
     Push-Location (Join-Path $root 'host\ui')
     try {
-        Invoke-BuildCommand $WailsPath build -platform windows/amd64 -s -o audesk-host-ui.exe
+        Invoke-BuildCommand $WailsPath build -platform windows/amd64 -s -ldflags "-X main.hostUpdateVersion=$Version" -o audesk-host-ui.exe
         Copy-Item -LiteralPath 'build\bin\audesk-host-ui.exe' -Destination $OutputDirectory -Force
     } finally { Pop-Location }
 

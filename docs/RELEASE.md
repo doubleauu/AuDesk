@@ -11,6 +11,12 @@
 
 ## 本地构建与发布（Windows）
 
+Windows 被控端通过「设置 → 应用更新」检查和安装正式版本，通用 ARM64 版 Artemis AU 控制端通过「设置 → 检查应用更新」操作。两端都先查询 CNB 的公开 Release，CNB 不可用或尚未同步时查询 GitHub。应用按固定发布标签下载安装包并核验 `SHA256SUMS.txt`，切换下载源时沿用同一版本和摘要。两端均无需配置 CNB 令牌。
+
+发布 Windows 更新时，使用递增的 `v主版本.次版本.修订版本` 标签，并在同一正式 Release 中提供 `AuDesk-Host-Setup.exe` 和 `SHA256SUMS.txt`。构建脚本将安装包版本传给控制中心。安装通过现有 Windows 安装向导完成，宿主服务确认 Apollo 空闲后才能启动向导。
+
+每次发布可安装的 Android 更新前，递增 `client-android/release-version.json` 中的 `versionCode` 和 `versionSuffix`，并保留既有的应用包名与签名证书。Artemis AU 安装前核对 APK SHA-256、包名、签名和版本号，之后由用户在 Android 系统安装器中确认。Android 8 或更新的系统可能会要求先允许 Artemis AU 安装应用。
+
 ### 环境准备
 
 - Go（版本见 `go.mod`）、支持 race detector 的 AMD64 C 编译器、Node.js、Wails CLI（与 `host/ui/go.mod` 一致）
@@ -46,7 +52,7 @@
 - `ARTEMIS_KEYSTORE_BASE64`：PKCS12 签名密钥库的 Base64 编码（密钥别名 `touchpad-test`）
 - `ARTEMIS_KEYSTORE_PASSWORD`：密钥库及密钥密码
 
-两项均未配置时，CI 会生成带 `-unsigned.apk` 后缀的未签名包；仅配置其中一项时会中止构建以防误发布。
+两项均未配置时，CI 会生成带 `-unsigned.apk` 后缀的测试产物。正式 Release 要求签名 APK。仅配置其中一项时会中止构建。
 
 ### CNB 中国大陆镜像自动同步
 

@@ -5,13 +5,16 @@ param(
     [string]$NdkVersion = '28.2.13676358',
     [string]$SigningDirectory = (Join-Path $env:LOCALAPPDATA 'ArtemisAUReleaseSigning'),
     [string]$OutputDirectory,
-    [int]$VersionCode = 85,
-    [string]$VersionSuffix = '.16',
+    [ValidateRange(1, 2100000000)][int]$VersionCode,
+    [ValidatePattern('^\.\d+$')][string]$VersionSuffix,
     [string]$PackageFileName
 )
 
 $ErrorActionPreference = 'Stop'
 $androidRoot = Split-Path -Parent $PSScriptRoot
+$releaseVersion = Get-Content -LiteralPath (Join-Path $androidRoot 'release-version.json') -Raw | ConvertFrom-Json
+if (!$PSBoundParameters.ContainsKey('VersionCode')) { $VersionCode = [int]$releaseVersion.versionCode }
+if (!$PSBoundParameters.ContainsKey('VersionSuffix')) { $VersionSuffix = [string]$releaseVersion.versionSuffix }
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path (Split-Path -Parent $androidRoot) 'dist' }
 
 if (-not (Test-Path -LiteralPath (Join-Path $JdkPath 'bin\java.exe'))) { throw "JDK missing: $JdkPath" }

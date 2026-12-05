@@ -11,6 +11,12 @@ Every official release ships three clean platform artifacts plus a single checks
 
 ## Local Build & Publish (Windows)
 
+The Windows host checks for stable releases under Settings → App updates. The generic ARM64 Artemis AU controller checks under Settings → Check for app updates. Both check the public CNB release first and consult GitHub when CNB is unavailable or behind. They verify the tagged installer against `SHA256SUMS.txt` and retain the tag and digest when switching download sources. Neither app needs a CNB token.
+
+Publish a newer `vMAJOR.MINOR.PATCH` tag with `AuDesk-Host-Setup.exe` and `SHA256SUMS.txt` in the same stable release. The build script passes the installer version to the control center. The app opens the existing Windows installer after the host service confirms that Apollo is idle.
+
+For each installable Android update, increment `versionCode` and `versionSuffix` in `client-android/release-version.json` and keep the existing package name and signing certificate. Artemis AU verifies the APK checksum, package name, signing certificate, and version before opening the Android package installer for confirmation. Android 8 and later may require permission to install apps from Artemis AU first.
+
 ### Prerequisites
 
 - Go (matching `go.mod`), an AMD64 C compiler for the Go race detector, Node.js, and the Wails CLI (matching `host/ui/go.mod`)
@@ -46,7 +52,7 @@ Configure both secrets under **Settings → Secrets and variables → Actions** 
 - `ARTEMIS_KEYSTORE_BASE64`: Base64-encoded PKCS12 keystore (key alias `touchpad-test`)
 - `ARTEMIS_KEYSTORE_PASSWORD`: Keystore and key password
 
-When both secrets are unset, CI emits an `-unsigned.apk` artifact. Setting only one secret fails the Android job to prevent misconfiguration.
+When both secrets are unset, CI emits an `-unsigned.apk` test artifact. Stable releases require a signed APK. Setting only one secret fails the Android job.
 
 ### Automatic CNB China Mirror Sync
 

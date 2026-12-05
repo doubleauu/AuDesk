@@ -112,6 +112,32 @@ test('overview shows per-device routes only during a stream and refreshes on dem
   assert.equal(reads, 3);
 });
 
+test('Windows update is checked and installed only by user action', async () => {
+  const installs = [];
+  const { element } = mountDashboard({
+    async GetDashboard() { return { service_connected: false }; },
+    async CheckForUpdate() {
+      return { current_version: '0.2.3', latest_version: '0.2.4', source: 'CNB', available: true };
+    },
+    async InstallUpdate(version) {
+      installs.push(version);
+      return 'GitHub';
+    },
+  });
+  const check = element('btnCheckUpdate');
+  const install = element('btnInstallUpdate');
+  const status = element('updateStatus');
+  await install.handlers.click();
+  assert.deepEqual(installs, []);
+  await check.handlers.click();
+  assert.equal(install.hidden, false);
+  assert.match(status.textContent, /v0\.2\.4（CNB）/);
+  assert.deepEqual(installs, []);
+  await install.handlers.click();
+  assert.deepEqual(installs, ['0.2.4']);
+  assert.match(status.textContent, /已从 GitHub 下载并校验/);
+});
+
 test('WireGuard controls refresh without losing a pending family selection', async () => {
   const cfg = {
     enrolled: true,

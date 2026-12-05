@@ -1,5 +1,8 @@
 apply plugin: 'com.android.application'
 
+def genericRelease = (project.findProperty('genericBuild') ?: 'false').toString().equalsIgnoreCase('true')
+def artemisRelease = new groovy.json.JsonSlurper().parse(rootProject.file('release-version.json'))
+
 android {
     ndkVersion project.findProperty('touchpadNdkVersion') ?: "27.0.12077973"
 
@@ -13,7 +16,8 @@ android {
         targetSdk 34
 
         versionName "20.2.6"
-        versionCode = (project.findProperty('touchpadVersionCode') ?: '70').toInteger()
+        versionCode = (project.findProperty('touchpadVersionCode') ?: (genericRelease ? artemisRelease.versionCode : '70')).toString().toInteger()
+        buildConfigField 'boolean', 'AUDESK_PUBLIC_UPDATES', 'false'
 
         buildConfigField 'String', 'APOLLO_ROUTE_DISCOVERY_URL', '""'
         buildConfigField 'String', 'APOLLO_ROUTE_HOST_CERT_SHA256', '""'
@@ -172,9 +176,9 @@ android {
             matchingFallbacks = ['release']
             ndk { abiFilters 'arm64-v8a' }
             applicationIdSuffix ""
-            versionNameSuffix(project.findProperty('touchpadVersionSuffix') ?: '.1')
-            def isGenericBuild = (project.findProperty('genericBuild') ?: 'false').toString().equalsIgnoreCase('true')
-            if (isGenericBuild) {
+            versionNameSuffix(project.findProperty('touchpadVersionSuffix') ?: (genericRelease ? artemisRelease.versionSuffix : '.1'))
+            if (genericRelease) {
+                buildConfigField 'boolean', 'AUDESK_PUBLIC_UPDATES', 'true'
                 def leaked = project.properties.findAll { name, value ->
                     name.startsWith('apolloRoute') && !(value ?: '').toString().trim().isEmpty()
                 }.keySet()
@@ -198,6 +202,10 @@ android {
                 signingConfig signingConfigs.getByName('touchpadTest')
             }
         }
+    }
+
+    if (genericRelease) {
+        sourceSets.maybeCreate('nonRoot_gameTouchpadTest').manifest.srcFile 'src/genericUpdate/AndroidManifest.xml'
     }
 
     testOptions {

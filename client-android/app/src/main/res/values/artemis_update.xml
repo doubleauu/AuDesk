@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="artemis_update_title">Check for app updates</string>
+    <string name="artemis_update_current">Artemis AU %1$s · CNB preferred</string>
+    <string name="artemis_update_checking">Checking stable releases…</string>
+    <string name="artemis_update_up_to_date">Artemis AU %1$s · No newer stable version</string>
+    <string name="artemis_update_available">Artemis AU %1$s is available via %2$s.</string>
+    <string name="artemis_update_install">Download and install</string>
+    <string name="artemis_update_permission_needed">Allow Artemis AU to install apps in Android settings to continue.</string>
+    <string name="artemis_update_downloading">Downloading and verifying the APK…</string>
+    <string name="artemis_update_check_failed">Unable to check for a signed Artemis AU release.</string>
+    <string name="artemis_update_download_failed">Could not download a verified Artemis AU update.</string>
+    <string name="artemis_update_incompatible">The APK must have a higher version code and the same signing certificate as the installed Artemis AU.</string>
+    <string name="artemis_update_installer_unavailable">The Android package installer could not open this update.</string>
+    <string name="artemis_update_installer_open">Confirm the update in the Android package installer.</string>
+    <string name="artemis_update_ready_to_retry">Open this setting again to retry the update.</string>
+</resources>

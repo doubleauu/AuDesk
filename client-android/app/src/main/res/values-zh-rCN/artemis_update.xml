@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="artemis_update_title">检查应用更新</string>
+    <string name="artemis_update_current">Artemis AU %1$s · 优先使用 CNB</string>
+    <string name="artemis_update_checking">正在检查正式版本…</string>
+    <string name="artemis_update_up_to_date">Artemis AU %1$s · 暂无更新的正式版</string>
+    <string name="artemis_update_available">Artemis AU %1$s 已发布，更新源为 %2$s。</string>
+    <string name="artemis_update_install">下载并安装</string>
+    <string name="artemis_update_permission_needed">请在 Android 设置中允许 Artemis AU 安装应用，再继续更新。</string>
+    <string name="artemis_update_downloading">正在下载并校验 APK…</string>
+    <string name="artemis_update_check_failed">无法查询可安装的 Artemis AU 签名版本。</string>
+    <string name="artemis_update_download_failed">未能下载通过校验的 Artemis AU 更新。</string>
+    <string name="artemis_update_incompatible">更新包需要使用与当前 Artemis AU 相同的签名证书，并具备更高的版本号。</string>
+    <string name="artemis_update_installer_unavailable">无法通过 Android 安装程序打开此更新。</string>
+    <string name="artemis_update_installer_open">请在 Android 安装程序中确认更新。</string>
+    <string name="artemis_update_ready_to_retry">返回后可以重新检查并安装更新。</string>
+</resources>

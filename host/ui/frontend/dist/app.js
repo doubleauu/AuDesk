@@ -8,6 +8,8 @@
   let renderedLogFilter = null;
   const logScrollPositions = new Map();
   let apolloLoginBusy = false;
+  let availableUpdate = '';
+  let updateBusy = false;
   let qrTimer = null;
   let qrExpiresAt = 0;
   let qrRequest = 0;
@@ -604,6 +606,47 @@
   }
 
   // Event bindings
+  $('btnCheckUpdate').addEventListener('click', async () => {
+    if (!api() || updateBusy) return;
+    updateBusy = true;
+    availableUpdate = '';
+    $('btnCheckUpdate').disabled = true;
+    $('btnInstallUpdate').hidden = true;
+    $('updateStatus').textContent = '正在检查正式版本…';
+    try {
+      const info = await api().CheckForUpdate();
+      if (info.available) {
+        availableUpdate = info.latest_version;
+        $('updateStatus').textContent = `当前 v${info.current_version} · 可升级到 v${info.latest_version}（${info.source}）`;
+        $('btnInstallUpdate').hidden = false;
+      } else {
+        $('updateStatus').textContent = `当前 v${info.current_version} · 暂无更新的正式版`;
+      }
+    } catch (err) {
+      $('updateStatus').textContent = '检查更新失败：' + String(err);
+    } finally {
+      $('btnCheckUpdate').disabled = false;
+      updateBusy = false;
+    }
+  });
+
+  $('btnInstallUpdate').addEventListener('click', async () => {
+    if (!api() || updateBusy || !availableUpdate) return;
+    if (!window.confirm(`下载并安装 AuDesk Host v${availableUpdate}？安装会重启宿主服务，请先结束串流。`)) return;
+    updateBusy = true;
+    setControlsDisabled(['btnCheckUpdate', 'btnInstallUpdate'], true);
+    $('updateStatus').textContent = `正在下载并校验 v${availableUpdate}…`;
+    try {
+      const source = await api().InstallUpdate(availableUpdate);
+      $('updateStatus').textContent = `已从 ${source} 下载并校验，请在 Windows 安装向导中完成更新。`;
+    } catch (err) {
+      $('updateStatus').textContent = '安装更新未启动：' + String(err);
+    } finally {
+      setControlsDisabled(['btnCheckUpdate', 'btnInstallUpdate'], false);
+      updateBusy = false;
+    }
+  });
+
   $('btnRefresh').addEventListener('click', () => refreshDashboard(true));
   $('btnProbeServer').addEventListener('click', async () => {
     try {

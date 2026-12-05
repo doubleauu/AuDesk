@@ -1,13 +1,13 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Tag = 'v0.2.3',
+    [ValidatePattern('^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Tag = 'v0.2.4',
     [string]$OutputDirectory,
     [string]$WireGuardBundleDir = (Join-Path $env:ProgramFiles 'WireGuard'),
     [string]$WailsPath = 'wails',
     [string]$IsccPath,
     [string]$JdkPath = (Join-Path $env:LOCALAPPDATA 'Programs\Android Studio\jbr'),
-    [int]$AndroidVersionCode = 85,
-    [ValidatePattern('^\.\d+$')][string]$AndroidVersionSuffix = '.16',
+    [ValidateRange(1, 2100000000)][int]$AndroidVersionCode,
+    [ValidatePattern('^\.\d+$')][string]$AndroidVersionSuffix,
     [switch]$ReuseArtifacts,
     [switch]$Publish,
     [string]$Repository = 'doubleauu/AuDesk',
@@ -16,6 +16,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$androidRelease = Get-Content -LiteralPath (Join-Path $root 'client-android/release-version.json') -Raw | ConvertFrom-Json
+if (!$PSBoundParameters.ContainsKey('AndroidVersionCode')) { $AndroidVersionCode = [int]$androidRelease.versionCode }
+if (!$PSBoundParameters.ContainsKey('AndroidVersionSuffix')) { $AndroidVersionSuffix = [string]$androidRelease.versionSuffix }
 if (!$OutputDirectory) { $OutputDirectory = Join-Path $root 'dist' }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 $version = $Tag.Substring(1)

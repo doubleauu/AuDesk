@@ -178,6 +178,7 @@ public class StreamSettings extends AppCompatActivity implements SearchPreferenc
     }
 
     public static class SettingsFragment extends PreferenceFragmentCompat {
+        private final ArtemisUpdatePreference appUpdate = new ArtemisUpdatePreference(this);
         private int nativeResolutionStartIndex = Integer.MAX_VALUE;
         private boolean nativeFramerateShown = false;
 
@@ -355,6 +356,9 @@ public class StreamSettings extends AppCompatActivity implements SearchPreferenc
                 config.ignorePreference(PreferenceConfiguration.APOLLO_ROUTE_MODE_PREF_STRING);
                 config.ignorePreference(PreferenceConfiguration.APOLLO_ROUTE_FALLBACK_PREF_STRING);
             }
+            if (!ArtemisUpdatePreference.available()) {
+                config.ignorePreference(ArtemisUpdatePreference.KEY);
+            }
             config.index(R.xml.preferences);
         }
 
@@ -380,6 +384,7 @@ public class StreamSettings extends AppCompatActivity implements SearchPreferenc
 
         public void initializePreferences() {
             addPreferencesFromResource(R.xml.preferences);
+            appUpdate.bind(findPreference(ArtemisUpdatePreference.KEY));
             Preference audeskHosts = findPreference("pref_audesk_manage_hosts");
             if (audeskHosts != null) {
                 updateAuDeskHostsSummary();

@@ -105,7 +105,7 @@ jobs:
         env:
           WIREGUARD_BUNDLE: ${{ steps.wireguard.outputs.directory }}
         run: |
-          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.Substring(1) } else { '0.2.3' }
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.Substring(1) } else { '0.2.4' }
           ./scripts/build-windows-release.ps1 -Version $version -WireGuardBundleDir $env:WIREGUARD_BUNDLE
       - uses: actions/upload-artifact@v4
         with:
@@ -154,7 +154,6 @@ jobs:
           unset ARTEMIS_KEYSTORE_BASE64
           bash gradlew --no-daemon --console=plain -PgenericBuild=true \
             -Pandroid.injected.testOnly=false -PtouchpadNdkVersion=28.2.13676358 \
-            -PtouchpadVersionCode=85 -PtouchpadVersionSuffix=.16 \
             :app:testNonRoot_gameTouchpadTestUnitTest :app:assembleNonRoot_gameTouchpadTest
           variant=$(find app/build/outputs/apk -name output-metadata.json -print -quit)
           apk="$(dirname "$variant")/$(jq -er '.elements | select(length == 1) | .[0].outputFile' "$variant")"
@@ -192,8 +191,19 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           shopt -s nullglob
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" --json isDraft > "$RUNNER_TEMP/audesk-release.json" 2>/dev/null; then
+            if [[ $(jq -r .isDraft "$RUNNER_TEMP/audesk-release.json") != true ]]; then
+              echo 'This release is already published. Leaving existing assets in place.'
+              exit 0
+            fi
+          fi
           apks=(Artemis-AU-*-generic-arm64*.apk)
           [[ ${#apks[@]} -eq 1 ]]
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "${apks[0]}" == *-unsigned.apk ]]; then
+            echo '::error::A stable AuDesk release requires a signed Artemis AU APK for in-app updates.'
+            exit 1
+          fi
           files=(
             audesk-server-linux-amd64
             AuDesk-Host-Setup.exe
@@ -202,7 +212,6 @@ jobs:
           sha256sum -- "${files[@]}" > SHA256SUMS.txt
           sha256sum --strict --check SHA256SUMS.txt
           files+=(SHA256SUMS.txt)
-          tag="$GITHUB_REF_NAME"
           if gh release view "$tag" --json isDraft > "$RUNNER_TEMP/audesk-release.json" 2>/dev/null; then
             if [[ $(jq -r .isDraft "$RUNNER_TEMP/audesk-release.json") != true ]]; then
               echo 'This release is already published. Leaving existing assets in place.'

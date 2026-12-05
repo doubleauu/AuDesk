@@ -41,12 +41,14 @@ type App struct {
 	ipcClient  *ipc.Client
 	trayActive atomic.Bool
 	allowClose atomic.Bool
+	updateBusy atomic.Bool
 
 	mu             sync.RWMutex
 	ctx            context.Context
 	tray           *trayIcon
 	stopActivation func()
 	closed         bool
+	update         hostUpdate
 }
 
 func NewApp(pipeName string) *App {
