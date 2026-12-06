@@ -43,11 +43,14 @@ curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy
 
 > `--mirror cnb` 优先从 CNB 下载二进制。服务端版本与摘要默认由 GitHub 提供。若部署机器无法访问 GitHub，请同时传入已独立核验的 `--version <tag> --server-sha256 <sha256>`。
 
-部署完成后，查看用于绑定电脑的首次注册令牌：
+部署完成后，查看用于绑定电脑的首次注册令牌与 VPS Web 管理面板初始密码：
 
 ```bash
 sudo cat /var/lib/audesk/enroll-token.txt
+sudo cat /var/lib/audesk/admin-password.txt
 ```
+
+浏览器打开控制面地址下的 **`/admin/`**（访问根路径 `/` 会自动跳转）即可登录 VPS Web 管理面板，用于查看多主机 WireGuard 状态与活跃串流、热调整或互换主机端口槽位、管理注册开关与 P2P/STUN 配置，以及一键升级整个 VPS。
 
 #### 云服务器防火墙需要放行的端口
 
@@ -123,7 +126,7 @@ curl -fsSL https://cnb.cool/doubleauu/AuDesk/-/git/raw/main/server/deploy/uninst
 
 ## 源码构建与更多文档
 
-- **服务端与宿主测试**：在仓库根目录执行 `go vet ./...` 与 `go test -race -count=1 ./...`
+- **服务端与宿主测试**：在仓库根目录执行 `go vet ./...`、`go test -race -count=1 ./...` 与 `node --test server/web/app.test.cjs`
 - **VPS 脚本测试**：在 Linux / WSL 中执行 `bash server/deploy/test-vps.sh`
 - **托盘控制中心测试**：进入 `host/ui` 执行 `go test -count=1 ./...` 与 `node --test frontend/app.test.cjs`
 - **Android 构建与测试**：在仓库根目录执行 `.\client-android\scripts\build-generic-apk.ps1`

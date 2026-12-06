@@ -43,11 +43,14 @@ curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy
 curl -fsSL https://raw.githubusercontent.com/doubleauu/AuDesk/main/server/deploy/deploy-vps.sh | sudo bash -s -- --https proxy --public-url https://remote.example.com
 ```
 
-Once deployment finishes, read the enrollment token needed for your Windows host:
+Once deployment finishes, read the enrollment token for your Windows host and the initial password for the VPS Web admin panel:
 
 ```bash
 sudo cat /var/lib/audesk/enroll-token.txt
+sudo cat /var/lib/audesk/admin-password.txt
 ```
+
+Open **`/admin/`** on your control-plane HTTPS origin (visiting `/` redirects to `/admin/`) to monitor hosts, WireGuard traffic, and active streams, reassign or swap multi-host port slots live, edit runtime/deployment settings, or trigger a full VPS upgrade.
 
 #### Required VPS Firewall Ports
 
@@ -119,7 +122,7 @@ Add `-s -- --purge` to remove keys and enrollment state as well.
 
 ## Building from Source & Further Reading
 
-- **Server & host tests**: Run `go vet ./...` and `go test -race -count=1 ./...` from the repository root.
+- **Server & host tests**: Run `go vet ./...`, `go test -race -count=1 ./...`, and `node --test server/web/app.test.cjs` from the repository root.
 - **VPS deployment tests**: Run `bash server/deploy/test-vps.sh` on Linux or WSL.
 - **Tray UI tests**: Run `go test -count=1 ./...` and `node --test frontend/app.test.cjs` inside `host/ui`.
 - **Android build & tests**: Run `.\client-android\scripts\build-generic-apk.ps1` from the repository root.

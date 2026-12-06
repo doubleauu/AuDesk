@@ -16,8 +16,8 @@ var ErrUnauthorized = errors.New("unauthorized host")
 var ErrApplyNetwork = errors.New("could not apply host network")
 
 type ReservedPorts struct {
-	TCP []int
-	UDP []int
+	TCP []int `json:"tcp"`
+	UDP []int `json:"udp"`
 }
 
 // NetworkChange applies external state and returns compensation for a failed disk write.

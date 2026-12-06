@@ -16,6 +16,7 @@ import (
 
 	"audesk/protocol"
 	"audesk/server/gost"
+	"audesk/server/ops"
 	"audesk/server/store"
 	"audesk/server/wg"
 )
@@ -31,16 +32,21 @@ type Config struct {
 	RelayIPv6         string
 	TrustedProxyCIDRs []netip.Prefix
 	P2PSTUN           []string
+	DefaultP2PSTUN    []string
+	AdminAuth         *store.AdminAuth
+	Ops               *ops.Manager
 }
 
 type Server struct {
 	cfg        Config
+	startedAt  time.Time
 	store      *store.Store
 	wg         wg.Controller
 	forwarder  gost.Forwarder
 	replay     *protocol.ReplayCache
 	pairReplay *protocol.ReplayCache
 	pairLimit  *ipRateLimiter
+	adminLimit *ipRateLimiter
 	p2p        *p2pDirectory
 	hostMu     sync.RWMutex
 	lanMu      sync.RWMutex
@@ -60,10 +66,11 @@ func NewServer(cfg Config, st *store.Store, wgController wg.Controller, forwarde
 		cfg.WGSubnet = netip.MustParsePrefix(store.DefaultWGSubnet)
 	}
 	s := &Server{
-		cfg: cfg, store: st, wg: wgController, forwarder: forwarder,
+		cfg: cfg, startedAt: time.Now(), store: st, wg: wgController, forwarder: forwarder,
 		replay:     protocol.NewReplayCache(protocol.MaxReplayEntries, 2*protocol.TimeWindowSeconds+1),
 		pairReplay: protocol.NewReplayCache(protocol.MaxReplayEntries, 2*protocol.TimeWindowSeconds+1),
 		pairLimit:  newIPRateLimiter(12, time.Minute, 4096),
+		adminLimit: newIPRateLimiter(10, time.Minute, 1024),
 		p2p:        newP2PDirectory(),
 		lan:        make(map[string]lanEntry), mux: http.NewServeMux(), nowFunc: time.Now,
 	}
@@ -91,13 +98,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v2/hosts/{hostId}/clients/self/stream", s.handleReportClientStream)
 	s.mux.HandleFunc("PUT /api/v2/hosts/{hostId}/lan", s.handlePublishLAN)
 	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/lan", s.handleGetLAN)
-	if len(s.cfg.P2PSTUN) == 2 {
-		s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/p2p/inbox", s.handleP2PInbox)
-		s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/p2p", s.handleP2PCreate)
-		s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/p2p/{sid}/answer", s.handleP2PAnswer)
-		for _, method := range []string{"GET", "PUT", "DELETE"} {
-			s.mux.HandleFunc(method+" /api/v2/hosts/{hostId}/p2p/{sid}", s.handleP2PClientSession)
-		}
+	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/p2p/inbox", s.handleP2PInbox)
+	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/p2p", s.handleP2PCreate)
+	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/p2p/{sid}/answer", s.handleP2PAnswer)
+	for _, method := range []string{"GET", "PUT", "DELETE"} {
+		s.mux.HandleFunc(method+" /api/v2/hosts/{hostId}/p2p/{sid}", s.handleP2PClientSession)
+	}
+	if s.cfg.AdminAuth != nil {
+		s.registerAdminRoutes()
 	}
 }
 
@@ -132,6 +140,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleEnrollHost(w http.ResponseWriter, r *http.Request) {
+	if !s.store.RuntimeConfig().EnrollAllowed() {
+		writeError(w, http.StatusForbidden, "host enrollment is currently disabled")
+		return
+	}
 	token := bearerToken(r)
 	if !s.store.VerifyEnrollToken(token) {
 		writeError(w, http.StatusUnauthorized, "invalid enroll token")
@@ -190,6 +202,11 @@ func (s *Server) handleCreatePairCode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ttl := time.Duration(req.TTLSeconds) * time.Second
+	if ttl == 0 {
+		if def := s.store.RuntimeConfig().DefaultPairTTL; def > 0 {
+			ttl = time.Duration(def) * time.Second
+		}
+	}
 	code, expiresAt, latestHost, err := s.store.CreatePairCode(host.HostID, ttl)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -359,11 +376,13 @@ func (s *Server) handleGetLAN(w http.ResponseWriter, r *http.Request) {
 		HostName: host.Name, ApolloHTTPPort: network.ApolloHTTPPort,
 		RelayPortOffset: network.RelayPortOffset, RelayIPv4: network.RelayIPv4, RelayIPv6: network.RelayIPv6,
 	}
-	s.p2p.mu.Lock()
-	if s.p2p.ready[host.HostID].After(s.nowFunc()) {
-		resp.P2PSTUN = s.cfg.P2PSTUN
+	if stun := s.effectiveP2PSTUN(); len(stun) == 2 {
+		s.p2p.mu.Lock()
+		if s.p2p.ready[host.HostID].After(s.nowFunc()) {
+			resp.P2PSTUN = stun
+		}
+		s.p2p.mu.Unlock()
 	}
-	s.p2p.mu.Unlock()
 	s.lanMu.RLock()
 	entry, ok := s.lan[host.HostID]
 	s.lanMu.RUnlock()

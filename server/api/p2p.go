@@ -65,7 +65,38 @@ func (p *p2pDirectory) revoke(host, client string) {
 	p.notify()
 }
 
+func (s *Server) effectiveP2PSTUN() []string {
+	rc := s.store.RuntimeConfig()
+	if rc.P2PEnabled != nil {
+		if !*rc.P2PEnabled {
+			return nil
+		}
+		if len(rc.P2PSTUN) == 2 {
+			return rc.P2PSTUN
+		}
+		if len(s.cfg.P2PSTUN) == 2 {
+			return s.cfg.P2PSTUN
+		}
+		if len(s.cfg.DefaultP2PSTUN) == 2 {
+			return s.cfg.DefaultP2PSTUN
+		}
+		return []string{"stun:stun.cloudflare.com:3478", "stun:global.stun.twilio.com:3478"}
+	}
+	if len(s.cfg.P2PSTUN) != 2 {
+		return nil
+	}
+	if len(rc.P2PSTUN) == 2 {
+		return rc.P2PSTUN
+	}
+	return s.cfg.P2PSTUN
+}
+
 func (s *Server) handleP2PInbox(w http.ResponseWriter, r *http.Request) {
+	stun := s.effectiveP2PSTUN()
+	if len(stun) != 2 {
+		http.NotFound(w, r)
+		return
+	}
 	host, ok := s.authHost(w, r)
 	if !ok {
 		return
@@ -91,7 +122,7 @@ func (s *Server) handleP2PInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	p.mu.Lock()
 	p.expire(s.nowFunc())
-	inbox := protocol.P2PInbox{Revision: p.revision, STUN: s.cfg.P2PSTUN}
+	inbox := protocol.P2PInbox{Revision: p.revision, STUN: s.effectiveP2PSTUN()}
 	for _, ticket := range p.tickets {
 		if ticket.host == host.HostID {
 			value := ticket.value
@@ -107,6 +138,10 @@ func (s *Server) handleP2PInbox(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleP2PCreate(w http.ResponseWriter, r *http.Request) {
+	if len(s.effectiveP2PSTUN()) != 2 {
+		http.NotFound(w, r)
+		return
+	}
 	host, client, body, ok := s.authClient(w, r)
 	if !ok {
 		return
@@ -159,6 +194,10 @@ func (s *Server) handleP2PCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleP2PAnswer(w http.ResponseWriter, r *http.Request) {
+	if len(s.effectiveP2PSTUN()) != 2 {
+		http.NotFound(w, r)
+		return
+	}
 	host, ok := s.authHost(w, r)
 	if !ok {
 		return
@@ -192,6 +231,10 @@ func (s *Server) handleP2PAnswer(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleP2PClientSession(w http.ResponseWriter, r *http.Request) {
+	if len(s.effectiveP2PSTUN()) != 2 {
+		http.NotFound(w, r)
+		return
+	}
 	host, client, _, ok := s.authClient(w, r)
 	if !ok {
 		return

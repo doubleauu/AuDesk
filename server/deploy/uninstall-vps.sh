@@ -40,14 +40,15 @@ if [[ ${1:-} == --purge ]]; then purge=1; shift; fi
 exec 9>/run/lock/audesk-deploy.lock
 flock -x 9
 
-for unit in audesk-server.service audesk-gost.service wg-quick@wg-audesk.service audesk-wg-firewall.service; do
+for unit in audesk-ops.path audesk-ops.service audesk-server.service audesk-gost.service wg-quick@wg-audesk.service audesk-wg-firewall.service; do
   [[ $(systemctl show "$unit" -p LoadState --value) != not-found ]] || continue
   systemctl disable --now "$unit"
 done
 if command -v nft >/dev/null && nft list table inet audesk_wg >/dev/null 2>&1; then
   nft delete table inet audesk_wg
 fi
-rm -f /etc/systemd/system/audesk-{server,gost,wg-firewall}.service \
+rm -f /etc/systemd/system/audesk-{server,gost,wg-firewall,ops}.service \
+  /etc/systemd/system/audesk-ops.path \
   /etc/systemd/system/wg-quick@wg-audesk.service.d/audesk-firewall.conf \
   /etc/systemd/system/nftables.service.d/audesk-wg.conf \
   /usr/local/libexec/audesk-{server,gost,wg-firewall} /etc/nftables.d/audesk-wg.nft
@@ -56,7 +57,7 @@ systemctl daemon-reload
 
 remove_caddy_site /etc/caddy/Caddyfile /etc/caddy/audesk.d
 if ((purge)); then
-  rm -f /etc/wireguard/wg-audesk.conf /etc/wireguard/wg-audesk.key /etc/audesk/server.env /etc/audesk/gost.env
+  rm -f /etc/wireguard/wg-audesk.conf /etc/wireguard/wg-audesk.key /etc/audesk/server.env /etc/audesk/gost.env /etc/audesk/deploy.env
   rmdir /etc/audesk 2>/dev/null || true
   rm -rf -- /var/lib/audesk
 fi

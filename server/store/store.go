@@ -71,9 +71,12 @@ type Store struct {
 	closed          bool
 	dataDir         string
 	statePath       string
+	runtimePath     string
 	lockFile        *os.File
+	envEnrollToken  bool
 	enrollTokenHash string
 	generatedToken  bool
+	runtimeCfg      RuntimeConfig
 	hosts           map[string]*HostRecord
 	parsedCerts     map[string]*x509.Certificate // certSHA256 -> parsed cert
 	pairTickets     map[string]pairTicket        // codeSHA256 -> ticket
@@ -97,6 +100,7 @@ func OpenWithSubnet(dataDir, envEnrollToken string, subnet netip.Prefix, reserve
 	}
 
 	enrollToken := strings.TrimSpace(envEnrollToken)
+	fromEnv := enrollToken != ""
 	generated := false
 	tokenFile := filepath.Join(dataDir, "enroll-token.txt")
 	if enrollToken == "" {
@@ -130,7 +134,9 @@ func OpenWithSubnet(dataDir, envEnrollToken string, subnet netip.Prefix, reserve
 		reserved:        ReservedPorts{TCP: slices.Clone(reserved.TCP), UDP: slices.Clone(reserved.UDP)},
 		dataDir:         dataDir,
 		statePath:       filepath.Join(dataDir, "state.json"),
+		runtimePath:     filepath.Join(dataDir, "runtime.json"),
 		lockFile:        lockFile,
+		envEnrollToken:  fromEnv,
 		enrollTokenHash: protocol.HashSecret(enrollToken),
 		generatedToken:  generated,
 		hosts:           make(map[string]*HostRecord),
@@ -139,6 +145,10 @@ func OpenWithSubnet(dataDir, envEnrollToken string, subnet netip.Prefix, reserve
 		nowFunc:         time.Now,
 	}
 	if err := s.load(); err != nil {
+		releaseDirLock(lockFile)
+		return nil, err
+	}
+	if err := s.loadRuntimeConfig(); err != nil {
 		releaseDirLock(lockFile)
 		return nil, err
 	}
@@ -164,6 +174,21 @@ func (s *Store) GeneratedEnrollToken() bool {
 	return s.generatedToken
 }
 
+func (s *Store) DataDir() string {
+	return s.dataDir
+}
+
+func (s *Store) ReservedPorts() ReservedPorts {
+	return ReservedPorts{
+		TCP: slices.Clone(s.reserved.TCP),
+		UDP: slices.Clone(s.reserved.UDP),
+	}
+}
+
+func (s *Store) EnrollTokenEnvOverride() bool {
+	return s.envEnrollToken
+}
+
 func (s *Store) EnrollTokenFilePath() string {
 	return filepath.Join(s.dataDir, "enroll-token.txt")
 }
@@ -172,7 +197,10 @@ func (s *Store) VerifyEnrollToken(token string) bool {
 	if token == "" {
 		return false
 	}
-	return protocol.ConstantTimeSecretMatch(token, s.enrollTokenHash)
+	s.mu.RLock()
+	hash := s.enrollTokenHash
+	s.mu.RUnlock()
+	return protocol.ConstantTimeSecretMatch(token, hash)
 }
 
 // EnrollHost always creates a brand-new host record with a unique host_id.
@@ -741,6 +769,10 @@ func (s *Store) saveHostsLocked(hosts map[string]*HostRecord) error {
 type directorySyncError struct{ error }
 
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	return atomicWriteFileWithOwner(path, data, perm, "")
+}
+
+func atomicWriteFileWithOwner(path string, data []byte, perm os.FileMode, ownerDir string) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
@@ -764,6 +796,9 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
 		return err
+	}
+	if ownerDir != "" {
+		matchDirOwnership(ownerDir, tmpPath)
 	}
 	if err := tmp.Close(); err != nil {
 		return err

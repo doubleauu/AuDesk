@@ -754,7 +754,7 @@ rollback_upgrade() {
   local unit backup target stage tables state owner mode i enabled failed=0
   if [[ -n $staged_file ]]; then rm -f -- "$staged_file" || failed=1; fi
   if ((services_touched)); then
-    for unit in audesk-server.service audesk-gost.service wg-quick@wg-audesk.service audesk-wg-firewall.service; do
+    for unit in audesk-ops.path audesk-server.service audesk-gost.service wg-quick@wg-audesk.service audesk-wg-firewall.service; do
       if [[ ! ${active_services[$unit]:-} ]]; then
         systemctl stop "$unit" || failed=1
       fi
@@ -834,6 +834,9 @@ rollback_upgrade() {
     for unit in audesk-gost.service audesk-server.service; do
       if [[ ${active_services[$unit]:-} ]]; then systemctl restart "$unit" || failed=1; fi
     done
+    if [[ ${active_services[audesk-ops.path]:-} ]]; then
+      systemctl start audesk-ops.path || failed=1
+    fi
   fi
   if ((caddy_touched)) && [[ ${active_services[caddy.service]:-} ]]; then
     if systemctl is-active --quiet caddy.service; then
@@ -999,26 +1002,28 @@ chmod 0700 "$tmp/gost"
 key=/etc/wireguard/wg-audesk.key
 wg_config=/etc/wireguard/wg-audesk.conf
 gost_env=/etc/audesk/gost.env
+deploy_env=/etc/audesk/deploy.env
 caddy_site=/etc/caddy/audesk.d/control-plane.caddy
 caddy_config=/etc/caddy/Caddyfile
 managed_files=(
   /usr/local/libexec/audesk-server /usr/local/libexec/audesk-gost /usr/local/libexec/audesk-wg-firewall
-  "$server_env" "$gost_env" /etc/nftables.d/audesk-wg.nft
+  "$server_env" "$gost_env" "$deploy_env" /etc/nftables.d/audesk-wg.nft
   /etc/systemd/system/audesk-wg-firewall.service /etc/systemd/system/audesk-gost.service
   /etc/systemd/system/audesk-server.service
+  /etc/systemd/system/audesk-ops.path /etc/systemd/system/audesk-ops.service
   /etc/systemd/system/wg-quick@wg-audesk.service.d/audesk-firewall.conf
   /etc/systemd/system/nftables.service.d/audesk-wg.conf
   "$key" "$wg_config" "$caddy_site"
 )
 # Parents precede their children, so rollback removes newly-created directories in reverse order.
 managed_dirs=(
-  /etc/wireguard /var/lib/audesk /etc/audesk /etc/nftables.d /usr/local /usr/local/libexec
+  /etc/wireguard /var/lib/audesk /var/lib/audesk/ops /var/lib/audesk/ops-state /etc/audesk /etc/nftables.d /usr/local /usr/local/libexec
   /etc/systemd/system /etc/systemd/system/wg-quick@wg-audesk.service.d
   /etc/systemd/system/nftables.service.d
 )
 # Existing GOST runtime state continues to be owned by the running service.
 if [[ ! -e /var/lib/audesk/gost.json ]]; then managed_files+=(/var/lib/audesk/gost.json); fi
-managed_services=(audesk-wg-firewall.service wg-quick@wg-audesk.service audesk-gost.service audesk-server.service)
+managed_services=(audesk-wg-firewall.service wg-quick@wg-audesk.service audesk-gost.service audesk-server.service audesk-ops.path)
 if [[ $https == caddy ]]; then
   managed_files+=("$caddy_config" /usr/share/keyrings/caddy-stable-archive-keyring.gpg /etc/apt/sources.list.d/caddy-stable.list)
   managed_dirs+=(/etc/caddy /etc/caddy/audesk.d /etc/apt /etc/apt/sources.list.d /usr/share /usr/share/keyrings /var/lib/caddy)
@@ -1056,7 +1061,8 @@ fi
 getent group audesk >/dev/null || groupadd --system audesk
 id audesk >/dev/null 2>&1 || useradd --system -g audesk -d /var/lib/audesk -s /usr/sbin/nologin audesk
 id audesk-gost >/dev/null 2>&1 || useradd --system -g audesk -d /nonexistent -s /usr/sbin/nologin audesk-gost
-install -d -o audesk -g audesk -m 0750 /var/lib/audesk
+install -d -o audesk -g audesk -m 0750 /var/lib/audesk /var/lib/audesk/ops
+install -d -o root -g audesk -m 0750 /var/lib/audesk/ops-state
 install -d -m 0755 /etc/audesk /etc/nftables.d /usr/local/libexec
 if [[ ! -e /var/lib/audesk/gost.json ]]; then
   printf '{"services":[]}\n' > "$tmp/gost.json"
@@ -1089,6 +1095,23 @@ AUDESK_WG_PORT=$wg_port
 AUDESK_WG_SUBNET=$wg_subnet
 EOF
 install_upgrade_file "$tmp/server.env" "$server_env" 0600
+cat > "$tmp/deploy.env" <<EOF
+HTTPS_MODE=$https
+PUBLIC_URL=$public_url
+DOMAIN=$domain
+HTTPS_PORT=$https_port
+IP_HTTPS=$ip_https
+HTTP_PORT=$http_port
+MIRROR=$mirror
+IPV4=${ipv4:-none}
+IPV6=${ipv6:-none}
+BIND_IPV6=$bind_ipv6
+WG_CIDR=$wg_cidr
+WG_PORT=$wg_port
+RELEASE_REPO=$release_repo
+CNB_REPO=$cnb_repo
+EOF
+install -o root -g audesk -m 0640 "$tmp/deploy.env" "$deploy_env"
 install_upgrade_file "$server" /usr/local/libexec/audesk-server 0755
 if ! cmp -s "$tmp/gost" /usr/local/libexec/audesk-gost; then
   gost_changed=1
@@ -1203,9 +1226,29 @@ EOF
 if ! cmp -s "$tmp/audesk-gost.service" /etc/systemd/system/audesk-gost.service; then
   gost_changed=1
 fi
-for unit in audesk-wg-firewall audesk-gost audesk-server; do
+cat > "$tmp/audesk-ops.path" <<'EOF'
+[Unit]
+Description=Watch AuDesk VPS ops requests
+
+[Path]
+PathExists=/var/lib/audesk/ops/request.json
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat > "$tmp/audesk-ops.service" <<'EOF'
+[Unit]
+Description=Execute AuDesk VPS upgrade or configuration task
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/audesk-server -run-ops -data /var/lib/audesk -deploy-env /etc/audesk/deploy.env
+EOF
+for unit in audesk-wg-firewall audesk-gost audesk-server audesk-ops; do
   install -m 0644 "$tmp/$unit.service" "/etc/systemd/system/$unit.service"
 done
+install -m 0644 "$tmp/audesk-ops.path" /etc/systemd/system/audesk-ops.path
 install -d -m 0755 /etc/systemd/system/wg-quick@wg-audesk.service.d
 cat > "$tmp/au-firewall.conf" <<'EOF'
 [Unit]
@@ -1277,10 +1320,11 @@ EOF
 fi
 phase='enabling AuDesk services'
 enable_touched=1
-systemctl enable audesk-wg-firewall.service wg-quick@wg-audesk.service audesk-gost.service audesk-server.service
+systemctl enable audesk-wg-firewall.service wg-quick@wg-audesk.service audesk-gost.service audesk-server.service audesk-ops.path
+systemctl start audesk-ops.path
 if [[ $https == caddy ]]; then systemctl enable caddy.service; fi
 trap 'rm -rf -- "$tmp"' EXIT
-printf '\nControl plane: %s\nEnrollment token: sudo cat /var/lib/audesk/enroll-token.txt\n' "$public_url"
+printf '\nControl plane: %s\nWeb panel: %s/admin/  (initial password: sudo cat /var/lib/audesk/admin-password.txt)\nEnrollment token: sudo cat /var/lib/audesk/enroll-token.txt\n' "$public_url" "$public_url"
 if ((show_token)); then cat /var/lib/audesk/enroll-token.txt; fi
 printf 'Cloud ingress: UDP %s for WireGuard and TCP %s for HTTPS.\n' "$wg_port" "$https_port"
 if [[ $https == caddy ]]; then

@@ -20,7 +20,9 @@ import (
 
 	"audesk/protocol"
 	"audesk/server/api"
+	"audesk/server/deploy"
 	"audesk/server/gost"
+	"audesk/server/ops"
 	"audesk/server/store"
 	"audesk/server/wg"
 )
@@ -117,8 +119,38 @@ func main() {
 	relayIPv4 := flag.String("relay-ipv4", envOr("AUDESK_RELAY_IPV4", ""), "public IPv4 advertised for forwarding and WireGuard")
 	relayIPv6 := flag.String("relay-ipv6", envOr("AUDESK_RELAY_IPV6", ""), "public IPv6 advertised for forwarding and WireGuard")
 	trustedProxies := flag.String("trusted-proxies", envOr("AUDESK_TRUSTED_PROXIES", "127.0.0.1/32,::1/128"), "comma-separated trusted reverse-proxy CIDRs for X-Real-IP")
+	deployEnvPath := flag.String("deploy-env", envOr("AUDESK_DEPLOY_ENV", ops.DefaultDeployEnvPath), "path to VPS deploy.env for Web admin config/upgrade")
 	healthCheck := flag.Bool("healthcheck", false, "probe local HTTP /healthz and exit 0 if healthy")
+	printDeployScript := flag.Bool("print-deploy-script", false, "print the embedded deploy-vps.sh and exit")
+	runOps := flag.Bool("run-ops", false, "execute a pending VPS ops task from -data/ops and exit")
+	resetAdminPassword := flag.Bool("reset-admin-password", false, "reset Web admin password into -data/admin-password.txt and exit")
 	flag.Parse()
+
+	if *printDeployScript {
+		_, _ = os.Stdout.Write(deploy.Script)
+		os.Exit(0)
+	}
+	if *runOps {
+		if err := ops.RunPending(context.Background(), ops.RunnerConfig{
+			DataDir:       *dataDir,
+			DeployEnvPath: *deployEnvPath,
+		}); err != nil {
+			log.Fatalf("ops task failed: %v", err)
+		}
+		os.Exit(0)
+	}
+	if *resetAdminPassword {
+		auth, err := store.OpenAdminAuth(*dataDir, "")
+		if err != nil {
+			log.Fatalf("open admin auth: %v", err)
+		}
+		if _, err := auth.ResetPassword(os.Getenv("AUDESK_ADMIN_PASSWORD")); err != nil {
+			log.Fatalf("reset admin password: %v", err)
+		}
+		log.Printf("Reset Web admin password file at %s (restart audesk-server.service to take effect)", auth.InitialPasswordPath())
+		os.Exit(0)
+	}
+
 	p2pSTUN, err := p2pSTUNFromEnv()
 	if err != nil {
 		log.Fatal(err)
@@ -203,6 +235,13 @@ func main() {
 	if st.GeneratedEnrollToken() {
 		log.Print("Generated initial enrollment token file")
 	}
+	adminAuth, err := store.OpenAdminAuth(*dataDir, os.Getenv("AUDESK_ADMIN_PASSWORD"))
+	if err != nil {
+		log.Fatalf("open admin auth: %v", err)
+	}
+	if adminAuth.GeneratedInitialPassword() {
+		log.Printf("Generated initial Web admin password file at %s", adminAuth.InitialPasswordPath())
+	}
 
 	controller, err := wg.NewCLI(*wgIface)
 	if err != nil {
@@ -239,6 +278,35 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	httpPort := 8080
+	if _, rawPort, err := net.SplitHostPort(*httpAddr); err == nil {
+		if p, err := strconv.Atoi(rawPort); err == nil && p >= 1 && p <= 65535 {
+			httpPort = p
+		}
+	}
+	fallbackDeploy := ops.DeployConfig{
+		HTTPSMode: "proxy",
+		PublicURL: *publicURL,
+		HTTPPort:  httpPort,
+		Mirror:    "auto",
+		IPv4:      cleanV4,
+		IPv6:      cleanV6,
+		BindIPv6:  *bind6,
+		WGCIDR:    subnet.Addr().Next().String() + "/" + strconv.Itoa(subnet.Bits()),
+		WGPort:    *wgPort,
+	}
+	if fallbackDeploy.IPv4 == "" {
+		fallbackDeploy.IPv4 = "none"
+	}
+	if fallbackDeploy.IPv6 == "" {
+		fallbackDeploy.IPv6 = "none"
+	}
+	if os.Getenv("AUDESK_PUBLIC_HTTP3") == "true" {
+		fallbackDeploy.HTTPSMode = "caddy"
+	}
+	opsMgr := ops.NewManager(*dataDir, *deployEnvPath, ops.DefaultOpsPathUnit, fallbackDeploy)
+	defaultSTUN, _ := protocol.ParseP2PSTUN(defaultP2PSTUN)
+
 	buildInfo, _ := debug.ReadBuildInfo()
 	revision := resolveRevision(buildRev, buildInfo)
 	handler := api.NewServer(api.Config{
@@ -246,6 +314,9 @@ func main() {
 		WGServerPublicKey: publicKey, WGSubnet: subnet, RelayIPv4: cleanV4, RelayIPv6: cleanV6,
 		TrustedProxyCIDRs: parseCIDRs(*trustedProxies),
 		P2PSTUN:           p2pSTUN,
+		DefaultP2PSTUN:    defaultSTUN,
+		AdminAuth:         adminAuth,
+		Ops:               opsMgr,
 	}, st, controller, forwarder)
 	deadline := time.Now().Add(15 * time.Second)
 	for delay := 200 * time.Millisecond; ; delay = min(2*time.Second, 2*delay) {

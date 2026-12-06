@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AuDesk VPS 管理面板</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./assets/app.css">
+  <script src="./assets/app.js" defer></script>
+</head>
+<body>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <div class="login-wrap" id="loginView">
+    <form class="login-card" id="loginForm">
+      <div class="login-head">
+        <div class="brand-mark" aria-hidden="true">AU</div>
+        <div>
+          <h1>AuDesk VPS 管理面板</h1>
+          <p id="loginMeta">正在连接服务端…</p>
+        </div>
+      </div>
+      <div class="field">
+        <label for="loginPassword">管理员密码</label>
+        <input id="loginPassword" name="password" type="password" autocomplete="current-password" placeholder="输入管理面板密码" required>
+      </div>
+      <p class="callout" id="loginInitialHint" hidden>
+        当前使用首次启动自动生成的初始密码，可在 VPS 执行 <code>sudo cat /var/lib/audesk/admin-password.txt</code> 查看，登录后建议在「配置管理」修改。
+      </p>
+      <p class="form-error" id="loginError" hidden></p>
+      <button class="btn primary full" type="submit" id="btnLogin">登录面板</button>
+    </form>
+  </div>
+
+  <div class="shell" id="appShell" hidden>
+    <aside class="rail">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">AU</div>
+        <div>
+          <strong>AuDesk VPS</strong>
+          <small id="railVersion">--</small>
+        </div>
+      </div>
+      <nav class="nav" id="navMenu" aria-label="VPS 管理导航">
+        <a href="#overview" aria-current="page">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>
+          总览
+        </a>
+        <a href="#hosts">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5"/><path d="M5.5 13.5h5M8 11v2.5"/></svg>
+          主机与端口
+        </a>
+        <a href="#config">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/></svg>
+          配置管理
+        </a>
+        <a href="#upgrade">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12V3.5M4.5 6.8 8 3.3l3.5 3.5M2.5 13.5h11"/></svg>
+          系统升级
+        </a>
+      </nav>
+      <div class="rail-foot">
+        <label class="theme-pick">
+          <span>外观</span>
+          <select id="themeSelect" aria-label="界面外观">
+            <option value="system">跟随系统</option>
+            <option value="light">浅色</option>
+            <option value="dark">深色</option>
+          </select>
+        </label>
+        <button class="btn subtle full" type="button" id="btnLogout">退出登录</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div class="callout warn" id="initialPwBanner" hidden>
+        <div>
+          <strong>仍在使用初始随机密码</strong>
+          <p>建议前往「配置管理」修改为自己的管理员密码，修改后系统会自动清理明文初始密码文件。</p>
+        </div>
+        <a class="btn" href="#config">去修改</a>
+      </div>
+
+      <!-- TAB 1: OVERVIEW -->
+      <section class="page-view" id="overview" tabindex="-1">
+        <div class="hero-card">
+          <header class="hero-head">
+            <div>
+              <h1 id="ovHeadline">正在加载服务状态…</h1>
+              <p id="ovSubline">--</p>
+            </div>
+            <div class="actions">
+              <button class="btn" type="button" id="btnRefreshOverview">刷新状态</button>
+              <button class="btn primary" type="button" id="btnSyncNetwork">手动对账</button>
+            </div>
+          </header>
+          <div class="facts" id="ovFacts">
+            <div><span>服务端版本</span><strong id="ovVersion">--</strong></div>
+            <div><span>运行时长</span><strong id="ovUptime">--</strong></div>
+            <div><span>WireGuard 接口</span><strong id="ovWG">--</strong></div>
+            <div><span>P2P 直连信令</span><strong id="ovP2P">--</strong></div>
+            <div><span>主机注册开关</span><strong id="ovEnroll">--</strong></div>
+            <div><span>控制面入口</span><strong id="ovPublicURL">--</strong></div>
+          </div>
+          <div class="kv-strip">
+            <div><span>公网 IPv4 中转</span><code id="ovRelayV4">--</code></div>
+            <div><span>公网 IPv6 中转</span><code id="ovRelayV6">--</code></div>
+            <div><span>WG 内网子网</span><code id="ovWGSubnet">--</code></div>
+          </div>
+        </div>
+
+        <section class="card">
+          <div class="section-head">
+            <div>
+              <h2>在线主机与串流概览</h2>
+              <p>实时展示各主机 WireGuard 握手、累计中转流量及客户端上报的活跃线路。</p>
+            </div>
+            <a class="btn" href="#hosts">管理主机与端口</a>
+          </div>
+          <div id="ovHostSummary" class="summary-list"></div>
+        </section>
+      </section>
+
+      <!-- TAB 2: HOSTS & PORTS -->
+      <section class="page-view" id="hosts" tabindex="-1" hidden>
+        <header class="page-head">
+          <div>
+            <h1>主机与端口</h1>
+            <p>管理多台被控主机的槽位端口（Slot × 100 偏移）、热更新 GOST 转发与已授权设备。</p>
+          </div>
+          <div class="actions">
+            <button class="btn" type="button" id="btnRefreshHosts">刷新</button>
+            <button class="btn primary" type="button" id="btnOpenSwap" disabled>互换主机槽位</button>
+          </div>
+        </header>
+
+        <div id="hostsList" class="host-stack"></div>
+
+        <section class="card" aria-labelledby="fwTitle">
+          <div class="section-head">
+            <div>
+              <h2 id="fwTitle">云服务器防火墙放行清单</h2>
+              <p>根据当前所有已注册主机的端口槽位自动汇总，Apollo 管理口始终保持阻断。</p>
+            </div>
+            <div class="actions">
+              <button class="btn" type="button" id="btnCopyTCP">复制 TCP</button>
+              <button class="btn" type="button" id="btnCopyUDP">复制 UDP</button>
+              <button class="btn" type="button" id="btnCopyFirewall">复制完整清单</button>
+            </div>
+          </div>
+          <dl class="fw-grid">
+            <div><dt>控制面 TCP</dt><dd><code id="fwControlTCP">--</code></dd></div>
+            <div><dt>WireGuard UDP</dt><dd><code id="fwWGUDP">--</code></dd></div>
+            <div><dt>串流转发 TCP</dt><dd><code id="fwRelayTCP">--</code></dd></div>
+            <div><dt>串流转发 UDP</dt><dd><code id="fwRelayUDP">--</code></dd></div>
+            <div><dt>阻断管理端口（勿放行）</dt><dd><code id="fwBlocked">--</code></dd></div>
+          </dl>
+        </section>
+      </section>
+
+      <!-- TAB 3: CONFIG -->
+      <section class="page-view" id="config" tabindex="-1" hidden>
+        <header class="page-head">
+          <div>
+            <h1>配置管理</h1>
+            <p>业务配置即时生效；VPS 部署配置通过本地运维助手执行并自带失败回滚。</p>
+          </div>
+        </header>
+
+        <section class="card">
+          <div class="section-head">
+            <div>
+              <h2>即时热生效配置</h2>
+              <p>保存在 <code>/var/lib/audesk/runtime.json</code>，无需重启服务。</p>
+            </div>
+          </div>
+          <form id="runtimeConfigForm" class="form-grid">
+            <label class="toggle-row">
+              <span>
+                <strong>允许新主机注册</strong>
+                <small>关闭后，即使持有 enroll-token 也无法注册新电脑，已注册主机不受影响。</small>
+              </span>
+              <input type="checkbox" id="cfgAllowEnroll">
+            </label>
+            <label class="toggle-row">
+              <span>
+                <strong>启用 P2P 开播前直连信令</strong>
+                <small>开启后两端会先尝试 STUN/ICE 直连，失败再自动回退 VPS 中转。</small>
+              </span>
+              <input type="checkbox" id="cfgP2PEnabled">
+            </label>
+            <div class="two-col">
+              <div class="field">
+                <label for="cfgSTUN1">STUN 地址 1</label>
+                <input id="cfgSTUN1" type="text" placeholder="stun:stun.cloudflare.com:3478">
+              </div>
+              <div class="field">
+                <label for="cfgSTUN2">STUN 地址 2</label>
+                <input id="cfgSTUN2" type="text" placeholder="stun:global.stun.twilio.com:3478">
+              </div>
+            </div>
+            <div class="field narrow">
+              <label for="cfgPairTTL">配对码默认有效期（秒，60–600）</label>
+              <input id="cfgPairTTL" type="number" min="60" max="600" step="10">
+            </div>
+            <div class="form-actions">
+              <button class="btn primary" type="submit" id="btnSaveRuntime">保存热配置</button>
+            </div>
+          </form>
+        </section>
+
+        <div class="two-col-cards">
+          <section class="card">
+            <div class="section-head">
+              <div>
+                <h2>主机注册令牌（enroll-token）</h2>
+                <p>Windows 端首次接入此 VPS 时使用的注册令牌。</p>
+              </div>
+            </div>
+            <p class="note" id="enrollTokenNote">当前由 <code>/var/lib/audesk/enroll-token.txt</code> 管理，轮换后旧令牌立即失效。</p>
+            <div class="secret-box" id="rotatedTokenBox" hidden>
+              <span>新注册令牌（仅展示一次，请妥善保存）：</span>
+              <div class="secret-line">
+                <code id="rotatedTokenValue"></code>
+                <button class="btn" type="button" id="btnCopyRotatedToken">复制</button>
+              </div>
+            </div>
+            <div class="form-actions">
+              <button class="btn" type="button" id="btnRotateEnroll">轮换注册令牌</button>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="section-head">
+              <div>
+                <h2>面板登录密码</h2>
+                <p>修改后其他浏览器会话将自动下线。</p>
+              </div>
+            </div>
+            <p class="note" id="passwordEnvNote" hidden>当前已通过环境变量 <code>AUDESK_ADMIN_PASSWORD</code> 锁定密码，无法在网页修改。</p>
+            <form id="passwordForm" class="form-grid">
+              <div class="field">
+                <label for="pwCurrent">当前密码</label>
+                <input id="pwCurrent" type="password" autocomplete="current-password" required>
+              </div>
+              <div class="field">
+                <label for="pwNext">新密码（至少 8 位）</label>
+                <input id="pwNext" type="password" autocomplete="new-password" minlength="8" required>
+              </div>
+              <div class="field">
+                <label for="pwConfirm">确认新密码</label>
+                <input id="pwConfirm" type="password" autocomplete="new-password" minlength="8" required>
+              </div>
+              <div class="form-actions">
+                <button class="btn primary" type="submit" id="btnChangePassword">修改密码</button>
+              </div>
+            </form>
+          </section>
+        </div>
+
+        <section class="card">
+          <div class="section-head">
+            <div>
+              <h2>VPS 系统部署配置</h2>
+              <p>修改公网地址、中转协议族、下载镜像源或反代端口，将调用整机部署脚本应用并自动校验回滚。</p>
+            </div>
+          </div>
+          <div class="callout warn" id="deployOpsMissing" hidden>
+            <div>
+              <strong>尚未初始化整机运维助手</strong>
+              <p>请先在 VPS 终端执行一次新版 <code>deploy-vps.sh</code>，之后即可直接在网页修改系统配置和一键整机升级。</p>
+            </div>
+          </div>
+          <form id="deployConfigForm" class="form-grid">
+            <div class="two-col">
+              <div class="field">
+                <label for="depHTTPSMode">HTTPS 模式（只读）</label>
+                <select id="depHTTPSMode" disabled>
+                  <option value="caddy">Caddy 自动 HTTPS</option>
+                  <option value="proxy">外部反代（Nginx / OpenResty / 共享 Caddy）</option>
+                </select>
+                <small class="hint">切换反代模式需配合外部配置，请在 VPS 终端运行 deploy-vps.sh。</small>
+              </div>
+              <div class="field">
+                <label for="depMirror">默认下载镜像源</label>
+                <select id="depMirror">
+                  <option value="auto">自动（GitHub 优先，CNB 回退）</option>
+                  <option value="cnb">CNB 优先（中国大陆推荐）</option>
+                  <option value="github">仅 GitHub</option>
+                </select>
+              </div>
+            </div>
+            <div class="two-col">
+              <div class="field">
+                <label for="depPublicURL">公网控制面 HTTPS 地址（Public URL）</label>
+                <input id="depPublicURL" type="text" placeholder="https://example.com 或 https://203.0.113.10">
+                <small class="hint">修改域名或外部端口后，已绑定的 Windows / Android 端需同步更新控制面地址。</small>
+              </div>
+              <div class="field">
+                <label for="depHTTPPort">内部回环 HTTP 端口</label>
+                <input id="depHTTPPort" type="number" min="1" max="65535" required>
+                <small class="hint" id="depHTTPPortHint">监听于 127.0.0.1，proxy 模式修改后请同步更新外部反代上游端口。</small>
+              </div>
+            </div>
+            <div class="two-col" id="depCaddyFields">
+              <div class="field">
+                <label for="depDomain">Caddy 域名或公网 IP（可选）</label>
+                <input id="depDomain" type="text" placeholder="留空则跟随 Public URL">
+              </div>
+              <div class="field">
+                <label for="depHTTPSPort">Caddy HTTPS 端口</label>
+                <input id="depHTTPSPort" type="number" min="1" max="65535" placeholder="443">
+              </div>
+            </div>
+            <label class="toggle-row" id="depIPHTTPSRow">
+              <span>
+                <strong>强制 Let's Encrypt 纯 IP 短期证书</strong>
+                <small>仅 Caddy 纯 IP 模式使用（需保持公网 TCP 80 开放）。</small>
+              </span>
+              <input type="checkbox" id="depIPHTTPS">
+            </label>
+            <div class="three-col">
+              <div class="field">
+                <label for="depIPv4">公网 IPv4 中转（填 none 关闭）</label>
+                <input id="depIPv4" type="text" placeholder="203.0.113.10 或 none">
+              </div>
+              <div class="field">
+                <label for="depIPv6">公网 IPv6 中转（填 none 关闭）</label>
+                <input id="depIPv6" type="text" placeholder="2001:db8::1 或 none">
+              </div>
+              <div class="field">
+                <label for="depBindIPv6">GOST 监听 IPv6（留空同上）</label>
+                <input id="depBindIPv6" type="text" placeholder="可选，网卡实际绑定 IPv6">
+              </div>
+            </div>
+            <div class="two-col">
+              <div class="field">
+                <label for="depWGCIDR">WireGuard 子网（只读）</label>
+                <input id="depWGCIDR" type="text" readonly>
+              </div>
+              <div class="field">
+                <label for="depWGPort">WireGuard UDP 端口（只读）</label>
+                <input id="depWGPort" type="text" readonly>
+              </div>
+            </div>
+            <div class="form-actions">
+              <button class="btn primary" type="submit" id="btnApplyDeployConfig">应用部署配置</button>
+            </div>
+          </form>
+        </section>
+      </section>
+
+      <!-- TAB 4: UPGRADE -->
+      <section class="page-view" id="upgrade" tabindex="-1" hidden>
+        <header class="page-head">
+          <div>
+            <h1>系统升级</h1>
+            <p>拉取并 SHA-256 校验目标 Release，直接升级整个 VPS 组件（服务端、GOST、防火墙、systemd 与 Caddy 配置）。</p>
+          </div>
+        </header>
+
+        <div class="callout warn" id="upgradeOpsMissing" hidden>
+          <div>
+            <strong>尚未初始化整机升级助手</strong>
+            <p>当前仍可检查更新版本；如需网页一键升级整个 VPS，请先在 VPS 终端运行一次新版 <code>deploy-vps.sh</code>。</p>
+          </div>
+        </div>
+
+        <section class="card">
+          <div class="section-head">
+            <div>
+              <h2>版本检查与整机升级</h2>
+              <p>当前版本：<strong id="upCurrentVersion">--</strong>（提交 <code id="upCurrentRev">--</code>）</p>
+            </div>
+          </div>
+          <div class="upgrade-controls">
+            <div class="field">
+              <label for="upMirror">下载源</label>
+              <select id="upMirror">
+                <option value="auto">自动（GitHub 优先，CNB 回退）</option>
+                <option value="cnb">CNB 优先（中国大陆）</option>
+                <option value="github">仅 GitHub</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="upTargetTag">目标版本标签</label>
+              <input id="upTargetTag" type="text" value="latest" placeholder="latest 或 v0.2.7">
+            </div>
+            <div class="upgrade-btns">
+              <button class="btn" type="button" id="btnCheckUpdate">检查更新</button>
+              <button class="btn primary" type="button" id="btnStartUpgrade">一键升级整个 VPS</button>
+            </div>
+          </div>
+          <div class="update-result" id="updateCheckResult" hidden></div>
+        </section>
+
+        <section class="card">
+          <div class="section-head">
+            <div>
+              <h2>最近运维 / 升级任务日志</h2>
+              <p id="opsStatusLine">当前空闲</p>
+            </div>
+            <div class="actions">
+              <span class="pill" id="opsStatePill">空闲</span>
+              <button class="btn" type="button" id="btnRefreshOps">刷新状态</button>
+            </div>
+          </div>
+          <p class="form-error" id="opsErrorLine" hidden></p>
+          <pre class="log-box" id="opsLogBox">暂无任务日志。</pre>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: EDIT HOST / PORT SLOT -->
+  <dialog class="modal" id="editHostModal">
+    <form method="dialog" class="modal-card" id="editHostForm">
+      <header class="modal-head">
+        <h2>编辑主机与端口槽位</h2>
+        <button class="icon-btn" type="button" data-close-modal aria-label="关闭">×</button>
+      </header>
+      <input type="hidden" id="editHostId">
+      <div class="callout warn" id="editHostStreamWarn" hidden>
+        <div>
+          <strong>该主机当前检测到活跃串流</strong>
+          <p>修改槽位端口会立即切换 GOST 转发端口，可能导致当前中转串流短暂断开（重连即自动切换新端口）。</p>
+        </div>
+      </div>
+      <div class="field">
+        <label for="editHostName">主机名称</label>
+        <input id="editHostName" type="text" maxlength="64" required>
+      </div>
+      <div class="two-col">
+        <div class="field">
+          <label for="editHostSlot">端口槽位（Slot）</label>
+          <input id="editHostSlot" type="number" min="0" max="169" required>
+          <small class="hint">偏移量 = Slot × 100；修改后 Windows 与 Android 会自动同步。</small>
+        </div>
+        <div class="field">
+          <label for="editHostApolloPort">Apollo HTTP 基准端口（只读）</label>
+          <input id="editHostApolloPort" type="number" readonly>
+          <small class="hint">由 Windows 被控端同步，仅可在 Windows 端更改。</small>
+        </div>
+      </div>
+      <div class="preview-box">
+        <strong>端口映射预览</strong>
+        <div id="editHostPortPreview" class="port-chips"></div>
+        <p class="form-error" id="editHostConflict" hidden></p>
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-modal>取消</button>
+        <button class="btn primary" type="submit" id="btnSubmitEditHost">保存并热更新</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- MODAL: SWAP SLOTS -->
+  <dialog class="modal" id="swapModal">
+    <form method="dialog" class="modal-card" id="swapForm">
+      <header class="modal-head">
+        <h2>互换两台主机槽位</h2>
+        <button class="icon-btn" type="button" data-close-modal aria-label="关闭">×</button>
+      </header>
+      <p class="note">互换过程由 GOST 原子热更新，不影响其余正在串流的主机。</p>
+      <div class="two-col">
+        <div class="field">
+          <label for="swapHostA">主机 A</label>
+          <select id="swapHostA"></select>
+        </div>
+        <div class="field">
+          <label for="swapHostB">主机 B</label>
+          <select id="swapHostB"></select>
+        </div>
+      </div>
+      <p class="form-error" id="swapError" hidden></p>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-modal>取消</button>
+        <button class="btn primary" type="submit" id="btnSubmitSwap">确认互换</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- MODAL: GENERIC CONFIRM -->
+  <dialog class="modal" id="confirmModal">
+    <div class="modal-card">
+      <header class="modal-head">
+        <h2 id="confirmTitle">确认操作</h2>
+        <button class="icon-btn" type="button" data-close-modal aria-label="关闭">×</button>
+      </header>
+      <p id="confirmBody" class="confirm-body"></p>
+      <footer class="modal-foot">
+        <button class="btn" type="button" data-close-modal>取消</button>
+        <button class="btn primary" type="button" id="btnConfirmOk">确认</button>
+      </footer>
+    </div>
+  </dialog>
+</body>
+</html>

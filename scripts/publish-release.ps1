@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Tag = 'v0.2.6',
+    [ValidatePattern('^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Tag = 'v0.2.7',
     [string]$OutputDirectory,
     [string]$WireGuardBundleDir = (Join-Path $env:ProgramFiles 'WireGuard'),
     [string]$WailsPath = 'wails',
@@ -35,7 +35,8 @@ Push-Location $root
 try {
     if (!$ReuseArtifacts) {
         Invoke-ReleaseCommand go vet ./...
-        Invoke-ReleaseCommand go test -race -count=1 ./...
+        Invoke-ReleaseCommand go test -race -count=1 -p 1 ./...
+        Invoke-ReleaseCommand node --test server/web/app.test.cjs
         Push-Location 'host\ui'
         try {
             Invoke-ReleaseCommand go vet ./...

@@ -21,11 +21,20 @@ type PeerSpec struct {
 	IP        string
 }
 
+type PeerStats struct {
+	PublicKey       string
+	Endpoint        string
+	LatestHandshake time.Time
+	RxBytes         uint64
+	TxBytes         uint64
+}
+
 type Controller interface {
 	SyncPeers([]PeerSpec) error
 	SetPeer(PeerSpec) error
 	RemovePeer(string) error
 	HandshakeStats() (map[string]time.Time, error)
+	PeerStats() (map[string]PeerStats, error)
 }
 
 type CLI struct{ iface string }
@@ -132,6 +141,61 @@ func (c *CLI) HandshakeStats() (map[string]time.Time, error) {
 	return parseHandshakes(out)
 }
 
+func (c *CLI) PeerStats() (map[string]PeerStats, error) {
+	out, err := c.run("show", c.iface, "dump")
+	if err != nil {
+		return nil, err
+	}
+	return parseDumpPeers(out)
+}
+
+func parseDumpPeers(out string) (map[string]PeerStats, error) {
+	stats := make(map[string]PeerStats)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	for i, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if i == 0 && len(fields) == 4 {
+			// Interface header line: private-key, public-key, listen-port, fwmark.
+			continue
+		}
+		if len(fields) != 8 || protocol.ValidateWGPublicKey(fields[0]) != nil {
+			return nil, errors.New("invalid wg dump output")
+		}
+		hs, err := strconv.ParseInt(fields[4], 10, 64)
+		if err != nil || hs < 0 {
+			return nil, errors.New("invalid wg dump handshake time")
+		}
+		rx, err := strconv.ParseUint(fields[5], 10, 64)
+		if err != nil {
+			return nil, errors.New("invalid wg dump rx bytes")
+		}
+		tx, err := strconv.ParseUint(fields[6], 10, 64)
+		if err != nil {
+			return nil, errors.New("invalid wg dump tx bytes")
+		}
+		endpoint := fields[2]
+		if endpoint == "(none)" {
+			endpoint = ""
+		}
+		var latest time.Time
+		if hs != 0 {
+			latest = time.Unix(hs, 0)
+		}
+		stats[fields[0]] = PeerStats{
+			PublicKey:       fields[0],
+			Endpoint:        endpoint,
+			LatestHandshake: latest,
+			RxBytes:         rx,
+			TxBytes:         tx,
+		}
+	}
+	return stats, nil
+}
+
 func parseHandshakes(out string) (map[string]time.Time, error) {
 	stats := make(map[string]time.Time)
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
@@ -156,6 +220,7 @@ func parseHandshakes(out string) (map[string]time.Time, error) {
 type Memory struct {
 	mu    sync.Mutex
 	peers map[string]PeerSpec
+	stats map[string]PeerStats
 }
 
 func (m *Memory) SyncPeers(peers []PeerSpec) error {
@@ -193,7 +258,34 @@ func (m *Memory) RemovePeer(key string) error {
 }
 
 func (m *Memory) HandshakeStats() (map[string]time.Time, error) {
-	return map[string]time.Time{}, nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]time.Time, len(m.stats))
+	for key, st := range m.stats {
+		if !st.LatestHandshake.IsZero() {
+			out[key] = st.LatestHandshake
+		}
+	}
+	return out, nil
+}
+
+func (m *Memory) PeerStats() (map[string]PeerStats, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]PeerStats, len(m.stats))
+	for key, st := range m.stats {
+		out[key] = st
+	}
+	return out, nil
+}
+
+func (m *Memory) SetPeerStats(stats map[string]PeerStats) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stats = make(map[string]PeerStats, len(stats))
+	for k, v := range stats {
+		m.stats[k] = v
+	}
 }
 
 func (m *Memory) Peers() []PeerSpec {

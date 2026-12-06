@@ -568,6 +568,12 @@ PY
     if [[ $fault == http-caddy-owned || $fault == http-proxy-inherited || $fault == http-low-port ]]; then
       if ((exit_code)); then cat "$scratch/output" >&2; die "Expected successful deployment for $fault"; fi
       grep -Fxq "AUDESK_HTTP_ADDR=127.0.0.1:$expected_http" "$root/etc/audesk/server.env"
+      grep -Fxq "HTTPS_MODE=$mode" "$root/etc/audesk/deploy.env"
+      grep -Fxq "HTTP_PORT=$expected_http" "$root/etc/audesk/deploy.env"
+      grep -Fxq "PathExists=$root/var/lib/audesk/ops/request.json" "$root/etc/systemd/system/audesk-ops.path"
+      grep -Fq -- '-run-ops' "$root/etc/systemd/system/audesk-ops.service"
+      [[ -d $root/var/lib/audesk/ops ]]
+      [[ -d $root/var/lib/audesk/ops-state ]]
       grep -Fxq 'health' "$scratch/events"
       unit="$root/etc/systemd/system/audesk-server.service"
       if [[ $fault == http-low-port ]]; then
