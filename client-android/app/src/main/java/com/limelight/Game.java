@@ -31,6 +31,7 @@ import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.binding.video.PerfOverlayListener;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.AuDeskStreamReporter;
+import com.limelight.nvstream.ApolloP2P;
 import com.limelight.nvstream.ApolloRouteStore;
 import com.limelight.nvstream.NvConnectionListener;
 import com.limelight.nvstream.StreamConfiguration;
@@ -239,6 +240,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     private MediaCodecDecoderRenderer decoderRenderer;
     private AuDeskStreamReporter routeReporter;
+    private ApolloP2P p2pBridge;
     private boolean reportedCrash;
 
     private WifiManager.WifiLock highPerfWifiLock;
@@ -264,6 +266,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     public static final String EXTRA_HOST = "Host";
     public static final String EXTRA_PORT_OFFSET = "ApolloPortOffset";
     public static final String EXTRA_AUDESK_STREAM_ROUTE = "AuDeskStreamRoute";
+    public static final String EXTRA_AUDESK_P2P_TICKET = "AuDeskP2PTicket";
     public static final String EXTRA_APOLLO_HTTP_PORT = "ApolloHttpPort";
     public static final String EXTRA_PORT = "Port";
     public static final String EXTRA_HTTPS_PORT = "HttpsPort";
@@ -555,6 +558,16 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         pcName = Game.this.getIntent().getStringExtra(EXTRA_PC_NAME);
 
         host = Game.this.getIntent().getStringExtra(EXTRA_HOST);
+        String p2pTicket = getIntent().getStringExtra(EXTRA_AUDESK_P2P_TICKET);
+        if (p2pTicket != null) {
+            p2pBridge = ApolloP2P.take(p2pTicket);
+            if (p2pBridge == null) {
+                Toast.makeText(this, R.string.apollo_p2p_unavailable, Toast.LENGTH_SHORT).show();
+                finish();
+                return;
+            }
+            p2pBridge.watchNetwork(this);
+        }
         int portOffset = getIntent().getIntExtra(EXTRA_PORT_OFFSET, 0);
         int apolloHttpPort = getIntent().getIntExtra(EXTRA_APOLLO_HTTP_PORT, 0);
         port = Game.this.getIntent().getIntExtra(EXTRA_PORT, NvHTTP.DEFAULT_HTTP_PORT);
@@ -748,7 +761,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 .setBitrate(isMetered ? prefConfig.meteredBitrate : prefConfig.bitrate)
                 .setEnableSops(prefConfig.enableSops)
                 .enableLocalAudioPlayback(prefConfig.playHostAudio)
-                .setMaxPacketSize(1392)
+                .setMaxPacketSize(p2pBridge == null ? 1392 : 1024)
                 .setRemoteConfiguration(StreamConfiguration.STREAM_CFG_AUTO)
                 .setSupportedVideoFormats(supportedVideoFormats)
                 .setAttachedGamepadMask(gamepadMask)
@@ -1609,6 +1622,10 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     @Override
     protected void onDestroy() {
         stopRouteReporter();
+        if (p2pBridge != null) {
+            p2pBridge.close();
+            p2pBridge = null;
+        }
         cancelLocalTouchpad("destroy");
         releaseAllRemoteKeys("destroy");
         super.onDestroy();
@@ -3472,17 +3489,23 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             // thread to keep things smooth for the UI. Inside moonlight-common,
             // we prevent another thread from starting a connection before and
             // during the process of stopping this one.
+            ApolloP2P bridge = p2pBridge;
+            p2pBridge = null;
             new Thread() {
                 public void run() {
-                    conn.stop();
-                    if (httpConn != null && quitOnStop) {
-                        try {
-                            sleep(1000);
-                            httpConn.quitApp();
-                            Game.this.runOnUiThread(() -> Toast.makeText(Game.this, Game.this.getResources().getString(R.string.applist_quit_success) + " " + appName, Toast.LENGTH_LONG).show());
-                        } catch (Exception e) {
-                            Game.this.runOnUiThread(() -> Toast.makeText(Game.this, e.getMessage(), Toast.LENGTH_LONG).show());
+                    try {
+                        conn.stop();
+                        if (httpConn != null && quitOnStop) {
+                            try {
+                                sleep(1000);
+                                httpConn.quitApp();
+                                Game.this.runOnUiThread(() -> Toast.makeText(Game.this, Game.this.getResources().getString(R.string.applist_quit_success) + " " + appName, Toast.LENGTH_LONG).show());
+                            } catch (Exception e) {
+                                Game.this.runOnUiThread(() -> Toast.makeText(Game.this, e.getMessage(), Toast.LENGTH_LONG).show());
+                            }
                         }
+                    } finally {
+                        if (bridge != null) bridge.close();
                     }
                 }
             }.start();

@@ -8,6 +8,29 @@ import (
 	"audesk/server/store"
 )
 
+func TestP2PSTUNFromEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name, enabled, configured string
+		want                      []string
+		wantError                 bool
+	}{
+		{name: "default", want: []string{"stun:stun.cloudflare.com:3478", "stun:global.stun.twilio.com:3478"}},
+		{name: "custom", configured: "stun:a.example:3478,stun:b.example:3478",
+			want: []string{"stun:a.example:3478", "stun:b.example:3478"}},
+		{name: "disabled", enabled: "0", configured: "invalid"},
+		{name: "invalid", configured: "stun:a.example:3478", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AUDESK_P2P", tc.enabled)
+			t.Setenv("AUDESK_P2P_STUN", tc.configured)
+			got, err := p2pSTUNFromEnv()
+			if (err != nil) != tc.wantError || !slices.Equal(got, tc.want) {
+				t.Fatalf("STUN configuration = %v, %v; want %v, error=%t", got, err, tc.want, tc.wantError)
+			}
+		})
+	}
+}
+
 func TestResolveRevision(t *testing.T) {
 	info := &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: "source-revision"}}}
 	if got := resolveRevision("image-revision", info); got != "image-revision" {

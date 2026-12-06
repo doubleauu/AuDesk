@@ -25,6 +25,7 @@ import com.limelight.nvstream.ApolloRouteSelector;
 import com.limelight.nvstream.ApolloRouteSelector.RouteMode;
 import com.limelight.nvstream.ApolloRouteSelector.RouteStep;
 import com.limelight.nvstream.ApolloRouteStore;
+import com.limelight.nvstream.ApolloP2P;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostHttpResponseException;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
@@ -280,14 +281,19 @@ public class ServerHelper {
 
         Thread worker = new Thread(() -> {
             ApolloRouteSelector.Selection selected;
+            ApolloP2P.Failure.Reason failureReason = null;
             try {
                 selected = ApolloRouteSelector.select(PlatformBinding.getCryptoProvider(applicationContext),
                         target.serverCert, uniqueId, target.uuid, routeMode, routeFallback, progress, cancelHandle);
+            } catch (ApolloP2P.Failure error) {
+                selected = null;
+                failureReason = error.reason;
             } catch (RuntimeException error) {
                 LimeLog.warning("Apollo route preparation failed: " + error.getClass().getSimpleName());
                 selected = null;
             }
             ApolloRouteSelector.Selection route = selected;
+            ApolloP2P.Failure.Reason p2pFailure = failureReason;
             parent.runOnUiThread(() -> {
                 boolean current = removePendingRouteLaunch(parent, launch);
                 boolean showing = dialog.isShowing();
@@ -296,11 +302,13 @@ public class ServerHelper {
                         parent.isFinishing() || parent.isDestroyed() || (parent instanceof LifecycleOwner &&
                         !((LifecycleOwner) parent).getLifecycle().getCurrentState()
                                 .isAtLeast(Lifecycle.State.RESUMED))) {
+                    if (route != null && route.bridge != null) route.bridge.close();
                     notifyDone.run();
                     return;
                 }
                 if (route == null && !canFallbackToOriginalAddress(routeMode, routeFallback, originalRouteAvailable)) {
-                    String message = routeMode != RouteMode.AUTO && (!routeFallback || routeMode == RouteMode.DIRECT)
+                    String message = p2pFailure != null ? parent.getString(p2pFailureLabel(p2pFailure))
+                            : routeMode != RouteMode.AUTO && (!routeFallback || routeMode == RouteMode.DIRECT)
                             ? parent.getString(R.string.apollo_route_preferred_failed,
                                     parent.getString(routeStepLabel(RouteStep.valueOf(routeMode.name()))))
                             : parent.getString(R.string.pair_pc_offline);
@@ -315,9 +323,18 @@ public class ServerHelper {
                 Toast.makeText(parent, parent.getString(R.string.apollo_route_connected_toast, description),
                         Toast.LENGTH_SHORT).show();
                 int offset = route == null ? 0 : route.portOffset;
-                parent.startActivity(createStartIntent(parent, app, target, uniqueId, withVDisplay,
+                Intent intent = createStartIntent(parent, app, target, uniqueId, withVDisplay,
                         address, httpsPort, offset, route == null ? 0 : address.port - offset,
-                        route == null ? null : route.step));
+                        route == null ? null : route.step);
+                if (route != null && route.bridge != null) {
+                    intent.putExtra(Game.EXTRA_AUDESK_P2P_TICKET, route.bridge.park());
+                }
+                try {
+                    parent.startActivity(intent);
+                } catch (RuntimeException failure) {
+                    if (route != null && route.bridge != null) route.bridge.close();
+                    throw failure;
+                }
                 notifyDone.run();
             });
         }, "Apollo route preparation");
@@ -363,9 +380,19 @@ public class ServerHelper {
     private static int routeStepLabel(RouteStep step) {
         switch (step) {
             case DIRECT: return R.string.apollo_route_step_direct;
+            case P2P: return R.string.apollo_route_step_p2p;
             case RELAY_IPV6: return R.string.apollo_route_step_relay_ipv6;
             case RELAY_IPV4: return R.string.apollo_route_step_relay_ipv4;
             default: throw new AssertionError(step);
+        }
+    }
+
+    private static int p2pFailureLabel(ApolloP2P.Failure.Reason reason) {
+        switch (reason) {
+            case HOST_UNAVAILABLE: return R.string.apollo_p2p_host_unavailable;
+            case CLIENT_UNAVAILABLE: return R.string.apollo_p2p_client_unavailable;
+            case TIMEOUT: return R.string.apollo_p2p_timeout;
+            default: return R.string.apollo_p2p_failed;
         }
     }
 

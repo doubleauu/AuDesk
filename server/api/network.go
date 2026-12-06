@@ -125,6 +125,7 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 	s.lanMu.Lock()
 	delete(s.lan, id)
 	s.lanMu.Unlock()
+	s.p2p.revoke(id, "")
 	w.WriteHeader(http.StatusNoContent)
 }
 

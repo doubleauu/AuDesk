@@ -3,23 +3,32 @@
     <string-array name="apollo_route_mode_values" translatable="false">
         <item>auto</item>
         <item>direct</item>
+        <item>p2p</item>
         <item>relay_v6</item>
         <item>relay_v4</item>
     </string-array>
     <string-array name="apollo_route_mode_names">
         <item>Auto (LAN first)</item>
         <item>LAN only</item>
+        <item>P2P direct</item>
         <item>Public IPv6 relay</item>
         <item>Public IPv4 relay</item>
     </string-array>
     <string-array name="apollo_route_button_labels">
         <item>Route: Auto</item>
         <item>Route: Direct</item>
+        <item>Route: P2P</item>
         <item>Route: IPv6</item>
         <item>Route: IPv4</item>
     </string-array>
 
     <string name="apollo_route_step_direct">LAN direct</string>
+    <string name="apollo_route_step_p2p">P2P direct</string>
+    <string name="apollo_p2p_unavailable">P2P is unavailable on this host or client</string>
+    <string name="apollo_p2p_host_unavailable">The server or Windows Host has not made P2P available</string>
+    <string name="apollo_p2p_client_unavailable">Could not load the Android P2P component</string>
+    <string name="apollo_p2p_timeout">P2P connection timed out</string>
+    <string name="apollo_p2p_failed">P2P could not establish a verified connection to Apollo</string>
     <string name="apollo_route_step_relay_ipv6">IPv6 relay</string>
     <string name="apollo_route_step_relay_ipv4">IPv4 relay</string>
     <string name="apollo_route_original_address">Original address</string>

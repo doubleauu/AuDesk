@@ -11,6 +11,7 @@ import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.http.PairingManager;
 
 import org.json.JSONObject;
+import org.json.JSONArray;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -50,7 +51,7 @@ import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
 
-/** Selects authenticated LAN or native public relay addresses. */
+/** Selects authenticated Apollo routes. */
 public final class ApolloRouteSelector {
     private static final String RELAY_IPV6 = BuildConfig.APOLLO_ROUTE_RELAY_IPV6;
     private static final String RELAY_IPV4 = BuildConfig.APOLLO_ROUTE_RELAY_IPV4;
@@ -62,6 +63,7 @@ public final class ApolloRouteSelector {
     public enum RouteMode {
         AUTO("auto"),
         DIRECT("direct"),
+        P2P("p2p"),
         RELAY_IPV6("relay_v6"),
         RELAY_IPV4("relay_v4");
 
@@ -81,6 +83,7 @@ public final class ApolloRouteSelector {
 
     public enum RouteStep {
         DIRECT("局域网直连"),
+        P2P("P2P 直连"),
         RELAY_IPV6("公网 IPv6 中转"),
         RELAY_IPV4("公网 IPv4 中转");
 
@@ -92,7 +95,7 @@ public final class ApolloRouteSelector {
     }
 
     private static final List<RouteStep> DEFAULT_ORDER = Collections.unmodifiableList(Arrays.asList(
-            RouteStep.DIRECT, RouteStep.RELAY_IPV6, RouteStep.RELAY_IPV4));
+            RouteStep.DIRECT, RouteStep.P2P, RouteStep.RELAY_IPV6, RouteStep.RELAY_IPV4));
 
     public static List<RouteStep> planSteps(RouteMode mode, boolean fallback) {
         if (mode == null || mode == RouteMode.AUTO) return DEFAULT_ORDER;
@@ -172,13 +175,19 @@ public final class ApolloRouteSelector {
         public final RouteStep step;
         public final String description;
         public final int portOffset;
+        public final ApolloP2P bridge;
 
         public Selection(ComputerDetails.AddressTuple address, RouteStep step, int portOffset) {
+            this(address, step, portOffset, null);
+        }
+
+        Selection(ComputerDetails.AddressTuple address, RouteStep step, int portOffset, ApolloP2P bridge) {
             this.address = address;
             this.httpsPort = address.port - 5;
             this.step = step;
             this.description = step.defaultDescription;
             this.portOffset = portOffset;
+            this.bridge = bridge;
         }
 
         public NvHTTP openHttp(String clientId, X509Certificate cert, LimelightCryptoProvider identity) throws IOException {
@@ -264,11 +273,19 @@ public final class ApolloRouteSelector {
                                       RouteMode mode, boolean fallback, ProgressListener progress,
                                       CancelHandle cancel) {
         return tryRoutes(profile, identity, mode, fallback, progress, cancel,
-                route -> verifyHost(route, identity, cert, clientId, uuid, cancel));
+                route -> verifyHost(route, identity, cert, clientId, uuid, cancel),
+                ApolloRouteSelector::hasGlobalIpv6Address,
+                (currentProfile, stun) -> ApolloP2P.prepare(currentProfile, identity, stun,
+                        mode == RouteMode.P2P, cancel,
+                        (route, attempt) -> verifyHost(route, identity, cert, clientId, uuid, attempt)));
     }
 
     public interface RouteOperation<T> {
         T run(Selection route) throws Exception;
+    }
+
+    private interface P2PAttempt<T> {
+        T connect(ApolloRouteStore.Profile profile, JSONArray stun);
     }
 
     public static <T> T tryRoutes(ApolloRouteStore.Profile profile, LimelightCryptoProvider identity,
@@ -282,6 +299,13 @@ public final class ApolloRouteSelector {
                           RouteMode mode, boolean fallback, ProgressListener listener,
                           CancelHandle cancel, RouteOperation<T> operation,
                           java.util.function.BooleanSupplier globalIpv6) {
+        return tryRoutes(profile, identity, mode, fallback, listener, cancel, operation, globalIpv6, null);
+    }
+
+    private static <T> T tryRoutes(ApolloRouteStore.Profile profile, LimelightCryptoProvider identity,
+                          RouteMode mode, boolean fallback, ProgressListener listener,
+                          CancelHandle cancel, RouteOperation<T> operation,
+                          java.util.function.BooleanSupplier globalIpv6, P2PAttempt<T> p2pAttempt) {
         long generation;
         synchronized (ipv6Failures) {
             generation = ipv6Generation;
@@ -297,6 +321,13 @@ public final class ApolloRouteSelector {
             // With an unreachable directory, use the previously advertised relay.
         }
         List<RouteStep> steps = configuredSteps(profile, mode, fallback, globalIpv6);
+        JSONArray stun = lan == null ? null : lan.optJSONArray("p2p_stun");
+        if (p2pAttempt == null || stun == null || stun.length() != 2) {
+            if (p2pAttempt != null && mode == RouteMode.P2P && !fallback) {
+                throw new ApolloP2P.Failure(ApolloP2P.Failure.Reason.HOST_UNAVAILABLE);
+            }
+            steps.remove(RouteStep.P2P);
+        }
         String ipv6Key = ipv6Key(profile);
         boolean ipv6Failed = false;
         RouteStep previous = null;
@@ -306,6 +337,14 @@ public final class ApolloRouteSelector {
             if (listener != null) listener.onStepStarted(step, previous, index + 1, steps.size());
             if (isCancelledOrInterrupted(cancel)) return null;
             try {
+                if (step == RouteStep.P2P) {
+                    T result = p2pAttempt.connect(profile, stun);
+                    if (isCancelledOrInterrupted(cancel)) {
+                        if (result instanceof Selection) ((Selection) result).bridge.close();
+                        return null;
+                    }
+                    return result;
+                }
                 ComputerDetails.AddressTuple address = step == RouteStep.DIRECT
                         ? verifyLan(lan, profile.apolloHttpPort, cancel)
                         : profile.getRelayAddress(step == RouteStep.RELAY_IPV6);
@@ -328,6 +367,10 @@ public final class ApolloRouteSelector {
                         return result;
                     }
                 }
+            } catch (ApolloP2P.Failure failure) {
+                if (isCancelledOrInterrupted(cancel)) return null;
+                if (mode == RouteMode.P2P && !fallback) throw failure;
+                LimeLog.info("AuDesk P2P route unavailable: " + failure.reason);
             } catch (Exception error) {
                 if (!isCancelledOrInterrupted(cancel)) {
                     LimeLog.info("AuDesk " + step + " route unavailable: " + error.getClass().getSimpleName());
@@ -395,6 +438,7 @@ public final class ApolloRouteSelector {
 
     static List<RouteStep> configuredSteps(RouteMode mode, boolean fallback, boolean ipv6, boolean ipv4) {
         List<RouteStep> steps = new ArrayList<>(planSteps(mode, fallback));
+        steps.remove(RouteStep.P2P);
         if (!ipv6 && mode != RouteMode.RELAY_IPV6) steps.remove(RouteStep.RELAY_IPV6);
         if (!ipv4 && mode != RouteMode.RELAY_IPV4) steps.remove(RouteStep.RELAY_IPV4);
         return steps;
@@ -597,7 +641,7 @@ public final class ApolloRouteSelector {
         return route;
     }
 
-    private static String readResponse(Response response) throws IOException {
+    static String readResponse(Response response) throws IOException {
         ResponseBody body = response.body();
         if (!response.isSuccessful() || body == null) throw new IOException("线路探测请求失败");
         if (body.contentLength() > MAX_RESPONSE_BYTES) throw new IOException("线路探测响应过大");

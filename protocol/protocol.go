@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	Version           = "0.2.4"
+	Version           = "0.2.5"
 	DefaultProbePort  = 49017
 	MaxHostNameLen    = 64
 	MaxDeviceNameLen  = 64
@@ -122,18 +122,19 @@ type LanRoutePublish struct {
 }
 
 type LanRouteResponse struct {
-	HostName        string `json:"host_name"`
-	RelayPortOffset int    `json:"relay_port_offset"`
-	ApolloHTTPPort  int    `json:"apollo_http_port"`
-	Available       bool   `json:"available"`
-	IPv4            string `json:"ipv4,omitempty"`
-	Prefix          int    `json:"prefix,omitempty"`
-	UDPPort         int    `json:"udp_port,omitempty"`
-	ProbeKey        string `json:"probe_key,omitempty"`
-	IPv6            string `json:"ipv6,omitempty"`
-	ExpiresIn       int    `json:"expires_in,omitempty"`
-	RelayIPv4       string `json:"relay_ipv4,omitempty"`
-	RelayIPv6       string `json:"relay_ipv6,omitempty"`
+	P2PSTUN         []string `json:"p2p_stun,omitempty"`
+	HostName        string   `json:"host_name"`
+	RelayPortOffset int      `json:"relay_port_offset"`
+	ApolloHTTPPort  int      `json:"apollo_http_port"`
+	Available       bool     `json:"available"`
+	IPv4            string   `json:"ipv4,omitempty"`
+	Prefix          int      `json:"prefix,omitempty"`
+	UDPPort         int      `json:"udp_port,omitempty"`
+	ProbeKey        string   `json:"probe_key,omitempty"`
+	IPv6            string   `json:"ipv6,omitempty"`
+	ExpiresIn       int      `json:"expires_in,omitempty"`
+	RelayIPv4       string   `json:"relay_ipv4,omitempty"`
+	RelayIPv6       string   `json:"relay_ipv6,omitempty"`
 }
 
 type PairURI struct {

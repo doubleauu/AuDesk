@@ -50,7 +50,7 @@ public final class AuDeskStreamReporter implements AutoCloseable {
             return null;
         }
         String kind = route.toLowerCase(Locale.ROOT);
-        if (!kind.equals("direct") && !kind.equals("relay_ipv4") && !kind.equals("relay_ipv6")) {
+        if (!kind.equals("p2p") && !kind.equals("direct") && !kind.equals("relay_ipv4") && !kind.equals("relay_ipv6")) {
             return null;
         }
         HttpUrl endpoint = HttpUrl.parse(profile.serverUrl + "/api/v2/hosts/" + profile.hostId + "/clients/self/stream");

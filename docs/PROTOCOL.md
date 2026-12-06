@@ -1,6 +1,6 @@
 # AuDesk v2 控制面与原生转发
 
-AuDesk 使用 HTTPS 控制面下发配对与路由信息。媒体路径使用 Apollo 原生协议。直连地址通过 LAN HMAC 探测确认。公网地址通向 VPS 上的 GOST，GOST 将 Apollo TCP/UDP 流量送入独立 WireGuard 隧道。
+AuDesk 使用 HTTPS 控制面下发配对与路由信息。LAN 直连通过 HMAC 探测确认。启用 P2P 后，Android 和 Windows 可通过 ICE 建立加密隧道并转发 Apollo 串流。公网中继地址通向 VPS 上的 GOST，GOST 将 Apollo TCP/UDP 流量送入独立 WireGuard 隧道。
 
 ## 配对与签名
 
@@ -39,12 +39,25 @@ Android 使用 RSA PKCS#1 v1.5 与 SHA-256，签名编码为无填充 base64url�
 | `DELETE /api/v2/hosts/{hostId}/clients/self` | Client signature | 客户端自行撤销控制面授权 |
 | `PUT /api/v2/hosts/{hostId}/lan` | Host bearer | 公布 LAN 探测地址、前缀和密钥 |
 | `GET /api/v2/hosts/{hostId}/lan` | Client signature | 读取有效 LAN 候选及最新公网路由参数 |
+| `GET /api/v2/hosts/{hostId}/p2p/inbox` | Host bearer | 声明主机 P2P 可用，长轮询当前会话 |
+| `POST /api/v2/hosts/{hostId}/p2p` | Client signature | 提交 ICE offer，创建 P2P 会话 |
+| `POST /api/v2/hosts/{hostId}/p2p/{sid}/answer` | Host bearer | 提交 ICE answer 或拒绝确认 |
+| `GET /api/v2/hosts/{hostId}/p2p/{sid}` | Client signature | 等待 answer 或拒绝确认 |
+| `PUT /api/v2/hosts/{hostId}/p2p/{sid}` | Client signature | 确认或续期已验证的 P2P 会话 |
+| `DELETE /api/v2/hosts/{hostId}/p2p/{sid}` | Client signature | 关闭或取消本客户端的 P2P 会话 |
 
 注册请求含 `name`、`apollo_cert_sha256`、`wg_public_key`，并可传 `apollo_http_port`。WireGuard 公钥为标准 Base64 编码的非全零 32 字节 Curve25519 公钥。注册地址从配置的 IPv4 池依次分配，保留网关与保留地址。已分配主机轮换时保留自己的 IP 和槽位。空闲的 IP 与槽位可被后续主机复用。
 
 注册和轮换的成功响应含 `host_id`、`host_token`、`wg_server_public_key`、`wg_endpoint_ipv4`、`wg_endpoint_ipv6`、`wg_assigned_ip`、`wg_server_ip`、`wg_subnet_cidr`、`wg_mtu`，以及 `relay_ipv4`、`relay_ipv6`、`relay_port_offset`、`apollo_http_port`。WireGuard 默认 UDP 51820、MTU 1380。Windows 端只将 VPS 网关 `/32` 加入 AllowedIPs，并保持 25 秒 keepalive。
 
 配对响应包括 `host_id`、`host_name`、`apollo_cert_sha256`、`client_cert_sha256` 与上述四个中转字段。LAN 响应包括这些中转字段和 `host_name`，并在 LAN 候选有效时携带 `available`、`ipv4`、`prefix`、`udp_port`、`probe_key`、`ipv6`（如主机提供）与 `expires_in`。候选 TTL 为 75 秒，IPv4 候选必须是 RFC 1918 地址。客户端发送由 4 字节 `APQ1`、16 字节随机数、32 字节 HMAC-SHA256 组成的 UDP 49017 探测包，并验证同一随机数、`APR1` 与对应 HMAC。探测确认后直接连接 LAN Apollo 端口。
+
+## P2P 开播前选路
+
+- 自动模式按 LAN、P2P、VPS IPv6、VPS IPv4 依次选路。P2P 从请求会话到验证 Apollo 共用 3 秒。手动 P2P 的预算为 30 秒，开启回退时依次尝试 LAN、VPS IPv6、VPS IPv4。
+- VPS 和 Windows Host 默认启用 P2P。VPS 默认下发 Cloudflare 和 Twilio 的 UDP STUN 地址。可设置 `AUDESK_P2P_STUN` 配置两个以逗号分隔的 STUN URL。Windows Host 正在轮询时，签名的 LAN 响应通过 `p2p_stun` 下发 STUN 地址。
+- 在 VPS 或 Windows Host 设置 `AUDESK_P2P=0` 可关闭 P2P。Windows Host 也支持 `-p2p=false`，显式命令行参数优先。
+- Android 和 Windows 交换 ICE 候选和临时证书指纹。验证加密路径后，P2P 转发 Apollo 六个串流端口。管理端口 47990 和自定义端口偏移 H+1 禁止转发。
 
 ## 中转端口
 

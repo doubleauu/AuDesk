@@ -2,6 +2,7 @@ apply plugin: 'com.android.application'
 
 def genericRelease = (project.findProperty('genericBuild') ?: 'false').toString().equalsIgnoreCase('true')
 def artemisRelease = new groovy.json.JsonSlurper().parse(rootProject.file('release-version.json'))
+def buildAuDeskP2P = genericRelease || providers.gradleProperty('enableAuDeskP2p').orElse('false').get().toBoolean()
 
 android {
     ndkVersion project.findProperty('touchpadNdkVersion') ?: "27.0.12077973"
@@ -211,6 +212,42 @@ android {
     testOptions {
         unitTests.includeAndroidResources = true
     }
+}
+
+if (buildAuDeskP2P) {
+    def goRoot = rootProject.projectDir.parentFile
+    def hostWindows = System.getProperty('os.name').toLowerCase(Locale.ROOT).contains('windows')
+    def bundledGo = new File(goRoot.parentFile, 'build-tools/go/bin/go.exe')
+    def goCommand = hostWindows && bundledGo.isFile() ? bundledGo.absolutePath : 'go'
+    def nativeBuild = layout.buildDirectory.dir('generated/audesk-p2p')
+    def aar = nativeBuild.map { it.file('audesk-p2p.aar') }
+    def gobind = nativeBuild.map { it.file(hostWindows ? 'gobind.exe' : 'gobind') }
+    def installBindTool = tasks.register('buildAuDeskGobind', Exec) {
+        workingDir goRoot
+        inputs.files(new File(goRoot, 'go.mod'), new File(goRoot, 'go.sum'))
+        outputs.file gobind
+        commandLine goCommand, 'build', '-o', gobind.get().asFile.absolutePath, 'golang.org/x/mobile/cmd/gobind'
+    }
+    def bind = tasks.register('buildAuDeskP2PAar', Exec) {
+        dependsOn installBindTool
+        workingDir goRoot
+        inputs.files(fileTree(goRoot) {
+            include 'go.mod', 'go.sum', 'transport/**/*.go', 'protocol/**/*.go', 'third_party/anet/**'
+            exclude '**/*_test.go'
+        })
+        inputs.property 'ndkVersion', android.ndkVersion
+        outputs.file aar
+        def toolDirs = [nativeBuild.get().asFile.absolutePath]
+        if (hostWindows && bundledGo.isFile()) toolDirs.add(bundledGo.parent)
+        environment 'PATH', (toolDirs + [System.getenv('PATH')]).join(File.pathSeparator)
+        environment 'JAVA_HOME', System.getProperty('java.home')
+        environment 'ANDROID_HOME', android.sdkDirectory.absolutePath
+        environment 'ANDROID_NDK_HOME', new File(android.sdkDirectory, "ndk/${android.ndkVersion}").absolutePath
+        commandLine goCommand, 'run', 'golang.org/x/mobile/cmd/gomobile', 'bind', '-target=android/arm64',
+                '-androidapi=24', '-javapkg=com.limelight.ice', '-trimpath',
+                '-o', aar.get().asFile.absolutePath, './transport/mobile'
+    }
+    dependencies.add('implementation', files(aar).builtBy(bind))
 }
 
 dependencies {

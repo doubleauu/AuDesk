@@ -3,17 +3,25 @@
     <string-array name="apollo_route_mode_names">
         <item>自动（局域网优先）</item>
         <item>仅局域网直连</item>
+        <item>P2P 直连</item>
         <item>公网 IPv6 中转</item>
         <item>公网 IPv4 中转</item>
     </string-array>
     <string-array name="apollo_route_button_labels">
         <item>线路：自动</item>
         <item>线路：直连</item>
+        <item>线路：P2P</item>
         <item>线路：IPv6</item>
         <item>线路：IPv4</item>
     </string-array>
 
     <string name="apollo_route_step_direct">局域网直连</string>
+    <string name="apollo_route_step_p2p">P2P 直连</string>
+    <string name="apollo_p2p_unavailable">主机或客户端当前无法使用 P2P</string>
+    <string name="apollo_p2p_host_unavailable">VPS 或 Windows Host 当前未提供可用的 P2P</string>
+    <string name="apollo_p2p_client_unavailable">Android P2P 组件加载失败</string>
+    <string name="apollo_p2p_timeout">P2P 建连超时</string>
+    <string name="apollo_p2p_failed">P2P 无法建立通过验证的 Apollo 连接</string>
     <string name="apollo_route_step_relay_ipv6">公网 IPv6 中转</string>
     <string name="apollo_route_step_relay_ipv4">公网 IPv4 中转</string>
     <string name="apollo_route_original_address">原有地址</string>

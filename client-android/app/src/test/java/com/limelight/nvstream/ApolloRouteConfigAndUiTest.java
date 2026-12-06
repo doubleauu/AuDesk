@@ -82,7 +82,7 @@ public class ApolloRouteConfigAndUiTest {
         options.put(APOLLO_ROUTE_MODE_PREF_STRING, "p2p");
         options.put(APOLLO_ROUTE_FALLBACK_PREF_STRING, false);
         activateProfile(options);
-        assertEquals("auto", PreferenceConfiguration.readPreferences(context).apolloRouteMode);
+        assertEquals("p2p", PreferenceConfiguration.readPreferences(context).apolloRouteMode);
 
         AtomicInteger profileUpdates = new AtomicInteger();
         ProfilesManager.ProfileChangeListener listener = profileUpdates::incrementAndGet;
@@ -144,7 +144,7 @@ public class ApolloRouteConfigAndUiTest {
         assertEquals(themed.getString(R.string.title_apollo_route_mode), button.getContentDescription());
 
         String[] values = themed.getResources().getStringArray(R.array.apollo_route_mode_values);
-        assertArrayEquals(new String[]{"auto", "direct", "relay_v6", "relay_v4"}, values);
+        assertArrayEquals(new String[]{"auto", "direct", "p2p", "relay_v6", "relay_v4"}, values);
         assertEquals(values.length, themed.getResources().getStringArray(R.array.apollo_route_mode_names).length);
         assertEquals(values.length, themed.getResources().getStringArray(R.array.apollo_route_button_labels).length);
     }

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Tag = 'v0.2.4',
+    [ValidatePattern('^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Tag = 'v0.2.5',
     [string]$OutputDirectory,
     [string]$WireGuardBundleDir = (Join-Path $env:ProgramFiles 'WireGuard'),
     [string]$WailsPath = 'wails',

@@ -500,7 +500,7 @@
   }
 
   function formatStreamReport(report) {
-    const labels = { direct: '局域网直连', relay_ipv4: 'VPS IPv4 中继', relay_ipv6: 'VPS IPv6 中继' };
+    const labels = { direct: '局域网直连', p2p: 'P2P 直连', relay_ipv4: 'VPS IPv4 中继', relay_ipv6: 'VPS IPv6 中继' };
     const label = labels[report?.route];
     if (!label) return '';
     const fields = [label];

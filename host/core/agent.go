@@ -38,6 +38,7 @@ type AgentOptions struct {
 	LANProbePort     int
 	AllowHTTPForTest bool
 	SandboxMode      bool
+	EnableP2P        bool
 }
 
 type Agent struct {
@@ -421,6 +422,9 @@ func (a *Agent) restartWorkers() {
 	a.wg.Add(2)
 	go func() { defer a.wg.Done(); a.lanPub.Run(runCtx) }()
 	go func() { defer a.wg.Done(); a.wgLoop(runCtx, cfg) }()
+	if a.opts.EnableP2P {
+		a.wg.Go(func() { a.runP2P(runCtx, cfg) })
+	}
 }
 
 func (a *Agent) stopWorkersLocked() {

@@ -49,7 +49,7 @@ public class ApolloRouteSelectorTest {
     @Test
     public void storedRouteModesAndUnknownValuesResolveCorrectly() {
         assertEquals(RouteMode.AUTO, RouteMode.fromPreference("auto"));
-        assertEquals(RouteMode.AUTO, RouteMode.fromPreference("p2p"));
+        assertEquals(RouteMode.P2P, RouteMode.fromPreference("p2p"));
         assertEquals(RouteMode.DIRECT, RouteMode.fromPreference("direct"));
         assertEquals(RouteMode.RELAY_IPV6, RouteMode.fromPreference("relay_v6"));
         assertEquals(RouteMode.RELAY_IPV4, RouteMode.fromPreference("relay_v4"));
@@ -77,7 +77,7 @@ public class ApolloRouteSelectorTest {
 
     @Test
     public void autoAlwaysUsesDefaultOrder() {
-        List<RouteStep> expected = Arrays.asList(DIRECT, RELAY_IPV6, RELAY_IPV4);
+        List<RouteStep> expected = Arrays.asList(DIRECT, RouteStep.P2P, RELAY_IPV6, RELAY_IPV4);
         assertEquals(expected, ApolloRouteSelector.planSteps(RouteMode.AUTO, true));
         assertEquals(expected, ApolloRouteSelector.planSteps(RouteMode.AUTO, false));
         assertEquals(expected, ApolloRouteSelector.planSteps(null, true));
@@ -87,8 +87,9 @@ public class ApolloRouteSelectorTest {
     @Test
     public void preferredRouteIsFirstAndRemainingRoutesKeepTheirDefaultOrder() {
         assertPlan(RouteMode.DIRECT, DIRECT);
-        assertPlan(RouteMode.RELAY_IPV6, RELAY_IPV6, DIRECT, RELAY_IPV4);
-        assertPlan(RouteMode.RELAY_IPV4, RELAY_IPV4, DIRECT, RELAY_IPV6);
+        assertPlan(RouteMode.P2P, RouteStep.P2P, DIRECT, RELAY_IPV6, RELAY_IPV4);
+        assertPlan(RouteMode.RELAY_IPV6, RELAY_IPV6, DIRECT, RouteStep.P2P, RELAY_IPV4);
+        assertPlan(RouteMode.RELAY_IPV4, RELAY_IPV4, DIRECT, RouteStep.P2P, RELAY_IPV6);
     }
 
     @Test
@@ -156,7 +157,7 @@ public class ApolloRouteSelectorTest {
         assertSame(probe.success, ApolloRouteSelector.selectWithExecutor(
                 ApolloRouteSelector.planSteps(RouteMode.RELAY_IPV4, true), probe, probe, null));
         assertEquals(Arrays.asList(RELAY_IPV4, DIRECT), probe.attempted);
-        assertEquals(Arrays.asList("1/3 RELAY_IPV4 after null", "2/3 DIRECT after RELAY_IPV4"), probe.progress);
+        assertEquals(Arrays.asList("1/4 RELAY_IPV4 after null", "2/4 DIRECT after RELAY_IPV4"), probe.progress);
     }
 
     @Test

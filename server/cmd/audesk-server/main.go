@@ -27,6 +27,15 @@ import (
 
 var buildRev string // Set via -ldflags when the build context omits VCS metadata.
 
+const defaultP2PSTUN = "stun:stun.cloudflare.com:3478,stun:global.stun.twilio.com:3478"
+
+func p2pSTUNFromEnv() ([]string, error) {
+	if strings.TrimSpace(os.Getenv("AUDESK_P2P")) == "0" {
+		return nil, nil
+	}
+	return protocol.ParseP2PSTUN(envOr("AUDESK_P2P_STUN", defaultP2PSTUN))
+}
+
 func resolveRevision(linked string, info *debug.BuildInfo) string {
 	if linked != "" {
 		return linked
@@ -110,6 +119,10 @@ func main() {
 	trustedProxies := flag.String("trusted-proxies", envOr("AUDESK_TRUSTED_PROXIES", "127.0.0.1/32,::1/128"), "comma-separated trusted reverse-proxy CIDRs for X-Real-IP")
 	healthCheck := flag.Bool("healthcheck", false, "probe local HTTP /healthz and exit 0 if healthy")
 	flag.Parse()
+	p2pSTUN, err := p2pSTUNFromEnv()
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	if *healthCheck {
 		target := *httpAddr
@@ -232,6 +245,7 @@ func main() {
 		PublicURL: *publicURL, Revision: revision, WGInterface: *wgIface, WGPort: *wgPort,
 		WGServerPublicKey: publicKey, WGSubnet: subnet, RelayIPv4: cleanV4, RelayIPv6: cleanV6,
 		TrustedProxyCIDRs: parseCIDRs(*trustedProxies),
+		P2PSTUN:           p2pSTUN,
 	}, st, controller, forwarder)
 	deadline := time.Now().Add(15 * time.Second)
 	for delay := 200 * time.Millisecond; ; delay = min(2*time.Second, 2*delay) {

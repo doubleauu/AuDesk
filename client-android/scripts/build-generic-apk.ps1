@@ -108,13 +108,11 @@ try {
         $zip = [IO.Compression.ZipFile]::OpenRead($stagedApk)
         try {
             $entryNames = @($zip.Entries | ForEach-Object { $_.FullName })
-            foreach ($reqLib in @('lib/arm64-v8a/libmoonlight-core.so')) {
+            foreach ($reqLib in @('lib/arm64-v8a/libmoonlight-core.so', 'lib/arm64-v8a/libgojni.so')) {
                 if ($entryNames -notcontains $reqLib) {
                     throw "Missing required native library inside APK: $reqLib"
                 }
             }
-
-            if ($entryNames -match '(^|/)libgojni[.]so$') { throw 'Obsolete Go JNI library found in generic APK' }
 
             $dexEntries = @($zip.Entries | Where-Object { $_.FullName -match '^classes\d*\.dex$' })
             if ($dexEntries.Count -eq 0) {
@@ -123,7 +121,8 @@ try {
             $missingMarkers = New-Object System.Collections.Generic.HashSet[string]
             foreach ($reqMarker in @(
                 'Lcom/limelight/nvstream/ApolloRouteStore;',
-                'Lcom/limelight/nvstream/ApolloRouteSelector;'
+                'Lcom/limelight/nvstream/ApolloRouteSelector;',
+                'Lcom/limelight/ice/mobile/Mobile;'
             )) {
                 [void]$missingMarkers.Add($reqMarker)
             }

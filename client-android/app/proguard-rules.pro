@@ -41,3 +41,5 @@
 
 -keep class com.limelight.nvstream.ApolloRouteStore
 -keep class com.limelight.nvstream.ApolloRouteSelector
+-keep class com.limelight.ice.mobile.** { *; }
+-keep class go.** { *; }

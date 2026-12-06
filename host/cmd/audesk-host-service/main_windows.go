@@ -76,6 +76,7 @@ func main() {
 	operatorSID := flag.String("operator-sid", "", "optional single Windows user SID authorized for IPC alongside SYSTEM and Administrators")
 	lanPort := flag.Int("lan-port", protocol.DefaultProbePort, "UDP port for authenticated LAN probes")
 	console := flag.Bool("console", false, "run interactively in console (sandbox / dev mode)")
+	p2p := flag.Bool("p2p", strings.TrimSpace(os.Getenv("AUDESK_P2P")) != "0", "enable AuDesk P2P sessions")
 	flag.Parse()
 
 	opts := core.AgentOptions{
@@ -83,6 +84,7 @@ func main() {
 		LogPath:      *logPath,
 		LANProbePort: *lanPort,
 		SandboxMode:  *console,
+		EnableP2P:    *p2p,
 	}
 
 	inService, err := svc.IsWindowsService()

@@ -30,6 +30,7 @@ type Config struct {
 	RelayIPv4         string
 	RelayIPv6         string
 	TrustedProxyCIDRs []netip.Prefix
+	P2PSTUN           []string
 }
 
 type Server struct {
@@ -40,6 +41,7 @@ type Server struct {
 	replay     *protocol.ReplayCache
 	pairReplay *protocol.ReplayCache
 	pairLimit  *ipRateLimiter
+	p2p        *p2pDirectory
 	hostMu     sync.RWMutex
 	lanMu      sync.RWMutex
 	lan        map[string]lanEntry
@@ -62,6 +64,7 @@ func NewServer(cfg Config, st *store.Store, wgController wg.Controller, forwarde
 		replay:     protocol.NewReplayCache(protocol.MaxReplayEntries, 2*protocol.TimeWindowSeconds+1),
 		pairReplay: protocol.NewReplayCache(protocol.MaxReplayEntries, 2*protocol.TimeWindowSeconds+1),
 		pairLimit:  newIPRateLimiter(12, time.Minute, 4096),
+		p2p:        newP2PDirectory(),
 		lan:        make(map[string]lanEntry), mux: http.NewServeMux(), nowFunc: time.Now,
 	}
 	s.registerRoutes()
@@ -88,6 +91,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v2/hosts/{hostId}/clients/self/stream", s.handleReportClientStream)
 	s.mux.HandleFunc("PUT /api/v2/hosts/{hostId}/lan", s.handlePublishLAN)
 	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/lan", s.handleGetLAN)
+	if len(s.cfg.P2PSTUN) == 2 {
+		s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/p2p/inbox", s.handleP2PInbox)
+		s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/p2p", s.handleP2PCreate)
+		s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/p2p/{sid}/answer", s.handleP2PAnswer)
+		for _, method := range []string{"GET", "PUT", "DELETE"} {
+			s.mux.HandleFunc(method+" /api/v2/hosts/{hostId}/p2p/{sid}", s.handleP2PClientSession)
+		}
+	}
 }
 
 func (s *Server) handleReportClientStream(w http.ResponseWriter, r *http.Request) {
@@ -97,7 +108,7 @@ func (s *Server) handleReportClientStream(w http.ResponseWriter, r *http.Request
 	}
 	var report protocol.ClientStreamReport
 	if len(body) > 512 || json.Unmarshal(body, &report) != nil ||
-		(report.Route != "direct" && report.Route != "relay_ipv4" && report.Route != "relay_ipv6") ||
+		(report.Route != "p2p" && report.Route != "direct" && report.Route != "relay_ipv4" && report.Route != "relay_ipv6") ||
 		(report.FrameLossBP != nil && (*report.FrameLossBP < 0 || *report.FrameLossBP > 10000)) ||
 		(report.ControlRTTMS != nil && (*report.ControlRTTMS < 0 || *report.ControlRTTMS > 60000)) {
 		writeError(w, http.StatusBadRequest, "invalid stream sample")
@@ -311,6 +322,7 @@ func (s *Server) revokeClient(w http.ResponseWriter, hostID, clientID string) {
 		writeError(w, http.StatusNotFound, "client not found")
 		return
 	}
+	s.p2p.revoke(hostID, clientID)
 	writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
 }
 
@@ -347,6 +359,11 @@ func (s *Server) handleGetLAN(w http.ResponseWriter, r *http.Request) {
 		HostName: host.Name, ApolloHTTPPort: network.ApolloHTTPPort,
 		RelayPortOffset: network.RelayPortOffset, RelayIPv4: network.RelayIPv4, RelayIPv6: network.RelayIPv6,
 	}
+	s.p2p.mu.Lock()
+	if s.p2p.ready[host.HostID].After(s.nowFunc()) {
+		resp.P2PSTUN = s.cfg.P2PSTUN
+	}
+	s.p2p.mu.Unlock()
 	s.lanMu.RLock()
 	entry, ok := s.lan[host.HostID]
 	s.lanMu.RUnlock()
