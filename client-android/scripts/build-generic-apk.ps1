@@ -62,6 +62,7 @@ try {
             "-PtouchpadVersionCode=$VersionCode",
             "-PtouchpadVersionSuffix=$VersionSuffix",
             '--no-daemon', '--console=plain', '--max-workers=2',
+            '--no-build-cache', ':app:clean',
             ':app:testNonRoot_gameTouchpadTestUnitTest',
             ':app:assembleNonRoot_gameTouchpadTest'
         )
@@ -114,6 +115,17 @@ try {
                 }
             }
 
+            # An older test bridge looked up this Java callback during MoonBridge.init.
+            $socketCallback = "bridgeUdpSocketBound`0"
+            $byteEncoding = [Text.Encoding]::GetEncoding('ISO-8859-1')
+            $moonlightLibrary = $zip.GetEntry('lib/arm64-v8a/libmoonlight-core.so')
+            $reader = [IO.StreamReader]::new($moonlightLibrary.Open(), $byteEncoding)
+            try {
+                $nativeExpectsSocketCallback = $reader.ReadToEnd().Contains($socketCallback)
+            } finally {
+                $reader.Dispose()
+            }
+
             $dexEntries = @($zip.Entries | Where-Object { $_.FullName -match '^classes\d*\.dex$' })
             if ($dexEntries.Count -eq 0) {
                 throw 'No classes*.dex found inside APK'
@@ -126,6 +138,7 @@ try {
             )) {
                 [void]$missingMarkers.Add($reqMarker)
             }
+            $dexContainsSocketCallback = $false
             foreach ($dexEntry in $dexEntries) {
                 $ms = New-Object System.IO.MemoryStream
                 $stream = $dexEntry.Open()
@@ -139,7 +152,8 @@ try {
                 if ($dexBytes.Length -lt 8 -or [Text.Encoding]::ASCII.GetString($dexBytes, 0, 4) -ne "dex`n") {
                     throw "Invalid DEX header in $($dexEntry.FullName)"
                 }
-                $dexAscii = [Text.Encoding]::GetEncoding('ISO-8859-1').GetString($dexBytes)
+                $dexAscii = $byteEncoding.GetString($dexBytes)
+                $dexContainsSocketCallback = $dexContainsSocketCallback -or $dexAscii.Contains($socketCallback)
                 foreach ($cand in @($missingMarkers)) {
                     if ($dexAscii.Contains($cand + "`0")) {
                         [void]$missingMarkers.Remove($cand)
@@ -148,6 +162,9 @@ try {
             }
             if ($missingMarkers.Count -gt 0) {
                 throw ("Required classes/protocol markers missing from minified APK DEX (stale AAR?): " + (@($missingMarkers) -join ', '))
+            }
+            if ($nativeExpectsSocketCallback -and !$dexContainsSocketCallback) {
+                throw 'The Moonlight JNI library expects bridgeUdpSocketBound, which is absent from the APK DEX.'
             }
         } finally {
             $zip.Dispose()
