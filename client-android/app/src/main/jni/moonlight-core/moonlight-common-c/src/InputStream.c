@@ -32,11 +32,6 @@ static struct {
     int deltaX, deltaY;
     bool dirty; // Update ready to send (queued packet holder in packetQueue)
 } currentRelativeMouseState;
-static struct {
-    int x, y;
-    int width, height;
-    bool dirty; // Update ready to send (queued packet holder in packetQueue)
-} currentAbsoluteMouseState;
 
 #define CLAMP(val, min, max) (((val) < (min)) ? (min) : (((val) > (max)) ? (max) : (val)))
 
@@ -92,6 +87,26 @@ typedef struct _PACKET_HOLDER {
     } packet;
 } PACKET_HOLDER, *PPACKET_HOLDER;
 
+// Points to the currently queued absolute mouse move packet eligible for in-place
+// 1ms coalescing. Cleared on send or on any button/scroll/relative boundary so
+// subsequent moves never overwrite coordinates before a click or scroll.
+static PPACKET_HOLDER pendingAbsMousePacket;
+
+static void populateAbsMousePacket(PPACKET_HOLDER holder, short x, short y, short referenceWidth, short referenceHeight) {
+    short clampedW = referenceWidth > 1 ? referenceWidth : 2;
+    short clampedH = referenceHeight > 1 ? referenceHeight : 2;
+    holder->packet.mouseMoveAbs.x = BE16(x);
+    holder->packet.mouseMoveAbs.y = BE16(y);
+
+    // There appears to be a rounding error in GFE's scaling calculation which prevents
+    // the cursor from reaching the far edge of the screen when streaming at smaller
+    // resolutions with a higher desktop resolution (like streaming 720p with a desktop
+    // resolution of 1080p, or streaming 720p/1080p with a desktop resolution of 4K).
+    // Subtracting one from the reference dimensions seems to work around this issue.
+    holder->packet.mouseMoveAbs.width = BE16(clampedW - 1);
+    holder->packet.mouseMoveAbs.height = BE16(clampedH - 1);
+}
+
 // Initializes the input stream
 int initializeInputStream(void) {
     memcpy(currentAesIv, StreamConfig.remoteInputAesIv, sizeof(currentAesIv));
@@ -120,7 +135,7 @@ int initializeInputStream(void) {
 
     memset(currentGamepadSensorState, 0, sizeof(currentGamepadSensorState));
     memset(&currentRelativeMouseState, 0, sizeof(currentRelativeMouseState));
-    memset(&currentAbsoluteMouseState, 0, sizeof(currentAbsoluteMouseState));
+    pendingAbsMousePacket = NULL;
     PltCreateMutex(&batchedInputMutex);
 
     return 0;
@@ -154,6 +169,7 @@ void destroyInputStream(void) {
         entry = nextEntry;
     }
 
+    pendingAbsMousePacket = NULL;
     PltDeleteMutex(&batchedInputMutex);
 }
 
@@ -479,34 +495,25 @@ static void inputSendThreadProc(void* context) {
             freePacketHolder(holder);
             continue;
         }
-        // If it's an absolute mouse move packet, we should only send the latest
+        // If it's an absolute mouse move packet, coalesce while still the latest un-frozen packet
         else if (holder->packet.header.magic == LE32(MOUSE_MOVE_ABS_MAGIC)) {
             uint64_t now = PltGetMillis();
 
-            // Delay for batching if required
-            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
+            PltLockMutex(&batchedInputMutex);
+            bool stillCoalescing = (pendingAbsMousePacket == holder);
+            PltUnlockMutex(&batchedInputMutex);
+
+            // Delay for batching only if not already frozen by a subsequent button/scroll/mode boundary
+            if (stillCoalescing && now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
                 flushInputOnControlStream();
                 PltSleepMs((int)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
                 now = PltGetMillis();
             }
 
             PltLockMutex(&batchedInputMutex);
-
-            // Populate the packet with the latest state
-            holder->packet.mouseMoveAbs.x = BE16(currentAbsoluteMouseState.x);
-            holder->packet.mouseMoveAbs.y = BE16(currentAbsoluteMouseState.y);
-
-            // There appears to be a rounding error in GFE's scaling calculation which prevents
-            // the cursor from reaching the far edge of the screen when streaming at smaller
-            // resolutions with a higher desktop resolution (like streaming 720p with a desktop
-            // resolution of 1080p, or streaming 720p/1080p with a desktop resolution of 4K).
-            // Subtracting one from the reference dimensions seems to work around this issue.
-            holder->packet.mouseMoveAbs.width = BE16(currentAbsoluteMouseState.width - 1);
-            holder->packet.mouseMoveAbs.height = BE16(currentAbsoluteMouseState.height - 1);
-
-            // The state change is no longer pending
-            currentAbsoluteMouseState.dirty = false;
-
+            if (pendingAbsMousePacket == holder) {
+                pendingAbsMousePacket = NULL;
+            }
             PltUnlockMutex(&batchedInputMutex);
 
             lastMousePacketTime = now;
@@ -764,6 +771,9 @@ int LiSendMouseMoveEvent(short deltaX, short deltaY) {
 
     PltLockMutex(&batchedInputMutex);
 
+    // Freeze any pending absolute position before queuing relative mouse movement
+    pendingAbsMousePacket = NULL;
+
     // Combine the previous deltas with the new one
     currentRelativeMouseState.deltaX += deltaX;
     currentRelativeMouseState.deltaY += deltaY;
@@ -823,14 +833,12 @@ int LiSendMousePositionEvent(short x, short y, short referenceWidth, short refer
 
     PltLockMutex(&batchedInputMutex);
 
-    // Overwrite the previous mouse location with the new one
-    currentAbsoluteMouseState.x = x;
-    currentAbsoluteMouseState.y = y;
-    currentAbsoluteMouseState.width = referenceWidth;
-    currentAbsoluteMouseState.height = referenceHeight;
-
-    // Queue a packet holder if this is the only pending absolute mouse event
-    if (!currentAbsoluteMouseState.dirty) {
+    // Coalesce into the pending absolute mouse packet if no button/scroll/mode boundary occurred
+    if (pendingAbsMousePacket != NULL) {
+        populateAbsMousePacket(pendingAbsMousePacket, x, y, referenceWidth, referenceHeight);
+        err = 0;
+    }
+    else {
         holder = allocatePacketHolder(0);
         if (holder == NULL) {
             PltUnlockMutex(&batchedInputMutex);
@@ -845,22 +853,17 @@ int LiSendMousePositionEvent(short x, short y, short referenceWidth, short refer
         holder->packet.mouseMoveAbs.header.size = BE32(sizeof(NV_ABS_MOUSE_MOVE_PACKET) - sizeof(uint32_t));
         holder->packet.mouseMoveAbs.header.magic = LE32(MOUSE_MOVE_ABS_MAGIC);
         holder->packet.mouseMoveAbs.unused = 0;
-
-        // Remaining fields are set in the input thread based on the latest currentAbsoluteMouseState values
+        populateAbsMousePacket(holder, x, y, referenceWidth, referenceHeight);
 
         err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
         if (err == LBQ_SUCCESS) {
-            currentAbsoluteMouseState.dirty = true;
+            pendingAbsMousePacket = holder;
         }
         else {
             LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
             Limelog("Input queue reached maximum size limit\n");
             freePacketHolder(holder);
         }
-    }
-    else {
-        // There's already a packet holder queued to send this event
-        err = 0;
     }
 
     PltUnlockMutex(&batchedInputMutex);
@@ -869,8 +872,10 @@ int LiSendMousePositionEvent(short x, short y, short referenceWidth, short refer
     // use LiSendRelativeMotionAsMousePositionEvent() must not mix these function
     // without synchronization (otherwise the state of the cursor on the host is
     // undefined anyway).
-    absCurrentPosX = CLAMP(x, 0, referenceWidth - 1) / (float)(referenceWidth - 1);
-    absCurrentPosY = CLAMP(y, 0, referenceHeight - 1) / (float)(referenceHeight - 1);
+    short denomW = referenceWidth > 1 ? (referenceWidth - 1) : 1;
+    short denomH = referenceHeight > 1 ? (referenceHeight - 1) : 1;
+    absCurrentPosX = CLAMP(x, 0, denomW) / (float)denomW;
+    absCurrentPosY = CLAMP(y, 0, denomH) / (float)denomH;
 
     return err;
 }
@@ -910,7 +915,11 @@ int LiSendMouseButtonEvent(char action, int button) {
     holder->packet.mouseButton.header.magic = LE32(holder->packet.mouseButton.header.magic);
     holder->packet.mouseButton.button = (uint8_t)button;
 
+    PltLockMutex(&batchedInputMutex);
+    // Freeze any pending absolute mouse move at the pre-click coordinate before queuing the button event
+    pendingAbsMousePacket = NULL;
     err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    PltUnlockMutex(&batchedInputMutex);
     if (err != LBQ_SUCCESS) {
         LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
         Limelog("Input queue reached maximum size limit\n");
@@ -1208,7 +1217,10 @@ int LiSendHighResScrollEvent(short scrollAmount) {
             holder->packet.scroll.scrollAmt2 = holder->packet.scroll.scrollAmt1;
             holder->packet.scroll.zero3 = 0;
 
+            PltLockMutex(&batchedInputMutex);
+            pendingAbsMousePacket = NULL;
             err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+            PltUnlockMutex(&batchedInputMutex);
             if (err != LBQ_SUCCESS) {
                 LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
                 Limelog("Input queue reached maximum size limit\n");
@@ -1241,7 +1253,10 @@ int LiSendHighResScrollEvent(short scrollAmount) {
         holder->packet.scroll.scrollAmt2 = holder->packet.scroll.scrollAmt1;
         holder->packet.scroll.zero3 = 0;
 
+        PltLockMutex(&batchedInputMutex);
+        pendingAbsMousePacket = NULL;
         err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+        PltUnlockMutex(&batchedInputMutex);
         if (err != LBQ_SUCCESS) {
             LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
             Limelog("Input queue reached maximum size limit\n");
@@ -1287,7 +1302,10 @@ int LiSendHighResHScrollEvent(short scrollAmount) {
     holder->packet.hscroll.header.magic = LE32(SS_HSCROLL_MAGIC);
     holder->packet.hscroll.scrollAmount = BE16(scrollAmount);
 
+    PltLockMutex(&batchedInputMutex);
+    pendingAbsMousePacket = NULL;
     err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    PltUnlockMutex(&batchedInputMutex);
     if (err != LBQ_SUCCESS) {
         LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
         Limelog("Input queue reached maximum size limit\n");

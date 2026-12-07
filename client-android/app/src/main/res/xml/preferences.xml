@@ -322,6 +322,44 @@
             app:iconSpaceReserved="false" />
 
         <CheckBoxPreference
+            android:defaultValue="false"
+            android:key="checkbox_experimental_virtual_cursor"
+            android:summary="@string/summary_experimental_virtual_cursor"
+            android:title="@string/title_experimental_virtual_cursor"
+            app:iconSpaceReserved="false" />
+        <com.limelight.preferences.SeekBarPreference
+            android:defaultValue="100"
+            android:dependency="checkbox_experimental_virtual_cursor"
+            android:key="seekbar_virtual_cursor_sensitivity"
+            android:max="300"
+            android:summary="@string/summary_virtual_cursor_sensitivity"
+            android:text="%"
+            android:title="@string/title_virtual_cursor_sensitivity"
+            app:iconSpaceReserved="false"
+            seekbar:min="25"
+            seekbar:step="5" />
+        <com.limelight.preferences.SeekBarPreference
+            android:defaultValue="100"
+            android:dependency="checkbox_experimental_virtual_cursor"
+            android:key="seekbar_virtual_cursor_size"
+            android:max="200"
+            android:summary="@string/summary_virtual_cursor_size"
+            android:text="%"
+            android:title="@string/title_virtual_cursor_size"
+            app:iconSpaceReserved="false"
+            seekbar:min="60"
+            seekbar:step="10" />
+        <ListPreference
+            android:defaultValue="windows"
+            android:dependency="checkbox_experimental_virtual_cursor"
+            android:entries="@array/virtual_cursor_style_names"
+            android:entryValues="@array/virtual_cursor_style_values"
+            android:key="list_virtual_cursor_style"
+            android:title="@string/title_virtual_cursor_style"
+            app:iconSpaceReserved="false"
+            app:useSimpleSummaryProvider="true" />
+
+        <CheckBoxPreference
             android:defaultValue="true"
             android:dependency="checkbox_mouse_local_cursor"
             android:key="checkbox_xiaomi_touchpad_compat"
@@ -330,7 +368,6 @@
             app:iconSpaceReserved="false" />
         <CheckBoxPreference
             android:defaultValue="true"
-            android:dependency="checkbox_xiaomi_touchpad_compat"
             android:key="checkbox_xiaomi_touchpad_reverse_vertical"
             android:title="@string/title_xiaomi_touchpad_reverse_vertical"
             android:summary="@string/summary_xiaomi_touchpad_reverse_vertical"

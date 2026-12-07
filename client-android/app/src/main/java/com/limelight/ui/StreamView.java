@@ -123,6 +123,15 @@ public class StreamView extends SurfaceView {
     }
 
     @Override
+    @TargetApi(android.os.Build.VERSION_CODES.O)
+    public void onPointerCaptureChange(boolean hasCapture) {
+        super.onPointerCaptureChange(hasCapture);
+        if (inputCallbacks != null) {
+            inputCallbacks.handlePointerCaptureChange(hasCapture);
+        }
+    }
+
+    @Override
     public boolean onCheckIsTextEditor() {
         return commitTextEnabled || super.onCheckIsTextEditor();
     }
@@ -163,5 +172,6 @@ public class StreamView extends SurfaceView {
         boolean handleDeleteSurroundingText(int beforeLength, int afterLength);
         boolean handleFocusChange(boolean hasWindowFocus);
         boolean isOnExternalDisplay();
+        default void handlePointerCaptureChange(boolean hasCapture) {}
     }
 }

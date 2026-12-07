@@ -137,6 +137,11 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import com.limelight.binding.input.cursor.CapturedTouchpadEngine;
+import com.limelight.binding.input.cursor.CapturedTouchpadHandler;
+import com.limelight.binding.input.cursor.CursorGeometrySnapshot;
+import com.limelight.binding.input.cursor.LocalCursorOverlayView;
+import com.limelight.binding.input.cursor.VirtualCursorEngine;
 import com.limelight.binding.input.touchpad.LocalTouchpadHandler;
 import com.limelight.binding.input.touchpad.MouseButtonLedger;
 import com.limelight.binding.input.touchpad.TouchpadDiagnostics;
@@ -151,6 +156,15 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     private final Map<Integer, Integer> pointerButtonStates = new HashMap<>();
     private final MouseButtonLedger pointerButtons = new MouseButtonLedger(this::sendTrackedMouseButton);
     private LocalTouchpadHandler localTouchpadHandler;
+    private CapturedTouchpadHandler capturedTouchpadHandler;
+    private LocalCursorOverlayView localCursorOverlay;
+    private final VirtualCursorEngine virtualCursorEngine = new VirtualCursorEngine();
+    private CursorGeometrySnapshot cursorGeometrySnapshot;
+    private boolean virtualCursorModeSelected = false;
+    private boolean virtualCursorActive = false;
+    private boolean hasLastUncapturedPointer = false;
+    private float lastUncapturedNormX = 0.5f;
+    private float lastUncapturedNormY = 0.5f;
 
     // Only 2 touches are supported
     private final TouchContext[] touchContextMap = new TouchContext[2];
@@ -449,11 +463,23 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             }
         }
 
-        //光标是否显示
-        cursorVisible = prefConfig.enableMouseLocalCursor;
+        //光标是否显示（若启用捕获态本地自绘光标实验模式，优先保持指针捕获）
+        virtualCursorModeSelected = prefConfig.experimentalVirtualCursor;
+        cursorVisible = !virtualCursorModeSelected && prefConfig.enableMouseLocalCursor;
 
         // Listen for non-touch events on the game surface
         streamView = findViewById(R.id.surfaceView);
+        localCursorOverlay = findViewById(R.id.localCursorOverlay);
+        virtualCursorEngine.setSensitivityPercent(prefConfig.virtualCursorSensitivity);
+        if (localCursorOverlay != null) {
+            localCursorOverlay.setSizePercent(prefConfig.virtualCursorSize);
+            localCursorOverlay.setStyle(prefConfig.virtualCursorStyle);
+        }
+        streamView.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom) {
+                syncVirtualCursorState("stream-layout-change", false);
+            }
+        });
         streamView.setOnGenericMotionListener(this);
         streamView.setOnKeyListener(this);
         streamView.setInputCallbacks(this);
@@ -517,6 +543,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         performanceOverlayBig = findViewById(R.id.performanceOverlayBig);
 
         inputCaptureProvider = InputCaptureManager.getInputCaptureProvider(this, this);
+        inputCaptureProvider.setDeviceRemovedListener(this::onCapturedInputDeviceRemoved);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             streamView.setOnCapturedPointerListener(new View.OnCapturedPointerListener() {
@@ -524,6 +551,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 public boolean onCapturedPointer(View view, MotionEvent motionEvent) {
 //                    LimeLog.info("onCapturedPointer="+motionEvent.toString());
 //                    LimeLog.info("onCapturedPointer-Device="+motionEvent.getDevice().toString());
+                    TouchpadDiagnostics.inputPath("captured", motionEvent, streamView.hasPointerCapture(), cursorVisible);
                     return handleMotionEvent(view, motionEvent);
                 }
             });
@@ -794,6 +822,25 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                     conn.sendMouseHighResHScroll(horizontal);
                     conn.sendMouseHighResScroll(vertical);
                 }, this::vibrateTouchpadDrag);
+        capturedTouchpadHandler = new CapturedTouchpadHandler(pointerButtons, prefConfig, getContentResolver(),
+                new CapturedTouchpadEngine.Output() {
+                    @Override
+                    public void moveCursor(float dx, float dy) {
+                        applyVirtualCursorDelta(dx, dy);
+                    }
+
+                    @Override
+                    public void scroll(short horizontal, short vertical) {
+                        if (conn == null || !connected) return;
+                        if (horizontal != 0) conn.sendMouseHighResHScroll(horizontal);
+                        if (vertical != 0) conn.sendMouseHighResScroll(vertical);
+                    }
+
+                    @Override
+                    public void dragStarted() {
+                        vibrateTouchpadDrag();
+                    }
+                });
 
         if (Objects.equals(appUUID, NvApp.REMOTE_INPUT_UUID)) {
             // Force trackpad mode since we won't see anything on the screen
@@ -1320,9 +1367,14 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (TouchpadDiagnostics.isEnabled()) {
+            boolean captured = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && streamView != null && streamView.hasPointerCapture();
+            TouchpadDiagnostics.record("focusChange hasFocus=" + hasFocus + " captured=" + captured + " cursorVis=" + cursorVisible);
+        }
         if (!hasFocus) {
             cancelLocalTouchpad("focus-lost");
             releaseAllRemoteKeys("focus-lost");
+            releasePointerButtons("focus-lost");
         }
         if (!isFullKeyboardCompatEnabled()) {
             modifierFlags = 0;
@@ -1331,6 +1383,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         // With Android native pointer capture, capture is lost when focus is lost,
         // so it must be requested again when focus is regained.
         if (inputCaptureProvider != null) inputCaptureProvider.onWindowFocusChanged(hasFocus);
+        syncVirtualCursorState(hasFocus ? "focus-gain" : "focus-lost", false);
     }
 
     private boolean isRefreshRateEqualMatch(float refreshRate) {
@@ -1371,6 +1424,18 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     public boolean isOnExternalDisplay() {
         return onExternelDisplay;
+    }
+
+    @Override
+    public void handlePointerCaptureChange(boolean hasCapture) {
+        if (inputCaptureProvider != null) {
+            inputCaptureProvider.onPointerCaptureChange(hasCapture);
+        }
+        TouchpadDiagnostics.pointerCaptureChanged(hasCapture, cursorVisible, grabbedInput);
+        if (!hasCapture) {
+            releasePointerButtons("pointer-capture-lost");
+        }
+        syncVirtualCursorState(hasCapture ? "pointer-capture-granted" : "pointer-capture-lost", hasCapture);
     }
 
     private float prepareDisplayForRendering(Display currentDisplay) {
@@ -1628,6 +1693,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         }
         cancelLocalTouchpad("destroy");
         releaseAllRemoteKeys("destroy");
+        releasePointerButtons("destroy");
         super.onDestroy();
 
         instance = null;
@@ -1672,6 +1738,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     protected void onPause() {
         cancelLocalTouchpad("pause");
         releaseAllRemoteKeys("pause");
+        releasePointerButtons("pause");
+        syncVirtualCursorState("pause", false);
         if (isFinishing()) {
             // Stop any further input device notifications before we lose focus (and pointer capture)
             if (controllerHandler != null) {
@@ -1793,6 +1861,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         if (!grab) {
             cancelLocalTouchpad("ungrab");
             releaseAllRemoteKeys("ungrab");
+            releasePointerButtons("ungrab");
         }
         // Grab/ungrab the mouse cursor
         if (grab) {
@@ -1812,6 +1881,11 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         setMetaKeyCaptureState(grab);
 
         grabbedInput = grab;
+        syncVirtualCursorState(grab ? "grab" : "ungrab", grab);
+        if (TouchpadDiagnostics.isEnabled()) {
+            boolean captured = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && streamView != null && streamView.hasPointerCapture();
+            TouchpadDiagnostics.record("grabChange grab=" + grab + " captured=" + captured + " cursorVis=" + cursorVisible);
+        }
     }
 
     private final Runnable toggleGrab = new Runnable() {
@@ -1893,19 +1967,9 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                         finish();
                         break;
 
-                    // Toggle cursor visibility
+                    // Toggle cursor visibility / cycle experimental soft cursor modes
                     case KeyEvent.KEYCODE_C:
-                        cancelLocalTouchpad("cursor-mode-change");
-                        if (!grabbedInput) {
-                            inputCaptureProvider.enableCapture();
-                            grabbedInput = true;
-                        }
-                        cursorVisible = !cursorVisible;
-                        if (cursorVisible) {
-                            inputCaptureProvider.showCursor();
-                        } else {
-                            inputCaptureProvider.hideCursor();
-                        }
+                        cycleCursorMode();
                         break;
 
                     default:
@@ -2839,6 +2903,20 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 (eventSource & InputDevice.SOURCE_CLASS_POSITION) != 0 ||
                 eventSource == InputDevice.SOURCE_MOUSE_RELATIVE)
         {
+            if (virtualCursorActive) {
+                boolean confirmedCapture = inputCaptureProvider != null && inputCaptureProvider.hasConfirmedPointerCapture();
+                int tool0 = event.getPointerCount() > 0 ? event.getToolType(0) : MotionEvent.TOOL_TYPE_UNKNOWN;
+                VirtualCursorEngine.CapturedInputRoute route = VirtualCursorEngine.classifyEvent(
+                        virtualCursorActive, confirmedCapture, eventSource, tool0,
+                        InputDevice.SOURCE_MOUSE_RELATIVE, InputDevice.SOURCE_TOUCHPAD,
+                        InputDevice.SOURCE_CLASS_POSITION, MotionEvent.TOOL_TYPE_MOUSE);
+                if (route == VirtualCursorEngine.CapturedInputRoute.VIRTUAL_MOUSE) {
+                    return handleCapturedVirtualMouseEvent(event, deviceId);
+                }
+                if (route == VirtualCursorEngine.CapturedInputRoute.CAPTURED_TOUCHPAD) {
+                    return handleCapturedTouchpadEvent(event, deviceId);
+                }
+            }
             if (localTouchpadHandler != null && inputCaptureProvider.isCapturingActive() &&
                     localTouchpadHandler.handle(view, event, cursorVisible)) {
                 pointerButtonStates.put(deviceId, event.getButtonState());
@@ -3433,12 +3511,21 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         // reaching the sides of the screen.
         eventX = Math.min(Math.max(eventX, 0), streamView.getWidth());
         eventY = Math.min(Math.max(eventY, 0), streamView.getHeight());
+        if (streamView.getWidth() > 0 && streamView.getHeight() > 0) {
+            lastUncapturedNormX = CursorGeometrySnapshot.clamp01(eventX / streamView.getWidth());
+            lastUncapturedNormY = CursorGeometrySnapshot.clamp01(eventY / streamView.getHeight());
+            hasLastUncapturedPointer = true;
+        }
 
         conn.sendMousePosition((short)eventX, (short)eventY, (short)streamView.getWidth(), (short)streamView.getHeight());
     }
 
     @Override
     public boolean onGenericMotion(View view, MotionEvent event) {
+        if (TouchpadDiagnostics.isEnabled()) {
+            boolean captured = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && streamView != null && streamView.hasPointerCapture();
+            TouchpadDiagnostics.inputPath("generic", event, captured, cursorVisible);
+        }
         return handleMotionEvent(view, event);
     }
 
@@ -3450,6 +3537,10 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             //
             // NB: This is still needed even when we call the newer requestUnbufferedDispatch()!
             view.requestUnbufferedDispatch(event);
+        }
+        if (TouchpadDiagnostics.isEnabled()) {
+            boolean captured = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && streamView != null && streamView.hasPointerCapture();
+            TouchpadDiagnostics.inputPath("touch", event, captured, cursorVisible);
         }
 
         return handleMotionEvent(view, event);
@@ -3846,6 +3937,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         }
 
         panZoomHandler.handleSurfaceChange();
+        syncVirtualCursorState("surface-changed", false);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (!isInPictureInPictureMode()) {
@@ -4059,6 +4151,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             Toast.makeText(this, getString(R.string.pan_zoom_mode_disabled), Toast.LENGTH_SHORT).show();
         }
         updateZoomButtonAppearance();
+        syncVirtualCursorState(this.isPanZoomMode ? "pan-zoom-enter" : "pan-zoom-exit", !this.isPanZoomMode);
 
         if (ExternalDisplayControlActivity.instance != null) {
             ExternalDisplayControlActivity.instance.toggleZoomMode(false);
@@ -4169,6 +4262,9 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             }
         }
 
+        if (prefConfig.experimentalVirtualCursor) {
+            options.add(new MouseModeOption(-2, getString(R.string.toggle_experimental_virtual_cursor)));
+        }
         options.add(new MouseModeOption(-1, getString(R.string.toggle_local_mouse_cursor)));
 
         String[] labels = new String[options.size()];
@@ -4182,7 +4278,9 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 .setItems(labels, (dialog, which) -> {
                     dialog.dismiss();
                     MouseModeOption selected = optionArray[which];
-                    if (selected.index == -1) {
+                    if (selected.index == -2) {
+                        toggleExperimentalVirtualCursor();
+                    } else if (selected.index == -1) {
                         toggleMouseLocalCursor();
                     } else {
                         applyMouseMode(selected.index);
@@ -4196,12 +4294,217 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 .show();
     }
 
-    //本地鼠标光标切换
-    private void toggleMouseLocalCursor(){
+    private void releasePointerButtons(String reason) {
+        if (capturedTouchpadHandler != null) {
+            capturedTouchpadHandler.resetAll();
+        }
+        pointerButtons.clearAll();
+        pointerButtonStates.clear();
+        if (TouchpadDiagnostics.isEnabled()) {
+            TouchpadDiagnostics.record("releasePointerButtons reason=" + reason);
+        }
+    }
+
+    private void onCapturedInputDeviceRemoved(int deviceId) {
+        if (capturedTouchpadHandler != null) {
+            capturedTouchpadHandler.resetDevice(deviceId);
+        }
+        pointerButtons.clearOwner(Integer.valueOf(deviceId));
+        pointerButtonStates.remove(deviceId);
+        if (TouchpadDiagnostics.isEnabled()) {
+            TouchpadDiagnostics.record("deviceRemoved id=" + deviceId);
+        }
+    }
+
+    private CursorGeometrySnapshot captureCursorGeometrySnapshot() {
+        if (streamView == null) {
+            return null;
+        }
+        int refW = displayWidth > 1 ? displayWidth : streamView.getWidth();
+        int refH = displayHeight > 1 ? displayHeight : streamView.getHeight();
+        return new CursorGeometrySnapshot(
+                streamView.getX(),
+                streamView.getY(),
+                streamView.getWidth(),
+                streamView.getHeight(),
+                streamView.getScaleX(),
+                streamView.getScaleY(),
+                refW,
+                refH);
+    }
+
+    private void syncVirtualCursorState(String reason, boolean sendRemoteAnchor) {
+        cursorGeometrySnapshot = captureCursorGeometrySnapshot();
+        boolean confirmedCapture = inputCaptureProvider != null && inputCaptureProvider.hasConfirmedPointerCapture();
+        boolean shouldBeActive = VirtualCursorEngine.canActivate(
+                prefConfig != null && prefConfig.experimentalVirtualCursor,
+                virtualCursorModeSelected,
+                grabbedInput,
+                confirmedCapture,
+                isPanZoomMode,
+                isOnExternalDisplay(),
+                cursorGeometrySnapshot);
+
+        if (shouldBeActive) {
+            boolean newlyActivated = !virtualCursorActive;
+            if (newlyActivated && hasLastUncapturedPointer) {
+                virtualCursorEngine.reanchor(lastUncapturedNormX, lastUncapturedNormY);
+                hasLastUncapturedPointer = false;
+            }
+            virtualCursorActive = true;
+            VirtualCursorEngine.CursorUpdate snap = virtualCursorEngine.currentSnapshot(cursorGeometrySnapshot);
+            if (snap != null) {
+                if (localCursorOverlay != null) {
+                    localCursorOverlay.snapToPosition(snap.overlayX, snap.overlayY);
+                    localCursorOverlay.setCursorVisible(true);
+                }
+                if ((newlyActivated || sendRemoteAnchor) && conn != null && connected) {
+                    conn.sendMousePosition(snap.remoteX, snap.remoteY, snap.referenceWidth, snap.referenceHeight);
+                }
+                if (newlyActivated && TouchpadDiagnostics.isEnabled()) {
+                    TouchpadDiagnostics.record("virtualCursor active=true reason=" + reason +
+                            " ref=" + snap.referenceWidth + "x" + snap.referenceHeight);
+                }
+            }
+        } else {
+            boolean wasActive = virtualCursorActive;
+            virtualCursorActive = false;
+            if (localCursorOverlay != null) {
+                localCursorOverlay.setCursorVisible(false);
+            }
+            if (wasActive) {
+                releasePointerButtons("virtual-cursor-suspend:" + reason);
+                if (TouchpadDiagnostics.isEnabled()) {
+                    TouchpadDiagnostics.record("virtualCursor active=false reason=" + reason);
+                }
+            }
+        }
+    }
+
+    private boolean applyVirtualCursorDelta(float dx, float dy) {
+        CursorGeometrySnapshot snapshot = captureCursorGeometrySnapshot();
+        if (snapshot == null || !snapshot.isStandardUnzoomedLayout()) {
+            syncVirtualCursorState("invalid-or-zoomed-geometry", false);
+            return false;
+        }
+        cursorGeometrySnapshot = snapshot;
+
+        VirtualCursorEngine.CursorUpdate update = virtualCursorEngine.applyRelativeDelta(dx, dy, snapshot);
+        if (update != null && update.moved) {
+            if (localCursorOverlay != null) {
+                localCursorOverlay.updateCursorPosition(update.overlayX, update.overlayY);
+            }
+            if (conn != null && connected) {
+                conn.sendMousePosition(update.remoteX, update.remoteY, update.referenceWidth, update.referenceHeight);
+            }
+        }
+        return true;
+    }
+
+    private boolean handleCapturedVirtualMouseEvent(MotionEvent event, int deviceId) {
+        float dx = inputCaptureProvider.getRelativeAxisX(event);
+        float dy = inputCaptureProvider.getRelativeAxisY(event);
+        int action = event.getActionMasked();
+        if (capturedTouchpadHandler != null && (dx != 0f || dy != 0f ||
+                action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE ||
+                action == MotionEvent.ACTION_SCROLL)) {
+            capturedTouchpadHandler.interruptTaps();
+        }
+        if (!applyVirtualCursorDelta(dx, dy)) {
+            return false;
+        }
+
+        if (action == MotionEvent.ACTION_SCROLL && conn != null && connected) {
+            conn.sendMouseHighResScroll((short) (event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120));
+            conn.sendMouseHighResHScroll((short) (event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120));
+        }
+
+        int buttonState = event.getButtonState();
+        pointerButtons.setMask(Integer.valueOf(deviceId), protocolMouseMask(buttonState, prefConfig.mouseNavButtons));
+        pointerButtonStates.put(deviceId, buttonState);
+        return true;
+    }
+
+    private boolean handleCapturedTouchpadEvent(MotionEvent event, int deviceId) {
+        if (capturedTouchpadHandler == null) {
+            return false;
+        }
+        boolean handled = capturedTouchpadHandler.handle(event);
+        if (handled) {
+            pointerButtonStates.put(deviceId, event.getButtonState());
+        }
+        return handled;
+    }
+
+    private void cycleCursorMode() {
+        if (!prefConfig.experimentalVirtualCursor) {
+            toggleMouseLocalCursor();
+            return;
+        }
         cancelLocalTouchpad("cursor-mode-change");
+        releasePointerButtons("cursor-mode-change");
         if (!grabbedInput) {
             inputCaptureProvider.enableCapture();
             grabbedInput = true;
+        }
+        if (virtualCursorModeSelected) {
+            virtualCursorModeSelected = false;
+            cursorVisible = false;
+            inputCaptureProvider.hideCursor();
+            syncVirtualCursorState("cycle-to-relative", false);
+            displayTransientMessage(getString(R.string.virtual_cursor_mode_relative));
+        } else if (!cursorVisible) {
+            virtualCursorModeSelected = false;
+            cursorVisible = true;
+            inputCaptureProvider.showCursor();
+            syncVirtualCursorState("cycle-to-system", false);
+            displayTransientMessage(getString(R.string.virtual_cursor_mode_system));
+        } else {
+            virtualCursorModeSelected = true;
+            cursorVisible = false;
+            inputCaptureProvider.hideCursor();
+            syncVirtualCursorState("cycle-to-virtual", true);
+            displayTransientMessage(getString(R.string.virtual_cursor_mode_soft));
+        }
+    }
+
+    private void toggleExperimentalVirtualCursor() {
+        cancelLocalTouchpad("virtual-cursor-toggle");
+        releasePointerButtons("virtual-cursor-toggle");
+        if (!grabbedInput) {
+            inputCaptureProvider.enableCapture();
+            grabbedInput = true;
+        }
+        if (virtualCursorModeSelected) {
+            virtualCursorModeSelected = false;
+            cursorVisible = false;
+            inputCaptureProvider.hideCursor();
+            syncVirtualCursorState("toggle-off-virtual", false);
+            displayTransientMessage(getString(R.string.virtual_cursor_mode_relative));
+        } else {
+            virtualCursorModeSelected = true;
+            cursorVisible = false;
+            inputCaptureProvider.hideCursor();
+            syncVirtualCursorState("toggle-on-virtual", true);
+            displayTransientMessage(getString(R.string.virtual_cursor_mode_soft));
+        }
+    }
+
+    //本地鼠标光标切换
+    private void toggleMouseLocalCursor(){
+        cancelLocalTouchpad("cursor-mode-change");
+        releasePointerButtons("cursor-mode-change");
+        if (!grabbedInput) {
+            inputCaptureProvider.enableCapture();
+            grabbedInput = true;
+        }
+        if (virtualCursorModeSelected) {
+            virtualCursorModeSelected = false;
+            cursorVisible = true;
+            inputCaptureProvider.showCursor();
+            syncVirtualCursorState("switch-virtual-to-system", false);
+            displayTransientMessage(getString(R.string.virtual_cursor_mode_system));
+            return;
         }
         cursorVisible = !cursorVisible;
         if (cursorVisible) {
@@ -4209,6 +4512,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         } else {
             inputCaptureProvider.hideCursor();
         }
+        syncVirtualCursorState("toggle-local-cursor", false);
     }
 
     private void applyMouseMode(int mode) {
@@ -4251,6 +4555,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         // Always exit zoom mode if mouse mode has changed
         isPanZoomMode = false;
         updateZoomButtonAppearance();
+        syncVirtualCursorState(this.isPanZoomMode ? "pan-zoom-enter" : "pan-zoom-exit", !this.isPanZoomMode);
     }
 
     public void toggleHUD() {

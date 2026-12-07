@@ -8,6 +8,7 @@ import android.view.Display;
 
 import androidx.preference.PreferenceManager;
 
+import com.limelight.binding.input.cursor.SoftCursorStyle;
 import com.limelight.nvstream.ApolloRouteSelector;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.profiles.ProfilesManager;
@@ -323,6 +324,10 @@ public class PreferenceConfiguration {
 
     //物理光标捕获
     public boolean enableMouseLocalCursor;
+    public boolean experimentalVirtualCursor;
+    public int virtualCursorSensitivity;
+    public int virtualCursorSize;
+    public SoftCursorStyle virtualCursorStyle;
     public boolean xiaomiTouchpadCompat;
     public boolean xiaomiTouchpadReverseVertical;
     public boolean touchpadDiagnostics;
@@ -972,6 +977,10 @@ public class PreferenceConfiguration {
         config.enableTouchSensitivity=prefs.getBoolean("checkbox_enable_touch_sensitivity",false);
 
         config.enableMouseLocalCursor=prefs.getBoolean("checkbox_mouse_local_cursor",false);
+        config.experimentalVirtualCursor=prefs.getBoolean("checkbox_experimental_virtual_cursor",false);
+        config.virtualCursorSensitivity=prefs.getInt("seekbar_virtual_cursor_sensitivity",100);
+        config.virtualCursorSize=prefs.getInt("seekbar_virtual_cursor_size",100);
+        config.virtualCursorStyle = SoftCursorStyle.fromPreference(prefs.getString("list_virtual_cursor_style", "windows"));
         config.xiaomiTouchpadCompat=prefs.getBoolean("checkbox_xiaomi_touchpad_compat",true);
         config.xiaomiTouchpadReverseVertical=prefs.getBoolean("checkbox_xiaomi_touchpad_reverse_vertical",true);
         config.touchpadDiagnostics=prefs.getBoolean("checkbox_touchpad_diagnostics",false);

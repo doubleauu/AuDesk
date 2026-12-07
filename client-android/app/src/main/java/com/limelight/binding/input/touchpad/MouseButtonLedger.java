@@ -33,4 +33,19 @@ public final class MouseButtonLedger {
     }
 
     public boolean isDown(int button) { return (reported & (1 << (button - 1))) != 0; }
+
+    public void clearOwner(Object owner) {
+        if (owners.containsKey(owner)) {
+            setMask(owner, 0);
+        }
+    }
+
+    public void clearAll() {
+        if (owners.isEmpty()) {
+            return;
+        }
+        for (Object owner : new java.util.ArrayList<>(owners.keySet())) {
+            setMask(owner, 0);
+        }
+    }
 }

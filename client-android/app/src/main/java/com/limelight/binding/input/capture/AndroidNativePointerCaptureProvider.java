@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.hardware.input.InputManager;
 import android.os.Build;
 import android.os.Handler;
+import android.os.Looper;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
@@ -15,8 +16,15 @@ import android.view.View;
 // is unavailable on this system (ex: DeX, ChromeOS)
 @TargetApi(Build.VERSION_CODES.O)
 public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptureProvider implements InputManager.InputDeviceListener {
+    private static final long FOCUS_RECAPTURE_DELAY_MS = 250L;
+
     private final InputManager inputManager;
     private final View targetView;
+    private final Handler captureHandler = new Handler(Looper.getMainLooper());
+    private int focusGeneration = 0;
+    private Runnable pendingRecapture;
+    private boolean confirmedPointerCapture = false;
+    private boolean deviceListenerRegistered = false;
 
     public AndroidNativePointerCaptureProvider(Activity activity, View targetView) {
         super(activity, targetView);
@@ -26,6 +34,18 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
 
     public static boolean isCaptureProviderSupported() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O;
+    }
+
+    private void cancelPendingRecapture() {
+        focusGeneration++;
+        if (pendingRecapture != null) {
+            captureHandler.removeCallbacks(pendingRecapture);
+            pendingRecapture = null;
+        }
+    }
+
+    private boolean canRequestPointerCaptureNow() {
+        return isCapturing && !isCursorVisible && targetView.hasWindowFocus() && hasCaptureCompatibleInputDevice();
     }
 
     // We only capture the pointer if we have a compatible InputDevice
@@ -64,49 +84,94 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
     @Override
     public void showCursor() {
         super.showCursor();
+        cancelPendingRecapture();
 
         // It is important to unregister the listener *before* releasing pointer capture,
         // because releasing pointer capture can cause an onInputDeviceChanged() callback
         // for devices with a touchpad (like a DS4 controller).
-        inputManager.unregisterInputDeviceListener(this);
+        if (deviceListenerRegistered) {
+            inputManager.unregisterInputDeviceListener(this);
+            deviceListenerRegistered = false;
+        }
         targetView.releasePointerCapture();
+        confirmedPointerCapture = targetView.hasPointerCapture();
     }
 
     @Override
     public void hideCursor() {
         super.hideCursor();
+        cancelPendingRecapture();
 
         // Listen for device events to enable/disable capture
-        inputManager.registerInputDeviceListener(this, null);
+        if (!deviceListenerRegistered) {
+            inputManager.registerInputDeviceListener(this, null);
+            deviceListenerRegistered = true;
+        }
 
-        // Capture now if we have a capture-capable device
-        if (hasCaptureCompatibleInputDevice()) {
+        // Capture now if we have focus and a capture-capable device.
+        // If focus is not active yet, onWindowFocusChanged(true) will request capture.
+        if (canRequestPointerCaptureNow()) {
             targetView.requestPointerCapture();
         }
     }
 
     @Override
+    public void destroy() {
+        cancelPendingRecapture();
+        if (deviceListenerRegistered) {
+            inputManager.unregisterInputDeviceListener(this);
+            deviceListenerRegistered = false;
+        }
+        confirmedPointerCapture = false;
+        super.destroy();
+    }
+
+    @Override
+    public boolean hasConfirmedPointerCapture() {
+        return confirmedPointerCapture || targetView.hasPointerCapture();
+    }
+
+    @Override
+    public void onPointerCaptureChange(boolean hasCapture) {
+        confirmedPointerCapture = hasCapture;
+        if (hasCapture) {
+            cancelPendingRecapture();
+        }
+    }
+
+    @Override
     public void onWindowFocusChanged(boolean focusActive) {
-        // NB: We have to check cursor visibility here because Android pointer capture
-        // doesn't support capturing the cursor while it's visible. Enabling pointer
-        // capture implicitly hides the cursor.
-        if (!focusActive || !isCapturing || isCursorVisible) {
+        cancelPendingRecapture();
+
+        if (!focusActive) {
+            confirmedPointerCapture = false;
             return;
         }
 
-        // Recapture the pointer if focus was regained. On Android Q,
-        // we have to delay a bit before requesting capture because otherwise
-        // we'll hit the "requestPointerCapture called for a window that has no focus"
-        // error and it will not actually capture the cursor.
-        Handler h = new Handler();
-        h.postDelayed(new Runnable() {
+        // NB: We have to check cursor visibility here because Android pointer capture
+        // doesn't support capturing the cursor while it's visible. Enabling pointer
+        // capture implicitly hides the cursor.
+        if (!isCapturing || isCursorVisible) {
+            return;
+        }
+
+        // Recapture the pointer if focus was regained. On Android Q+,
+        // we delay slightly before requesting capture to avoid racing window focus
+        // activation, and we re-verify generation, focus, mode, and devices on fire.
+        final int generation = focusGeneration;
+        pendingRecapture = new Runnable() {
             @Override
             public void run() {
-                if (hasCaptureCompatibleInputDevice()) {
+                if (generation != focusGeneration) {
+                    return;
+                }
+                pendingRecapture = null;
+                if (!targetView.hasPointerCapture() && canRequestPointerCaptureNow()) {
                     targetView.requestPointerCapture();
                 }
             }
-        }, 500);
+        };
+        captureHandler.postDelayed(pendingRecapture, FOCUS_RECAPTURE_DELAY_MS);
     }
 
     @Override
@@ -116,7 +181,7 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
         // See https://developer.android.com/reference/android/view/View#requestPointerCapture()
         int eventSource = event.getSource();
         return (eventSource == InputDevice.SOURCE_MOUSE_RELATIVE && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) ||
-                (eventSource == InputDevice.SOURCE_TOUCHPAD && targetView.hasPointerCapture());
+                (eventSource == InputDevice.SOURCE_TOUCHPAD && hasConfirmedPointerCapture());
     }
 
     @Override
@@ -143,17 +208,21 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
 
     @Override
     public void onInputDeviceAdded(int deviceId) {
-        // Check if we've added a capture-compatible device
-        if (!targetView.hasPointerCapture() && hasCaptureCompatibleInputDevice()) {
+        // Check if we've added a capture-compatible device while capture is desired
+        if (!hasConfirmedPointerCapture() && canRequestPointerCaptureNow()) {
             targetView.requestPointerCapture();
         }
     }
 
     @Override
     public void onInputDeviceRemoved(int deviceId) {
+        if (deviceRemovedListener != null) {
+            deviceRemovedListener.onCapturedInputDeviceRemoved(deviceId);
+        }
         // Check if the capture-compatible device was removed
-        if (targetView.hasPointerCapture() && !hasCaptureCompatibleInputDevice()) {
+        if (hasConfirmedPointerCapture() && !hasCaptureCompatibleInputDevice()) {
             targetView.releasePointerCapture();
+            confirmedPointerCapture = targetView.hasPointerCapture();
         }
     }
 

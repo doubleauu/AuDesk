@@ -3,8 +3,17 @@ package com.limelight.binding.input.capture;
 import android.view.MotionEvent;
 
 public abstract class InputCaptureProvider {
+    public interface DeviceRemovedListener {
+        void onCapturedInputDeviceRemoved(int deviceId);
+    }
+
     protected boolean isCapturing;
     protected boolean isCursorVisible;
+    protected DeviceRemovedListener deviceRemovedListener;
+
+    public void setDeviceRemovedListener(DeviceRemovedListener listener) {
+        this.deviceRemovedListener = listener;
+    }
 
     public void enableCapture() {
         isCapturing = true;
@@ -24,6 +33,12 @@ public abstract class InputCaptureProvider {
     public boolean isCapturingActive() {
         return isCapturing;
     }
+
+    public boolean hasConfirmedPointerCapture() {
+        return false;
+    }
+
+    public void onPointerCaptureChange(boolean hasCapture) {}
 
     public void showCursor() {
         isCursorVisible = true;

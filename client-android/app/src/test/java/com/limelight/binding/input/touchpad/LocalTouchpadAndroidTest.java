@@ -144,4 +144,108 @@ public class LocalTouchpadAndroidTest {
         assertTrue(current.xiaomiTouchpadReverseVertical);
         for(String key:before.keySet())assertEquals(key,before.get(key),saved.getAll().get(key));
     }
+    @Test public void capturedInputDiagnosticsLogsAxesHistoryPointersAndCaptureChange() throws Exception {
+        TouchpadDiagnostics.setEnabled(true);
+        try {
+            TouchpadDiagnostics.pointerCaptureChanged(true,false,true);
+            MotionEvent.PointerProperties[] props=new MotionEvent.PointerProperties[2];
+            MotionEvent.PointerCoords[] c0=new MotionEvent.PointerCoords[2];
+            MotionEvent.PointerCoords[] c1=new MotionEvent.PointerCoords[2];
+            for(int i=0;i<2;i++) {
+                props[i]=new MotionEvent.PointerProperties();
+                props[i].id=i+5;
+                props[i].toolType=MotionEvent.TOOL_TYPE_FINGER;
+                c0[i]=new MotionEvent.PointerCoords();
+                c1[i]=new MotionEvent.PointerCoords();
+            }
+            c0[0].x=10f;c0[0].y=20f;c0[0].setAxisValue(MotionEvent.AXIS_RELATIVE_X,1.5f);c0[0].setAxisValue(MotionEvent.AXIS_RELATIVE_Y,-2.0f);
+            c0[1].x=30f;c0[1].y=40f;
+            c1[0].x=12f;c1[0].y=25f;c1[0].setAxisValue(MotionEvent.AXIS_RELATIVE_X,2.5f);c1[0].setAxisValue(MotionEvent.AXIS_RELATIVE_Y,-3.0f);
+            c1[1].x=31f;c1[1].y=41f;
+            MotionEvent ev=MotionEvent.obtain(100,110,MotionEvent.ACTION_MOVE,2,props,c0,0,0,1,1,10,0,InputDevice.SOURCE_TOUCHPAD,0);
+            try {
+                ev.addBatch(115,c1,0);
+                TouchpadDiagnostics.inputPath("captured",ev,true,false);
+            } finally {
+                ev.recycle();
+            }
+            java.io.File snapshot=TouchpadDiagnostics.writeSnapshot(activity);
+            String contents=new String(java.nio.file.Files.readAllBytes(snapshot.toPath()),java.nio.charset.StandardCharsets.UTF_8);
+            assertTrue("actual:\n"+contents,contents.contains("captureChange hasCapture=true cursorVis=false grabbed=true"));
+            assertTrue("actual:\n"+contents,contents.contains("path=captured"));
+            assertTrue("actual:\n"+contents,contents.contains("captured=true"));
+            assertTrue("actual:\n"+contents,contents.contains("pointers=2 hist=1"));
+            assertTrue("actual:\n"+contents,contents.contains("p0={id:5,tool:1,x:12.00,y:25.00,"));
+            assertTrue("actual:\n"+contents,contents.contains("p1={id:6,tool:1,x:31.00,y:41.00,"));
+            assertTrue("actual:\n"+contents,contents.contains("sumX=22.00 sumY=45.00"));
+            assertFalse("actual:\n"+contents,contents.contains("coordinate="));
+        } finally {
+            TouchpadDiagnostics.setEnabled(false);
+        }
+    }
+    @Test public void capturedInputDiagnosticsSumsHistoricalRelativeAxesAndScroll() throws Exception {
+        TouchpadDiagnostics.setEnabled(true);
+        try {
+            MotionEvent ev=org.mockito.Mockito.mock(MotionEvent.class);
+            org.mockito.Mockito.when(ev.getEventTime()).thenReturn(210L);
+            org.mockito.Mockito.when(ev.getDownTime()).thenReturn(200L);
+            org.mockito.Mockito.when(ev.getActionMasked()).thenReturn(MotionEvent.ACTION_SCROLL);
+            org.mockito.Mockito.when(ev.getSource()).thenReturn(InputDevice.SOURCE_MOUSE_RELATIVE);
+            org.mockito.Mockito.when(ev.getDeviceId()).thenReturn(11);
+            org.mockito.Mockito.when(ev.getPointerCount()).thenReturn(1);
+            org.mockito.Mockito.when(ev.getHistorySize()).thenReturn(1);
+            org.mockito.Mockito.when(ev.getPointerId(0)).thenReturn(0);
+            org.mockito.Mockito.when(ev.getToolType(0)).thenReturn(MotionEvent.TOOL_TYPE_MOUSE);
+            org.mockito.Mockito.when(ev.getX(0)).thenReturn(3.0f);
+            org.mockito.Mockito.when(ev.getY(0)).thenReturn(-4.0f);
+            org.mockito.Mockito.when(ev.getAxisValue(MotionEvent.AXIS_X,0)).thenReturn(3.0f);
+            org.mockito.Mockito.when(ev.getAxisValue(MotionEvent.AXIS_Y,0)).thenReturn(-4.0f);
+            org.mockito.Mockito.when(ev.getHistoricalAxisValue(MotionEvent.AXIS_X,0,0)).thenReturn(1.0f);
+            org.mockito.Mockito.when(ev.getHistoricalAxisValue(MotionEvent.AXIS_Y,0,0)).thenReturn(-2.0f);
+            org.mockito.Mockito.when(ev.getAxisValue(MotionEvent.AXIS_RELATIVE_X,0)).thenReturn(2.5f);
+            org.mockito.Mockito.when(ev.getAxisValue(MotionEvent.AXIS_RELATIVE_Y,0)).thenReturn(-3.0f);
+            org.mockito.Mockito.when(ev.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X,0,0)).thenReturn(1.5f);
+            org.mockito.Mockito.when(ev.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y,0,0)).thenReturn(-2.0f);
+            org.mockito.Mockito.when(ev.getAxisValue(MotionEvent.AXIS_VSCROLL)).thenReturn(-1.0f);
+            org.mockito.Mockito.when(ev.getAxisValue(MotionEvent.AXIS_HSCROLL)).thenReturn(0.5f);
+            TouchpadDiagnostics.inputPath("captured",ev,true,false);
+            java.io.File snapshot=TouchpadDiagnostics.writeSnapshot(activity);
+            String contents=new String(java.nio.file.Files.readAllBytes(snapshot.toPath()),java.nio.charset.StandardCharsets.UTF_8);
+            assertTrue("actual:\n"+contents,contents.contains("p0={id:0,tool:3,x:3.00,y:-4.00,rx:2.50,ry:-3.00}"));
+            assertTrue("actual:\n"+contents,contents.contains("sumX=4.00 sumY=-6.00 sumRX=4.00 sumRY=-5.00"));
+            assertTrue("actual:\n"+contents,contents.contains("vscroll=-1.00 hscroll=0.50"));
+        } finally {
+            TouchpadDiagnostics.setEnabled(false);
+        }
+    }
+    @Test public void disabledDiagnosticsRecordsNothing() throws Exception {
+        TouchpadDiagnostics.setEnabled(false);
+        TouchpadDiagnostics.pointerCaptureChanged(true,false,true);
+        MotionEvent e=event(MotionEvent.ACTION_MOVE,10,1,0,MotionEvent.TOOL_TYPE_MOUSE,InputDevice.SOURCE_MOUSE_RELATIVE);
+        try {
+            TouchpadDiagnostics.inputPath("captured",e,true,false);
+        } finally {
+            e.recycle();
+        }
+        java.io.File snapshot=TouchpadDiagnostics.writeSnapshot(activity);
+        String contents=new String(java.nio.file.Files.readAllBytes(snapshot.toPath()),java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(contents.contains("No events."));
+        assertFalse(contents.contains("path=captured"));
+    }
+    @Test public void streamViewForwardsPointerCaptureChangeCallback() {
+        com.limelight.ui.StreamView view=new com.limelight.ui.StreamView(activity);
+        List<Boolean> observed=new ArrayList<>();
+        view.setInputCallbacks(new com.limelight.ui.StreamView.InputCallbacks() {
+            @Override public boolean handleKeyUp(android.view.KeyEvent event) { return false; }
+            @Override public boolean handleKeyDown(android.view.KeyEvent event) { return false; }
+            @Override public boolean handleCommitText(CharSequence text) { return false; }
+            @Override public boolean handleDeleteSurroundingText(int beforeLength, int afterLength) { return false; }
+            @Override public boolean handleFocusChange(boolean hasWindowFocus) { return false; }
+            @Override public boolean isOnExternalDisplay() { return false; }
+            @Override public void handlePointerCaptureChange(boolean hasCapture) { observed.add(hasCapture); }
+        });
+        view.onPointerCaptureChange(true);
+        view.onPointerCaptureChange(false);
+        assertEquals(Arrays.asList(Boolean.TRUE,Boolean.FALSE),observed);
+    }
 }

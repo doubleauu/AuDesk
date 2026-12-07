@@ -24,6 +24,12 @@
         <requestFocus />
     </com.limelight.ui.StreamView>
 
+    <com.limelight.binding.input.cursor.LocalCursorOverlayView
+        android:id="@+id/localCursorOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
+
 <!--    <com.limelight.ui.ApertureViewGroup-->
 <!--        android:layout_width="match_parent"-->
 <!--        android:layout_height="match_parent"-->
