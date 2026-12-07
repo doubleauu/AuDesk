@@ -133,7 +133,6 @@ import java.security.cert.X509Certificate;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Locale;
@@ -511,7 +510,6 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         backgroundTouchView.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             if (left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom) {
                 syncVirtualCursorState("viewport-layout-change", false);
-                updateSystemGestureExclusion();
             }
         });
 
@@ -1748,11 +1746,6 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         if (connectedToUsbDriverService) {
             // Unbind from the discovery service
             unbindService(usbDriverServiceConnection);
-        }
-
-        // Clear system gesture exclusion rects before teardown
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && backgroundTouchView != null) {
-            backgroundTouchView.setSystemGestureExclusionRects(Collections.emptyList());
         }
 
         // Destroy the capture provider
@@ -4352,29 +4345,6 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         }
     }
 
-    private void updateSystemGestureExclusion() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || backgroundTouchView == null) {
-            return;
-        }
-        int w = backgroundTouchView.getWidth();
-        int h = backgroundTouchView.getHeight();
-        boolean inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode();
-        if (w <= 0 || h <= 0 || inPip || isPanZoomMode || isOnExternalDisplay()) {
-            backgroundTouchView.setSystemGestureExclusionRects(Collections.emptyList());
-            return;
-        }
-        // Protect left/right screen edges in compat/streaming mode within Android's 200dp per-edge cap.
-        float density = getResources().getDisplayMetrics().density;
-        int edgeWidth = Math.max(1, Math.min(w / 4, Math.round(24f * density)));
-        int maxEdgeHeight = Math.min(h, Math.round(200f * density));
-        int top = Math.max(0, (h - maxEdgeHeight) / 2);
-        int bottom = Math.min(h, top + maxEdgeHeight);
-        backgroundTouchView.setSystemGestureExclusionRects(Arrays.asList(
-                new Rect(0, top, edgeWidth, bottom),
-                new Rect(w - edgeWidth, top, w, bottom)
-        ));
-    }
-
     private CursorGeometrySnapshot captureCursorGeometrySnapshot() {
         if (streamView == null) {
             return null;
@@ -4416,7 +4386,6 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     }
 
     private void syncVirtualCursorState(String reason, boolean sendRemoteAnchor) {
-        updateSystemGestureExclusion();
         cursorGeometrySnapshot = captureCursorGeometrySnapshot();
         boolean confirmedCapture = inputCaptureProvider != null && inputCaptureProvider.hasConfirmedPointerCapture();
         boolean shouldBeActive = VirtualCursorEngine.canActivate(
