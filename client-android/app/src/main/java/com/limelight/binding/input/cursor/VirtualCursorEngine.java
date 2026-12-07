@@ -96,7 +96,29 @@ public final class VirtualCursorEngine {
     }
 
     /**
-     * Checks all M1 preconditions required before rendering and sending captured virtual cursor input.
+     * Clamps the current cursor position inside the visible normalized viewport bounds of the given
+     * geometry snapshot (e.g. after PanZoom panning, aspect-ratio change, or FILL crop).
+     * Returns true if the cursor position was moved to stay on-screen.
+     */
+    public boolean reanchorToVisibleBounds(CursorGeometrySnapshot geometry) {
+        if (geometry == null || !geometry.isValid()) {
+            return false;
+        }
+        float clampedX = geometry.clampVisibleU(normX);
+        float clampedY = geometry.clampVisibleV(normY);
+        boolean changed = clampedX != normX || clampedY != normY;
+        normX = clampedX;
+        normY = clampedY;
+        if (changed) {
+            anchored = true;
+        }
+        return changed;
+    }
+
+    /**
+     * Checks all preconditions required before rendering and sending captured virtual cursor input.
+     * Supports standard, FIT/FILL/STRETCH, and PanZoom-transformed layouts when not actively
+     * dragging in touch PanZoom mode.
      */
     public static boolean canActivate(
             boolean featureEnabled,
@@ -113,7 +135,7 @@ public final class VirtualCursorEngine {
                 && !isPanZoomMode
                 && !isOnExternalDisplay
                 && geometry != null
-                && geometry.isStandardUnzoomedLayout();
+                && geometry.isValid();
     }
 
     /**
@@ -148,11 +170,12 @@ public final class VirtualCursorEngine {
         float safeDx = Float.isNaN(rawDx) || Float.isInfinite(rawDx) ? 0f : rawDx;
         float safeDy = Float.isNaN(rawDy) || Float.isInfinite(rawDy) ? 0f : rawDy;
 
-        // Scale raw hardware counts by reference desktop pixels (isotropic 1:1 X/Y speed on host).
-        float denomX = Math.max(1f, geometry.referenceWidth - 1);
-        float denomY = Math.max(1f, geometry.referenceHeight - 1);
-        float nextX = CursorGeometrySnapshot.clamp01(normX + (safeDx * sensitivity) / denomX);
-        float nextY = CursorGeometrySnapshot.clamp01(normY + (safeDy * sensitivity) / denomY);
+        // Scale raw hardware counts by reference desktop pixels * active zoom factor so visual
+        // cursor velocity on the tablet screen stays consistent (finer precision when zoomed in).
+        float denomX = Math.max(1f, (geometry.referenceWidth - 1) * geometry.effectiveScaleX());
+        float denomY = Math.max(1f, (geometry.referenceHeight - 1) * geometry.effectiveScaleY());
+        float nextX = geometry.clampVisibleU(normX + (safeDx * sensitivity) / denomX);
+        float nextY = geometry.clampVisibleV(normY + (safeDy * sensitivity) / denomY);
         boolean moved = nextX != normX || nextY != normY || safeDx != 0f || safeDy != 0f;
         normX = nextX;
         normY = nextY;

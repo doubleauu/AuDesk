@@ -3,22 +3,24 @@ package com.limelight.binding.input.cursor;
 import android.graphics.Path;
 
 /**
- * Desktop pointer silhouettes in a 20-unit height viewbox with the outer tip at (0, 0).
+ * Desktop pointer visual themes in a 20-unit height viewbox with the arrow outer tip at (0, 0).
  * Inner fill polygons are exact uniform miter-insets of the outer silhouette so every edge
  * has identical outline thickness and symmetric left/right wings around the stem bisector.
  */
 public enum SoftCursorStyle {
-    WINDOWS(0xFFFDFDFD, 0xFF141618),
-    WINDOWS_BLACK(0xFF121416, 0xFFFCFCFC),
-    MACOS(0xFF121416, 0xFFFCFCFC);
+    WINDOWS(0xFFFDFDFD, 0xFF141618, 0xFF2684FF),
+    WINDOWS_BLACK(0xFF121416, 0xFFFCFCFC, 0xFF4AA3FF),
+    MACOS(0xFF121416, 0xFFFCFCFC, 0xFF4AA3FF);
 
     static final float HEIGHT = 20f;
     final int fillColor;
     final int outlineColor;
+    final int accentColor;
 
-    SoftCursorStyle(int fillColor, int outlineColor) {
+    SoftCursorStyle(int fillColor, int outlineColor, int accentColor) {
         this.fillColor = fillColor;
         this.outlineColor = outlineColor;
+        this.accentColor = accentColor;
     }
 
     public static SoftCursorStyle fromPreference(String value) {
@@ -31,9 +33,21 @@ public enum SoftCursorStyle {
         return WINDOWS;
     }
 
+    /** Convenience helper for building the default arrow silhouette (kept for callers & tests). */
     void buildPaths(Path outline, Path fill) {
         outline.reset();
         fill.reset();
+        outline.setFillType(Path.FillType.WINDING);
+        fill.setFillType(Path.FillType.WINDING);
+        buildArrowPaths(outline, fill);
+    }
+
+    void buildShapePaths(SoftCursorShape shape, Path outline, Path fill, Path detail, Path accent) {
+        SoftCursorShape target = shape == null ? SoftCursorShape.ARROW : shape;
+        target.buildPaths(this, outline, fill, detail, accent);
+    }
+
+    void buildArrowPaths(Path outline, Path fill) {
         if (this == MACOS) {
             // Canonical 45-deg isosceles macOS pointer (22.5-deg stem, uniform 1.08 border).
             outline.moveTo(0f, 0f);

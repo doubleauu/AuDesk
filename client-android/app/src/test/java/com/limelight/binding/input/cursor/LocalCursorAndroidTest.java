@@ -176,4 +176,87 @@ public class LocalCursorAndroidTest {
         assertEquals(Collections.singletonList(42), removedDevices);
         provider.destroy();
     }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void allFourteenStandardShapesRenderCleanlyWithExactHotspotsAcrossAllThemes() {
+        LocalCursorOverlayView overlay = new LocalCursorOverlayView(activity);
+        overlay.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        overlay.snapToPosition(120.5f, 95.25f);
+        overlay.setCursorVisible(true);
+        View sprite = overlay.getChildAt(0);
+        int spec = View.MeasureSpec.makeMeasureSpec(256, View.MeasureSpec.EXACTLY);
+
+        assertEquals(14, SoftCursorShape.values().length);
+        assertEquals(SoftCursorShape.ARROW, SoftCursorShape.fromWindowsCursorId(99999));
+
+        for (SoftCursorShape shape : SoftCursorShape.values()) {
+            assertEquals(shape, SoftCursorShape.fromWindowsCursorId(shape.windowsCursorId));
+            for (SoftCursorStyle style : SoftCursorStyle.values()) {
+                overlay.setStyle(style);
+                overlay.setShape(shape);
+                assertEquals(shape, overlay.getShape());
+                overlay.measure(spec, spec);
+                overlay.layout(0, 0, 256, 256);
+
+                // Hotspot alignment must remain invariant across dynamic shape/theme switches
+                assertEquals(120.5f, sprite.getX() + overlay.getHotspotX(), 0.001f);
+                assertEquals(95.25f, sprite.getY() + overlay.getHotspotY(), 0.001f);
+                assertTrue(sprite.getWidth() > 0 && sprite.getHeight() > 0);
+
+                Bitmap bitmap = Bitmap.createBitmap(sprite.getWidth(), sprite.getHeight(), Bitmap.Config.ARGB_8888);
+                sprite.draw(new Canvas(bitmap));
+                int opaquePixels = 0;
+                for (int py = 0; py < bitmap.getHeight(); py++) {
+                    for (int px = 0; px < bitmap.getWidth(); px++) {
+                        if ((bitmap.getPixel(px, py) >>> 24) == 0xFF) {
+                            opaquePixels++;
+                        }
+                    }
+                }
+                assertTrue("Expected opaque pixels for " + style + "/" + shape, opaquePixels > 12);
+
+                // WAIT has a transparent inner donut center (shadow alpha stays low, never solid fill)
+                if (shape == SoftCursorShape.WAIT) {
+                    int centerPixel = bitmap.getPixel(
+                            Math.round(overlay.getHotspotX()),
+                            Math.round(overlay.getHotspotY()));
+                    assertTrue("WAIT center should stay open, got alpha=" + (centerPixel >>> 24),
+                            (centerPixel >>> 24) < 0x80);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void panZoomHandlerNotifiesListenerAndSanitizesSavedScale() {
+        FrameLayout parent = new FrameLayout(activity);
+        View streamView = new View(activity);
+        parent.addView(streamView, new FrameLayout.LayoutParams(1000, 500));
+        parent.measure(
+                View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY));
+        parent.layout(0, 0, 1000, 600);
+        streamView.layout(0, 50, 1000, 550);
+
+        PreferenceConfiguration prefs = new PreferenceConfiguration();
+        com.limelight.utils.PanZoomHandler handler = new com.limelight.utils.PanZoomHandler(
+                activity, null, streamView, prefs);
+        final int[] notifications = {0};
+        handler.setTransformChangeListener(() -> notifications[0]++);
+
+        handler.setInitialZoomAndPan(2.0f, -400f, -200f);
+        assertEquals(2.0f, streamView.getScaleX(), 0.001f);
+        assertEquals(2.0f, streamView.getScaleY(), 0.001f);
+        assertEquals(-400f, streamView.getX(), 0.01f);
+        assertEquals(-200f, streamView.getY(), 0.01f);
+        assertTrue(notifications[0] >= 1);
+
+        // Corrupted/invalid scale values clamp cleanly to >= 1.0f
+        handler.setInitialZoomAndPan(Float.NaN, Float.NaN, -9999f);
+        assertEquals(1.0f, handler.getScaleFactor(), 0.001f);
+        assertEquals(1.0f, streamView.getScaleX(), 0.001f);
+        assertEquals(0f, streamView.getX(), 0.01f);
+        assertEquals(50f, streamView.getY(), 0.01f);
+    }
 }

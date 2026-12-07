@@ -85,6 +85,20 @@ public class LocalCursorOverlayView extends FrameLayout {
 
     public void setStyle(SoftCursorStyle style) {
         spriteView.setStyle(style);
+        if (cursorShown && hasPosition) {
+            applyTranslationNow();
+        }
+    }
+
+    public void setShape(SoftCursorShape shape) {
+        spriteView.setShape(shape);
+        if (cursorShown && hasPosition) {
+            applyTranslationNow();
+        }
+    }
+
+    public SoftCursorShape getShape() {
+        return spriteView.cursorShape;
     }
 
     public float getHotspotX() {
@@ -189,10 +203,14 @@ public class LocalCursorOverlayView extends FrameLayout {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path outline = new Path();
         private final Path fill = new Path();
+        private final Path detail = new Path();
+        private final Path accent = new Path();
 
         private SoftCursorStyle cursorStyle = SoftCursorStyle.WINDOWS;
+        private SoftCursorShape cursorShape = SoftCursorShape.ARROW;
         private float sizeScale = 1.0f;
         private float density;
+        private float detailStrokePx;
         float hotspotX;
         float hotspotY;
         private int spriteWidthPx;
@@ -206,6 +224,7 @@ public class LocalCursorOverlayView extends FrameLayout {
             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
 
             paint.setStrokeJoin(Paint.Join.ROUND);
+            paint.setStrokeCap(Paint.Cap.ROUND);
             rebuildGeometry();
         }
 
@@ -220,8 +239,16 @@ public class LocalCursorOverlayView extends FrameLayout {
         }
 
         void setStyle(SoftCursorStyle style) {
-            if (cursorStyle == style) return;
-            cursorStyle = style;
+            SoftCursorStyle next = style == null ? SoftCursorStyle.WINDOWS : style;
+            if (cursorStyle == next) return;
+            cursorStyle = next;
+            refreshGeometry();
+        }
+
+        void setShape(SoftCursorShape shape) {
+            SoftCursorShape next = shape == null ? SoftCursorShape.ARROW : shape;
+            if (cursorShape == next) return;
+            cursorShape = next;
             refreshGeometry();
         }
 
@@ -235,19 +262,31 @@ public class LocalCursorOverlayView extends FrameLayout {
             density = getResources().getDisplayMetrics().density;
             float scale = BASE_ARROW_HEIGHT_DP * density * sizeScale / SoftCursorStyle.HEIGHT;
             float pad = PADDING_DP * density;
-            hotspotX = pad;
-            hotspotY = pad;
+            detailStrokePx = Math.max(1f, 0.85f * scale);
 
-            cursorStyle.buildPaths(outline, fill);
+            cursorStyle.buildShapePaths(cursorShape, outline, fill, detail, accent);
+            RectF designBounds = new RectF();
+            outline.computeBounds(designBounds, true);
+            float tx = pad - designBounds.left * scale;
+            float ty = pad - designBounds.top * scale;
+            hotspotX = tx + cursorShape.hotspotX * scale;
+            hotspotY = ty + cursorShape.hotspotY * scale;
+
             Matrix transform = new Matrix();
             transform.setScale(scale, scale);
-            transform.postTranslate(hotspotX, hotspotY);
+            transform.postTranslate(tx, ty);
             outline.transform(transform);
             fill.transform(transform);
+            if (!detail.isEmpty()) {
+                detail.transform(transform);
+            }
+            if (!accent.isEmpty()) {
+                accent.transform(transform);
+            }
             RectF bounds = new RectF();
             outline.computeBounds(bounds, true);
-            spriteWidthPx = (int) Math.ceil(bounds.right + pad);
-            spriteHeightPx = (int) Math.ceil(bounds.bottom + pad);
+            spriteWidthPx = Math.max(1, (int) Math.ceil(bounds.right + pad));
+            spriteHeightPx = Math.max(1, (int) Math.ceil(bounds.bottom + pad));
         }
 
         @Override
@@ -276,6 +315,16 @@ public class LocalCursorOverlayView extends FrameLayout {
             canvas.drawPath(outline, paint);
             paint.setColor(cursorStyle.fillColor);
             canvas.drawPath(fill, paint);
+            if (!accent.isEmpty()) {
+                paint.setColor(cursorStyle.accentColor);
+                canvas.drawPath(accent, paint);
+            }
+            if (!detail.isEmpty()) {
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(detailStrokePx);
+                paint.setColor(cursorStyle.outlineColor);
+                canvas.drawPath(detail, paint);
+            }
         }
     }
 }

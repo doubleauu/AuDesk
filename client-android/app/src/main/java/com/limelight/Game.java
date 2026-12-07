@@ -132,6 +132,7 @@ import java.security.cert.X509Certificate;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Locale;
@@ -158,6 +159,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     private LocalTouchpadHandler localTouchpadHandler;
     private CapturedTouchpadHandler capturedTouchpadHandler;
     private LocalCursorOverlayView localCursorOverlay;
+    private View backgroundTouchView;
     private final VirtualCursorEngine virtualCursorEngine = new VirtualCursorEngine();
     private CursorGeometrySnapshot cursorGeometrySnapshot;
     private boolean virtualCursorModeSelected = false;
@@ -496,8 +498,14 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         // to work on areas outside of the StreamView itself. We use a separate View
         // for this rather than just handling it at the Activity level, because that
         // allows proper touch splitting, which the OSC relies upon.
-        View backgroundTouchView = findViewById(R.id.backgroundTouchView);
+        backgroundTouchView = findViewById(R.id.backgroundTouchView);
         backgroundTouchView.setOnTouchListener(this);
+        backgroundTouchView.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom) {
+                syncVirtualCursorState("viewport-layout-change", false);
+                updateSystemGestureExclusion();
+            }
+        });
 
         panZoomHandler = new PanZoomHandler(
                 getApplicationContext(),
@@ -505,6 +513,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 streamView,
                 prefConfig
         );
+        panZoomHandler.setTransformChangeListener(() -> syncVirtualCursorState("pan-zoom-transform", true));
 
         // Restore previous zoom & pan if enabled and saved
         if (prefConfig.rememberZoomPan) {
@@ -1728,6 +1737,11 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         if (connectedToUsbDriverService) {
             // Unbind from the discovery service
             unbindService(usbDriverServiceConnection);
+        }
+
+        // Clear system gesture exclusion rects before teardown
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && backgroundTouchView != null) {
+            backgroundTouchView.setSystemGestureExclusionRects(Collections.emptyList());
         }
 
         // Destroy the capture provider
@@ -4316,24 +4330,71 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         }
     }
 
+    private void updateSystemGestureExclusion() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || backgroundTouchView == null) {
+            return;
+        }
+        int w = backgroundTouchView.getWidth();
+        int h = backgroundTouchView.getHeight();
+        boolean inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode();
+        if (w <= 0 || h <= 0 || inPip || isPanZoomMode || isOnExternalDisplay()) {
+            backgroundTouchView.setSystemGestureExclusionRects(Collections.emptyList());
+            return;
+        }
+        // Protect left/right screen edges in compat/streaming mode within Android's 200dp per-edge cap.
+        float density = getResources().getDisplayMetrics().density;
+        int edgeWidth = Math.max(1, Math.min(w / 4, Math.round(24f * density)));
+        int maxEdgeHeight = Math.min(h, Math.round(200f * density));
+        int top = Math.max(0, (h - maxEdgeHeight) / 2);
+        int bottom = Math.min(h, top + maxEdgeHeight);
+        backgroundTouchView.setSystemGestureExclusionRects(Arrays.asList(
+                new Rect(0, top, edgeWidth, bottom),
+                new Rect(w - edgeWidth, top, w, bottom)
+        ));
+    }
+
     private CursorGeometrySnapshot captureCursorGeometrySnapshot() {
         if (streamView == null) {
             return null;
         }
         int refW = displayWidth > 1 ? displayWidth : streamView.getWidth();
         int refH = displayHeight > 1 ? displayHeight : streamView.getHeight();
-        return new CursorGeometrySnapshot(
+        float overlayOffsetX = 0f;
+        float overlayOffsetY = 0f;
+        float viewportW = 0f;
+        float viewportH = 0f;
+        if (localCursorOverlay != null && localCursorOverlay.getWidth() > 0 && localCursorOverlay.getHeight() > 0) {
+            overlayOffsetX = localCursorOverlay.getX();
+            overlayOffsetY = localCursorOverlay.getY();
+            viewportW = localCursorOverlay.getWidth();
+            viewportH = localCursorOverlay.getHeight();
+        } else if (backgroundTouchView != null && backgroundTouchView.getWidth() > 0 && backgroundTouchView.getHeight() > 0) {
+            viewportW = backgroundTouchView.getWidth();
+            viewportH = backgroundTouchView.getHeight();
+        } else if (streamView.getParent() instanceof View) {
+            View parent = (View) streamView.getParent();
+            viewportW = parent.getWidth();
+            viewportH = parent.getHeight();
+        }
+        return CursorGeometrySnapshot.fromTransformedView(
                 streamView.getX(),
                 streamView.getY(),
                 streamView.getWidth(),
                 streamView.getHeight(),
+                streamView.getPivotX(),
+                streamView.getPivotY(),
                 streamView.getScaleX(),
                 streamView.getScaleY(),
+                overlayOffsetX,
+                overlayOffsetY,
+                viewportW,
+                viewportH,
                 refW,
                 refH);
     }
 
     private void syncVirtualCursorState(String reason, boolean sendRemoteAnchor) {
+        updateSystemGestureExclusion();
         cursorGeometrySnapshot = captureCursorGeometrySnapshot();
         boolean confirmedCapture = inputCaptureProvider != null && inputCaptureProvider.hasConfirmedPointerCapture();
         boolean shouldBeActive = VirtualCursorEngine.canActivate(
@@ -4351,6 +4412,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 virtualCursorEngine.reanchor(lastUncapturedNormX, lastUncapturedNormY);
                 hasLastUncapturedPointer = false;
             }
+            boolean reanchored = virtualCursorEngine.reanchorToVisibleBounds(cursorGeometrySnapshot);
             virtualCursorActive = true;
             VirtualCursorEngine.CursorUpdate snap = virtualCursorEngine.currentSnapshot(cursorGeometrySnapshot);
             if (snap != null) {
@@ -4358,12 +4420,13 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                     localCursorOverlay.snapToPosition(snap.overlayX, snap.overlayY);
                     localCursorOverlay.setCursorVisible(true);
                 }
-                if ((newlyActivated || sendRemoteAnchor) && conn != null && connected) {
+                if ((newlyActivated || sendRemoteAnchor || reanchored) && conn != null && connected) {
                     conn.sendMousePosition(snap.remoteX, snap.remoteY, snap.referenceWidth, snap.referenceHeight);
                 }
                 if (newlyActivated && TouchpadDiagnostics.isEnabled()) {
                     TouchpadDiagnostics.record("virtualCursor active=true reason=" + reason +
-                            " ref=" + snap.referenceWidth + "x" + snap.referenceHeight);
+                            " ref=" + snap.referenceWidth + "x" + snap.referenceHeight +
+                            " scale=" + cursorGeometrySnapshot.scaleX + "x" + cursorGeometrySnapshot.scaleY);
                 }
             }
         } else {
@@ -4383,8 +4446,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     private boolean applyVirtualCursorDelta(float dx, float dy) {
         CursorGeometrySnapshot snapshot = captureCursorGeometrySnapshot();
-        if (snapshot == null || !snapshot.isStandardUnzoomedLayout()) {
-            syncVirtualCursorState("invalid-or-zoomed-geometry", false);
+        if (snapshot == null || !snapshot.isValid()) {
+            syncVirtualCursorState("invalid-geometry", false);
             return false;
         }
         cursorGeometrySnapshot = snapshot;

@@ -92,11 +92,35 @@ public class VirtualCursorEngineTest {
     }
 
     @Test
-    public void zoomedLayoutSuspendsM1VirtualCursorActivation() {
-        CursorGeometrySnapshot zoomed = new CursorGeometrySnapshot(0f, 0f, 1920f, 1080f, 1.5f, 1.5f, 1920, 1080);
+    public void zoomedLayoutActivatesAndMapsPanZoomViewportAccurately() {
+        // 2.5x zoom panned to (-1800, -900) with PanZoomHandler pivot (0, 0) on 2400x1600 screen
+        CursorGeometrySnapshot zoomed = CursorGeometrySnapshot.fromTransformedView(
+                -1800f, -900f, 2400f, 1600f,
+                0f, 0f, 2.5f, 2.5f,
+                0f, 0f, 2400f, 1600f,
+                3048, 2032);
         assertTrue(zoomed.isValid());
+        assertTrue(zoomed.isZoomed());
         assertFalse(zoomed.isStandardUnzoomedLayout());
-        assertFalse(VirtualCursorEngine.canActivate(true, true, true, true, false, false, zoomed));
+        assertTrue(zoomed.hasCroppedViewport());
+        assertEquals(6000f, zoomed.streamWidth, 0.01f);
+        assertEquals(4000f, zoomed.streamHeight, 0.01f);
+        assertEquals(0.30f, zoomed.visibleMinU, 0.001f);
+        assertEquals(0.70f, zoomed.visibleMaxU, 0.001f);
+        assertEquals(0.225f, zoomed.visibleMinV, 0.001f);
+        assertEquals(0.625f, zoomed.visibleMaxV, 0.001f);
+
+        // Round-trip forward & inverse mapping across the visible zoomed quadrant
+        assertEquals(0f, zoomed.overlayXFor(0.30f), 0.05f);
+        assertEquals(2400f, zoomed.overlayXFor(0.70f), 0.05f);
+        assertEquals(0f, zoomed.overlayYFor(0.225f), 0.05f);
+        assertEquals(1600f, zoomed.overlayYFor(0.625f), 0.05f);
+        assertEquals(0.50f, zoomed.normalizedUForOverlayX(zoomed.overlayXFor(0.50f)), 0.0001f);
+        assertEquals(0.425f, zoomed.normalizedVForOverlayY(zoomed.overlayYFor(0.425f)), 0.0001f);
+
+        // Active once user exits touch PanZoom gesture mode; suspended while actively dragging in PanZoom mode
+        assertTrue(VirtualCursorEngine.canActivate(true, true, true, true, false, false, zoomed));
+        assertFalse(VirtualCursorEngine.canActivate(true, true, true, true, true, false, zoomed));
 
         CursorGeometrySnapshot standard = new CursorGeometrySnapshot(0f, 0f, 1920f, 1080f, 1f, 1f, 1920, 1080);
         assertTrue(VirtualCursorEngine.canActivate(true, true, true, true, false, false, standard));
@@ -106,6 +130,78 @@ public class VirtualCursorEngineTest {
         assertFalse(VirtualCursorEngine.canActivate(true, true, true, false, false, false, standard));
         assertFalse(VirtualCursorEngine.canActivate(true, true, true, true, true, false, standard));
         assertFalse(VirtualCursorEngine.canActivate(true, true, true, true, false, true, standard));
+
+        CursorGeometrySnapshot invalid = new CursorGeometrySnapshot(0f, 0f, 0f, 0f, 1f, 1f, 0, 0);
+        assertFalse(invalid.isValid());
+        assertFalse(VirtualCursorEngine.canActivate(true, true, true, true, false, false, invalid));
+    }
+
+    @Test
+    public void centerPivotTransformFillCropAndPartialZoomLetterboxReanchorCleanly() {
+        // 1) Centered pivot (w/2, h/2) at 2.0x scale keeps view center fixed
+        CursorGeometrySnapshot centered = CursorGeometrySnapshot.fromTransformedView(
+                0f, 0f, 1000f, 500f,
+                500f, 250f, 2f, 2f,
+                0f, 0f, 1000f, 500f,
+                1920, 1080);
+        assertEquals(-500f, centered.streamLeft, 0.01f);
+        assertEquals(-250f, centered.streamTop, 0.01f);
+        assertEquals(2000f, centered.streamWidth, 0.01f);
+        assertEquals(1000f, centered.streamHeight, 0.01f);
+        assertEquals(500f, centered.overlayXFor(0.5f), 0.01f);
+        assertEquals(250f, centered.overlayYFor(0.5f), 0.01f);
+        assertEquals(0.25f, centered.visibleMinU, 0.001f);
+        assertEquals(0.75f, centered.visibleMaxU, 0.001f);
+
+        // 2) FILL crop (21:9 stream on 3:2 tablet) + partial zoom leaving vertical black bars
+        CursorGeometrySnapshot mixed = CursorGeometrySnapshot.fromTransformedView(
+                -240f, 40f, 2400f, 1260f,
+                0f, 0f, 1.2f, 1.2f,
+                0f, 0f, 2400f, 1592f,
+                2560, 1344);
+        // Horizontal overflows [0, 2400], vertical stays inside [40, 1552] with 40px letterbox bars
+        assertEquals(240f / 2880f, mixed.visibleMinU, 0.001f);
+        assertEquals(2640f / 2880f, mixed.visibleMaxU, 0.001f);
+        assertEquals(0f, mixed.visibleMinV, 0.0001f);
+        assertEquals(1f, mixed.visibleMaxV, 0.0001f);
+
+        // Re-anchoring clamps an off-screen cursor back onto the visible canvas edge
+        VirtualCursorEngine engine = new VirtualCursorEngine();
+        engine.reanchor(0.02f, 0.5f);
+        assertTrue(engine.reanchorToVisibleBounds(mixed));
+        assertEquals(mixed.visibleMinU, engine.getNormX(), 0.0001f);
+        assertEquals(0f, mixed.overlayXFor(engine.getNormX()), 0.05f);
+        // Second call is a no-op once inside visible bounds
+        assertFalse(engine.reanchorToVisibleBounds(mixed));
+
+        // Moving to far extremes never leaves the visible screen or enters black bars
+        VirtualCursorEngine.CursorUpdate edge = engine.applyRelativeDelta(99999f, -99999f, mixed);
+        assertEquals(2400f, edge.overlayX, 0.05f);
+        assertEquals(40f, edge.overlayY, 0.05f);
+    }
+
+    @Test
+    public void zoomCompensatesPointerDeltaForFinerPrecisionOnHost() {
+        CursorGeometrySnapshot unzoomed = CursorGeometrySnapshot.fromTransformedView(
+                0f, 0f, 2000f, 1000f, 0f, 0f, 1f, 1f, 0f, 0f, 2000f, 1000f, 2001, 1001);
+        CursorGeometrySnapshot zoomed2x = CursorGeometrySnapshot.fromTransformedView(
+                -1000f, -500f, 2000f, 1000f, 0f, 0f, 2f, 2f, 0f, 0f, 2000f, 1000f, 2001, 1001);
+
+        VirtualCursorEngine e1 = new VirtualCursorEngine();
+        e1.reanchor(0.5f, 0.5f);
+        VirtualCursorEngine.CursorUpdate u1 = e1.applyRelativeDelta(100f, 60f, unzoomed);
+
+        VirtualCursorEngine e2 = new VirtualCursorEngine();
+        e2.reanchor(0.5f, 0.5f);
+        VirtualCursorEngine.CursorUpdate u2 = e2.applyRelativeDelta(100f, 60f, zoomed2x);
+
+        // At 2x zoom, host pixel travel halves while visual tablet-screen pixel travel stays identical
+        assertEquals(1100, u1.remoteX);
+        assertEquals(1050, u2.remoteX);
+        assertEquals(560, u1.remoteY);
+        assertEquals(530, u2.remoteY);
+        assertEquals(u1.overlayX - 1000f, u2.overlayX - 1000f, 0.1f);
+        assertEquals(u1.overlayY - 500f, u2.overlayY - 500f, 0.1f);
     }
 
     @Test

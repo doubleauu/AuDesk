@@ -12,12 +12,17 @@ import com.limelight.preferences.PreferenceConfiguration;
 public class PanZoomHandler {
     static private final float MAX_SCALE = 10.0f;
 
+    public interface TransformChangeListener {
+        void onViewportTransformChanged();
+    }
+
     private final Game game;
     private final View streamView;
     private final PreferenceConfiguration prefConfig;
     private final boolean isTopMode;
     private final ScaleGestureDetector scaleGestureDetector;
     private final GestureDetector gestureDetector;
+    private TransformChangeListener transformChangeListener;
     private View parent;
     private float scaleFactor = 1.0f;
     private float childX, childY = 0;
@@ -35,6 +40,16 @@ public class PanZoomHandler {
         // Everything gets easier with 0,0 as the pivot point
         streamView.setPivotX(0);
         streamView.setPivotY(0);
+    }
+
+    public void setTransformChangeListener(TransformChangeListener listener) {
+        this.transformChangeListener = listener;
+    }
+
+    private void notifyTransformChanged() {
+        if (transformChangeListener != null) {
+            transformChangeListener.onViewportTransformChanged();
+        }
     }
 
     public void handleTouchEvent(MotionEvent motionEvent) {
@@ -72,6 +87,7 @@ public class PanZoomHandler {
 
         streamView.setX(childX);
         streamView.setY(childY);
+        notifyTransformChanged();
     }
 
     public void handleSurfaceChange() {
@@ -155,14 +171,26 @@ public class PanZoomHandler {
     }
 
     public void setInitialZoomAndPan(float scale, float offsetX, float offsetY) {
-        this.scaleFactor = scale;
+        float safeScale = Float.isNaN(scale) || Float.isInfinite(scale)
+                ? 1.0f
+                : Math.max(1.0f, Math.min(scale, MAX_SCALE));
+        this.scaleFactor = safeScale;
         // apply to view
         streamView.setScaleX(scaleFactor);
         streamView.setScaleY(scaleFactor);
-        this.childX = offsetX;
-        this.childY = offsetY;
+        this.childX = Float.isNaN(offsetX) || Float.isInfinite(offsetX) ? 0f : offsetX;
+        this.childY = Float.isNaN(offsetY) || Float.isInfinite(offsetY) ? 0f : offsetY;
         streamView.setX(childX);
         streamView.setY(childY);
+        if (parent == null && streamView.getParent() instanceof View) {
+            parent = (View) streamView.getParent();
+        }
+        if (parent != null && parent.getWidth() > 0 && parent.getHeight() > 0
+                && streamView.getWidth() > 0 && streamView.getHeight() > 0) {
+            constrainToBounds();
+        } else {
+            notifyTransformChanged();
+        }
     }
 
     public float getScaleFactor() { return scaleFactor; }
