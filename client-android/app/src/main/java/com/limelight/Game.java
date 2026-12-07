@@ -138,10 +138,12 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import com.limelight.binding.input.cursor.CapturedMouseMotion;
 import com.limelight.binding.input.cursor.CapturedTouchpadEngine;
 import com.limelight.binding.input.cursor.CapturedTouchpadHandler;
 import com.limelight.binding.input.cursor.CursorGeometrySnapshot;
 import com.limelight.binding.input.cursor.LocalCursorOverlayView;
+import com.limelight.binding.input.cursor.PointerSpeedSetting;
 import com.limelight.binding.input.cursor.RemoteCursorStateTracker;
 import com.limelight.binding.input.cursor.SoftCursorShape;
 import com.limelight.binding.input.cursor.VirtualCursorEngine;
@@ -163,6 +165,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     private LocalCursorOverlayView localCursorOverlay;
     private View backgroundTouchView;
     private final VirtualCursorEngine virtualCursorEngine = new VirtualCursorEngine();
+    private PointerSpeedSetting pointerSpeedSetting;
     private final RemoteCursorStateTracker remoteCursor = new RemoteCursorStateTracker();
     private final Handler remoteCursorHandler = new Handler(Looper.getMainLooper());
     private final Runnable expireRemoteCursor = this::renderRemoteCursor;
@@ -1755,12 +1758,21 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     @Override
     protected void onResume() {
         super.onResume();
+        if (prefConfig != null && prefConfig.experimentalVirtualCursor) {
+            if (pointerSpeedSetting == null) {
+                pointerSpeedSetting = new PointerSpeedSetting(getContentResolver());
+            }
+            pointerSpeedSetting.start();
+        }
         remoteCursorResumed = true;
         syncRemoteCursor();
     }
 
     @Override
     protected void onPause() {
+        if (pointerSpeedSetting != null) {
+            pointerSpeedSetting.stop();
+        }
         remoteCursorResumed = false;
         cancelLocalTouchpad("pause");
         releaseAllRemoteKeys("pause");
@@ -3832,6 +3844,9 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (pointerSpeedSetting != null) {
+                    pointerSpeedSetting.refresh();
+                }
                 if (spinner != null) {
                     spinner.dismiss();
                     spinner = null;
@@ -4488,16 +4503,47 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         }
     }
 
-    private boolean applyVirtualCursorDelta(float dx, float dy) {
+    private CursorGeometrySnapshot getVirtualCursorGeometryForInput() {
+        CursorGeometrySnapshot cached = cursorGeometrySnapshot;
+        if (cached != null && cached.isValid() && streamView != null) {
+            int expectedRefW = displayWidth > 1 ? displayWidth : streamView.getWidth();
+            int expectedRefH = displayHeight > 1 ? displayHeight : streamView.getHeight();
+            float expectedScaleX = streamView.getScaleX();
+            float expectedScaleY = streamView.getScaleY();
+            float overlayOffsetX = (localCursorOverlay != null && localCursorOverlay.getWidth() > 0 && localCursorOverlay.getHeight() > 0)
+                    ? localCursorOverlay.getX() : 0f;
+            float overlayOffsetY = (localCursorOverlay != null && localCursorOverlay.getWidth() > 0 && localCursorOverlay.getHeight() > 0)
+                    ? localCursorOverlay.getY() : 0f;
+            float expectedLeft = (streamView.getX() + streamView.getPivotX() * (1f - expectedScaleX)) - overlayOffsetX;
+            float expectedTop = (streamView.getY() + streamView.getPivotY() * (1f - expectedScaleY)) - overlayOffsetY;
+            float expectedWidth = streamView.getWidth() * expectedScaleX;
+            float expectedHeight = streamView.getHeight() * expectedScaleY;
+            if (cached.scaleX == expectedScaleX && cached.scaleY == expectedScaleY
+                    && cached.streamLeft == expectedLeft && cached.streamTop == expectedTop
+                    && cached.streamWidth == expectedWidth && cached.streamHeight == expectedHeight
+                    && cached.referenceWidth == Math.min(expectedRefW, Short.MAX_VALUE)
+                    && cached.referenceHeight == Math.min(expectedRefH, Short.MAX_VALUE)) {
+                return cached;
+            }
+        }
         CursorGeometrySnapshot snapshot = captureCursorGeometrySnapshot();
         if (snapshot == null || !snapshot.isValid()) {
             syncVirtualCursorState("invalid-geometry", false);
-            return false;
+            return null;
         }
         cursorGeometrySnapshot = snapshot;
+        return snapshot;
+    }
 
-        VirtualCursorEngine.CursorUpdate update = virtualCursorEngine.applyRelativeDelta(dx, dy, snapshot);
-        if (update != null && update.moved) {
+    private void applyVirtualCursorDelta(float dx, float dy) {
+        CursorGeometrySnapshot snapshot = getVirtualCursorGeometryForInput();
+        if (snapshot != null) {
+            publishVirtualCursorUpdate(virtualCursorEngine.applyRelativeDelta(dx, dy, snapshot));
+        }
+    }
+
+    private void publishVirtualCursorUpdate(VirtualCursorEngine.CursorUpdate update) {
+        if (update.moved) {
             if (localCursorOverlay != null) {
                 localCursorOverlay.updateCursorPosition(update.overlayX, update.overlayY);
             }
@@ -4505,21 +4551,24 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 conn.sendMousePosition(update.remoteX, update.remoteY, update.referenceWidth, update.referenceHeight);
             }
         }
-        return true;
     }
 
     private boolean handleCapturedVirtualMouseEvent(MotionEvent event, int deviceId) {
-        float dx = inputCaptureProvider.getRelativeAxisX(event);
-        float dy = inputCaptureProvider.getRelativeAxisY(event);
+        CursorGeometrySnapshot snapshot = getVirtualCursorGeometryForInput();
+        if (snapshot == null) {
+            return false;
+        }
+        float density = streamView.getResources().getDisplayMetrics().density;
+        float pointerSpeed = pointerSpeedSetting == null ? 1f : pointerSpeedSetting.getMultiplier();
+        VirtualCursorEngine.CursorUpdate update = CapturedMouseMotion.applyEvent(event,
+                virtualCursorEngine, snapshot, density, pointerSpeed);
         int action = event.getActionMasked();
-        if (capturedTouchpadHandler != null && (dx != 0f || dy != 0f ||
+        if (capturedTouchpadHandler != null && (update.moved ||
                 action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE ||
                 action == MotionEvent.ACTION_SCROLL)) {
             capturedTouchpadHandler.interruptTaps();
         }
-        if (!applyVirtualCursorDelta(dx, dy)) {
-            return false;
-        }
+        publishVirtualCursorUpdate(update);
 
         if (action == MotionEvent.ACTION_SCROLL && conn != null && connected) {
             conn.sendMouseHighResScroll((short) (event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120));

@@ -134,7 +134,7 @@ public class LocalCursorAndroidTest {
     }
 
     @Test
-    public void overlayViewAlignsHotspotAndCancelsFrameWhenHidden() {
+    public void overlayViewAlignsHotspotAndClearsTransparentRegionWhenVisible() {
         LocalCursorOverlayView overlay = new LocalCursorOverlayView(activity);
         assertFalse(overlay.isClickable());
         assertFalse(overlay.isFocusable());
@@ -158,6 +158,32 @@ public class LocalCursorAndroidTest {
         android.graphics.Region transparentHidden = Mockito.mock(android.graphics.Region.class);
         overlay.gatherTransparentRegion(transparentHidden);
         Mockito.verify(transparentHidden, Mockito.never()).setEmpty();
+    }
+
+    @Test
+    public void attachedOverlayCoalescesUpdatesOntoVsyncAndCancelsWhenHidden() {
+        LocalCursorOverlayView overlay = new LocalCursorOverlayView(activity);
+        activity.setContentView(overlay);
+        assertTrue(overlay.isAttachedToWindow());
+        overlay.setCursorVisible(true);
+
+        overlay.updateCursorPosition(320.125f, 420.25f);
+        assertTrue(overlay.isFrameScheduled());
+        overlay.updateCursorPosition(321.375f, 418.75f);
+        assertTrue(overlay.isFrameScheduled());
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertFalse(overlay.isFrameScheduled());
+        assertEquals(321.375f - overlay.getHotspotX(), overlay.getCursorTranslationX(), 0.001f);
+        assertEquals(418.75f - overlay.getHotspotY(), overlay.getCursorTranslationY(), 0.001f);
+
+        overlay.setCursorVisible(false);
+        assertFalse(overlay.isFrameScheduled());
+        overlay.updateCursorPosition(350.5f, 450.75f);
+        assertFalse(overlay.isFrameScheduled());
+        assertEquals(321.375f - overlay.getHotspotX(), overlay.getCursorTranslationX(), 0.001f);
+        overlay.setCursorVisible(true);
+        assertEquals(350.5f - overlay.getHotspotX(), overlay.getCursorTranslationX(), 0.001f);
+        assertEquals(450.75f - overlay.getHotspotY(), overlay.getCursorTranslationY(), 0.001f);
     }
 
     @Test

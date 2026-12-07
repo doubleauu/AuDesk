@@ -50,8 +50,8 @@ public final class VirtualCursorEngine {
         }
     }
 
-    private float normX = 0.5f;
-    private float normY = 0.5f;
+    private double normX = 0.5;
+    private double normY = 0.5;
     private float sensitivity = 1.0f;
     private boolean anchored = false;
 
@@ -72,11 +72,11 @@ public final class VirtualCursorEngine {
     }
 
     public float getNormX() {
-        return normX;
+        return (float) normX;
     }
 
     public float getNormY() {
-        return normY;
+        return (float) normY;
     }
 
     public boolean isAnchored() {
@@ -104,8 +104,8 @@ public final class VirtualCursorEngine {
         if (geometry == null || !geometry.isValid()) {
             return false;
         }
-        float clampedX = geometry.clampVisibleU(normX);
-        float clampedY = geometry.clampVisibleV(normY);
+        double clampedX = clampToBounds(normX, geometry.visibleMinU, geometry.visibleMaxU);
+        double clampedY = clampToBounds(normY, geometry.visibleMinV, geometry.visibleMaxV);
         boolean changed = clampedX != normX || clampedY != normY;
         normX = clampedX;
         normY = clampedY;
@@ -174,14 +174,30 @@ public final class VirtualCursorEngine {
         // cursor velocity on the tablet screen stays consistent (finer precision when zoomed in).
         float denomX = Math.max(1f, (geometry.referenceWidth - 1) * geometry.effectiveScaleX());
         float denomY = Math.max(1f, (geometry.referenceHeight - 1) * geometry.effectiveScaleY());
-        float nextX = geometry.clampVisibleU(normX + (safeDx * sensitivity) / denomX);
-        float nextY = geometry.clampVisibleV(normY + (safeDy * sensitivity) / denomY);
-        boolean moved = nextX != normX || nextY != normY || safeDx != 0f || safeDy != 0f;
+        // Keep the existing float arithmetic for captured touchpad deltas.
+        float previousX = getNormX();
+        float previousY = getNormY();
+        float nextX = geometry.clampVisibleU(previousX + (safeDx * sensitivity) / denomX);
+        float nextY = geometry.clampVisibleV(previousY + (safeDy * sensitivity) / denomY);
+        boolean moved = nextX != previousX || nextY != previousY || safeDx != 0f || safeDy != 0f;
         normX = nextX;
         normY = nextY;
         anchored = true;
 
         return buildUpdate(geometry, moved);
+    }
+
+    void moveByOverlayPixels(double dx, double dy, CursorGeometrySnapshot geometry) {
+        // The rendered rectangle includes zoom, so the same screen travel covers less remote area.
+        normX = clampToBounds(normX + dx * sensitivity / geometry.streamWidth,
+                geometry.visibleMinU, geometry.visibleMaxU);
+        normY = clampToBounds(normY + dy * sensitivity / geometry.streamHeight,
+                geometry.visibleMinV, geometry.visibleMaxV);
+        anchored = true;
+    }
+
+    private static double clampToBounds(double coordinate, float min, float max) {
+        return Math.max(min, Math.min(max, coordinate));
     }
 
     public CursorUpdate currentSnapshot(CursorGeometrySnapshot geometry) {
@@ -191,14 +207,16 @@ public final class VirtualCursorEngine {
         return buildUpdate(geometry, false);
     }
 
-    private CursorUpdate buildUpdate(CursorGeometrySnapshot geometry, boolean moved) {
+    CursorUpdate buildUpdate(CursorGeometrySnapshot geometry, boolean moved) {
+        float u = getNormX();
+        float v = getNormY();
         return new CursorUpdate(
-                normX,
-                normY,
-                geometry.overlayXFor(normX),
-                geometry.overlayYFor(normY),
-                geometry.remoteXFor(normX),
-                geometry.remoteYFor(normY),
+                u,
+                v,
+                geometry.overlayXFor(u),
+                geometry.overlayYFor(v),
+                geometry.remoteXFor(u),
+                geometry.remoteYFor(v),
                 (short) geometry.referenceWidth,
                 (short) geometry.referenceHeight,
                 moved);
