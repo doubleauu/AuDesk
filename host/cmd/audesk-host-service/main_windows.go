@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log"
 	"os"
@@ -29,7 +30,7 @@ type hostService struct {
 }
 
 func (m *hostService) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
-	const accepted = svc.AcceptStop | svc.AcceptShutdown
+	const accepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptSessionChange
 	changes <- svc.Status{State: svc.StartPending}
 
 	dir := filepath.Dir(core.CredentialsPathFor(m.opts.ConfigPath))
@@ -40,8 +41,14 @@ func (m *hostService) Execute(_ []string, r <-chan svc.ChangeRequest, changes ch
 	if err != nil {
 		return false, 1
 	}
-	m.opts.TunnelManager = manager
-	agent, err := core.NewAgent(m.opts)
+	opts := m.opts
+	opts.TunnelManager = manager
+	var cursorHub *core.CursorHub
+	if opts.EnableP2P {
+		cursorHub = core.NewCursorHub()
+		opts.CursorSource = cursorHub
+	}
+	agent, err := core.NewAgent(opts)
 	if err != nil {
 		return false, 1
 	}
@@ -55,12 +62,30 @@ func (m *hostService) Execute(_ []string, r <-chan svc.ChangeRequest, changes ch
 	}
 	defer ipcSrv.Close()
 	agent.LogBuffer().Info("service", "AuDeskHostService started (pipe=%s)", m.pipeName)
+	cursorSessions := make(chan struct{}, 1)
+	if cursorHub != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ipc.RunCursorServer(ctx, cursorHub, cursorSessions)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+	}
 
 	changes <- svc.Status{State: svc.Running, Accepts: accepted}
 	for c := range r {
 		switch c.Cmd {
 		case svc.Interrogate:
 			changes <- c.CurrentStatus
+		case svc.SessionChange:
+			select {
+			case cursorSessions <- struct{}{}:
+			default:
+			}
 		case svc.Stop, svc.Shutdown:
 			changes <- svc.Status{State: svc.StopPending}
 			return false, 0

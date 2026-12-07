@@ -17,6 +17,7 @@ import (
 	"audesk/host/lan"
 	hostwg "audesk/host/wg"
 	"audesk/protocol"
+	"audesk/transport"
 )
 
 type AgentStatus struct {
@@ -39,6 +40,7 @@ type AgentOptions struct {
 	AllowHTTPForTest bool
 	SandboxMode      bool
 	EnableP2P        bool
+	CursorSource     transport.CursorSource
 }
 
 type Agent struct {

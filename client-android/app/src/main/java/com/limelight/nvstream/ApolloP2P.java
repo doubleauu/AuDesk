@@ -3,6 +3,7 @@ package com.limelight.nvstream;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.Network;
+import android.os.Handler;
 import android.os.SystemClock;
 
 import com.limelight.nvstream.http.ComputerDetails;
@@ -49,6 +50,7 @@ public final class ApolloP2P implements AutoCloseable {
     private volatile ScheduledFuture<?> lease;
     private ConnectivityManager manager;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private CursorDispatch cursorDispatch;
 
     private ApolloP2P(Object client, NativeBindings nativeBindings, LimelightCryptoProvider identity) {
         this.client = client;
@@ -61,6 +63,7 @@ public final class ApolloP2P implements AutoCloseable {
         private final Method offer;
         private final Method connect;
         private final Method close;
+        private final Method cursorListener;
 
         NativeBindings() throws ReflectiveOperationException {
             Class<?> mobile = Class.forName("com.limelight.ice.mobile.Mobile", false,
@@ -70,6 +73,153 @@ public final class ApolloP2P implements AutoCloseable {
             offer = client.getMethod("offer", long.class);
             connect = client.getMethod("connect", String.class, boolean.class, long.class, long.class);
             close = client.getMethod("close");
+            Method optional = null;
+            try {
+                Class<?> listener = Class.forName("com.limelight.ice.mobile.CursorListener",
+                        false, client.getClassLoader());
+                optional = client.getMethod("setCursorListener", listener);
+            } catch (ReflectiveOperationException | LinkageError ignored) {
+                // Continue with the original binding and a local arrow.
+            }
+            cursorListener = optional;
+        }
+
+        boolean supportsCursor() {
+            return cursorListener != null;
+        }
+    }
+
+    public interface CursorListener {
+        void onSnapshot(long generation, long seq, boolean visible, int shapeId, long receivedAt);
+        void onUnavailable();
+    }
+
+    static final class CursorDispatch {
+        private static final class Snapshot {
+            final long generation;
+            final long seq;
+            final boolean visible;
+            final int shape;
+            final long receivedAt;
+
+            Snapshot(long generation, long seq, boolean visible, int shape, long receivedAt) {
+                this.generation = generation;
+                this.seq = seq;
+                this.visible = visible;
+                this.shape = shape;
+                this.receivedAt = receivedAt;
+            }
+        }
+
+        private final Handler handler;
+        private final Runnable drain = this::deliver;
+        private CursorListener listener;
+        private Snapshot pending;
+        private boolean posted;
+        private boolean unavailable;
+
+        CursorDispatch(Handler handler, CursorListener listener) {
+            this.handler = handler;
+            this.listener = listener;
+        }
+
+        Object nativeListener(Class<?> type) {
+            return java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (proxy, method, args) -> {
+                switch (method.getName()) {
+                    case "onCursorSnapshot":
+                        offer((Long) args[0], (Long) args[1], (Boolean) args[2], (Integer) args[3]);
+                        return null;
+                    case "onCursorClosed":
+                        end();
+                        return null;
+                    case "hashCode":
+                        return System.identityHashCode(proxy);
+                    case "equals":
+                        return proxy == args[0];
+                    case "toString":
+                        return "AuDesk cursor listener";
+                    default:
+                        throw new UnsupportedOperationException(method.getName());
+                }
+            });
+        }
+
+        private synchronized void offer(long generation, long seq, boolean visible, int shape) {
+            if (listener == null || unavailable || generation <= 0 || seq <= 0) return;
+            if (pending == null || generation > pending.generation ||
+                    (generation == pending.generation && seq > pending.seq)) {
+                pending = new Snapshot(generation, seq, visible, shape, SystemClock.uptimeMillis());
+                schedule();
+            }
+        }
+
+        synchronized void end() {
+            unavailable = true;
+            pending = null;
+            if (listener != null) schedule();
+        }
+
+        synchronized void discardPending() {
+            pending = null;
+        }
+
+        synchronized void detach() {
+            listener = null;
+            pending = null;
+            handler.removeCallbacks(drain);
+            posted = false;
+        }
+
+        private void schedule() {
+            if (!posted) posted = handler.post(drain);
+        }
+
+        private void deliver() {
+            CursorListener receiver;
+            Snapshot snapshot;
+            boolean ended;
+            synchronized (this) {
+                receiver = listener;
+                snapshot = pending;
+                ended = unavailable;
+                pending = null;
+                posted = false;
+                if (ended) listener = null;
+            }
+            if (receiver == null) return;
+            if (ended) {
+                receiver.onUnavailable();
+            } else if (snapshot != null) {
+                receiver.onSnapshot(snapshot.generation, snapshot.seq, snapshot.visible, snapshot.shape,
+                        snapshot.receivedAt);
+            }
+        }
+    }
+
+    public synchronized void setCursorListener(Handler handler, CursorListener listener) {
+        if (closed.get() || cursorDispatch != null || !nativeBindings.supportsCursor()) return;
+        CursorDispatch dispatch = new CursorDispatch(handler, listener);
+        try {
+            Method setter = nativeBindings.cursorListener;
+            invoke(setter, client, dispatch.nativeListener(setter.getParameterTypes()[0]));
+            cursorDispatch = dispatch;
+        } catch (Exception | LinkageError ignored) {
+            dispatch.detach();
+        }
+    }
+
+    public synchronized void discardPendingCursorSnapshots() {
+        if (cursorDispatch != null) cursorDispatch.discardPending();
+    }
+
+    public synchronized void detachCursorListener() {
+        if (cursorDispatch == null) return;
+        cursorDispatch.detach();
+        cursorDispatch = null;
+        if (closed.get()) return;
+        try {
+            invoke(nativeBindings.cursorListener, client, (Object) null);
+        } catch (Exception | LinkageError ignored) {
         }
     }
 
@@ -248,6 +398,10 @@ public final class ApolloP2P implements AutoCloseable {
     @Override
     public synchronized void close() {
         if (!closed.compareAndSet(false, true)) return;
+        if (cursorDispatch != null) {
+            cursorDispatch.end();
+            cursorDispatch = null;
+        }
         if (lease != null) lease.cancel(false);
         if (networkCallback != null) {
             try {

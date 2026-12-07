@@ -47,6 +47,7 @@ type App struct {
 	ctx            context.Context
 	tray           *trayIcon
 	stopActivation func()
+	stopCursor     func()
 	closed         bool
 	update         hostUpdate
 }
@@ -74,6 +75,18 @@ func (a *App) startup(ctx context.Context, instance *uiInstance) {
 		log.Printf("Start UI activation listener: %v", err)
 	}
 	a.stopActivation = stop
+	if strings.EqualFold(a.pipeName, ipc.DefaultPipeName) {
+		cursorCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ipc.RunCursorSampler(cursorCtx)
+		}()
+		a.stopCursor = func() {
+			cancel()
+			<-done
+		}
+	}
 	a.tray = startTray(
 		a.ShowWindow,
 		func() { _ = a.RecoverDisplay() },
@@ -101,8 +114,11 @@ func (a *App) shutdown() {
 	a.mu.Lock()
 	a.closed = true
 	a.ctx = nil
-	stopActivation, tray := a.stopActivation, a.tray
+	stopActivation, stopCursor, tray := a.stopActivation, a.stopCursor, a.tray
 	a.mu.Unlock()
+	if stopCursor != nil {
+		stopCursor()
+	}
 	if stopActivation != nil {
 		stopActivation()
 	}

@@ -87,6 +87,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.PersistableBundle;
+import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.util.Rational;
@@ -142,6 +143,8 @@ import com.limelight.binding.input.cursor.CapturedTouchpadEngine;
 import com.limelight.binding.input.cursor.CapturedTouchpadHandler;
 import com.limelight.binding.input.cursor.CursorGeometrySnapshot;
 import com.limelight.binding.input.cursor.LocalCursorOverlayView;
+import com.limelight.binding.input.cursor.RemoteCursorStateTracker;
+import com.limelight.binding.input.cursor.SoftCursorShape;
 import com.limelight.binding.input.cursor.VirtualCursorEngine;
 import com.limelight.binding.input.touchpad.LocalTouchpadHandler;
 import com.limelight.binding.input.touchpad.MouseButtonLedger;
@@ -161,6 +164,11 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     private LocalCursorOverlayView localCursorOverlay;
     private View backgroundTouchView;
     private final VirtualCursorEngine virtualCursorEngine = new VirtualCursorEngine();
+    private final RemoteCursorStateTracker remoteCursor = new RemoteCursorStateTracker();
+    private final Handler remoteCursorHandler = new Handler(Looper.getMainLooper());
+    private final Runnable expireRemoteCursor = this::renderRemoteCursor;
+    private boolean remoteCursorResumed;
+    private boolean remoteCursorEligible;
     private CursorGeometrySnapshot cursorGeometrySnapshot;
     private boolean virtualCursorModeSelected = false;
     private boolean virtualCursorActive = false;
@@ -1696,7 +1704,10 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     @Override
     protected void onDestroy() {
         stopRouteReporter();
+        remoteCursorResumed = false;
+        syncRemoteCursor();
         if (p2pBridge != null) {
+            p2pBridge.detachCursorListener();
             p2pBridge.close();
             p2pBridge = null;
         }
@@ -1749,7 +1760,15 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        remoteCursorResumed = true;
+        syncRemoteCursor();
+    }
+
+    @Override
     protected void onPause() {
+        remoteCursorResumed = false;
         cancelLocalTouchpad("pause");
         releaseAllRemoteKeys("pause");
         releasePointerButtons("pause");
@@ -3596,6 +3615,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             // during the process of stopping this one.
             ApolloP2P bridge = p2pBridge;
             p2pBridge = null;
+            if (bridge != null) bridge.detachCursorListener();
+            syncRemoteCursor();
             new Thread() {
                 public void run() {
                     try {
@@ -3825,6 +3846,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
                 connected = true;
                 connecting = false;
+                syncRemoteCursor();
                 String streamRoute = getIntent().getStringExtra(EXTRA_AUDESK_STREAM_ROUTE);
                 if (streamRoute != null && routeReporter == null && !isFinishing() && !isDestroyed()) {
                     routeReporter = AuDeskStreamReporter.start(ApolloRouteStore.findByCert(serverCert),
@@ -4418,7 +4440,6 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             if (snap != null) {
                 if (localCursorOverlay != null) {
                     localCursorOverlay.snapToPosition(snap.overlayX, snap.overlayY);
-                    localCursorOverlay.setCursorVisible(true);
                 }
                 if ((newlyActivated || sendRemoteAnchor || reanchored) && conn != null && connected) {
                     conn.sendMousePosition(snap.remoteX, snap.remoteY, snap.referenceWidth, snap.referenceHeight);
@@ -4432,15 +4453,69 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         } else {
             boolean wasActive = virtualCursorActive;
             virtualCursorActive = false;
-            if (localCursorOverlay != null) {
-                localCursorOverlay.setCursorVisible(false);
-            }
             if (wasActive) {
                 releasePointerButtons("virtual-cursor-suspend:" + reason);
                 if (TouchpadDiagnostics.isEnabled()) {
                     TouchpadDiagnostics.record("virtualCursor active=false reason=" + reason);
                 }
             }
+        }
+        syncRemoteCursor();
+    }
+
+    void onCursorMenuChanged() {
+        syncRemoteCursor();
+    }
+
+    private boolean canPresentRemoteCursor() {
+        return p2pBridge != null && connected && virtualCursorActive && remoteCursorResumed &&
+                hasWindowFocus() && (gameMenuCallbacks == null || !gameMenuCallbacks.isMenuOpen());
+    }
+
+    private void syncRemoteCursor() {
+        boolean wasEligible = remoteCursorEligible;
+        remoteCursorEligible = canPresentRemoteCursor();
+        if (!remoteCursorEligible) {
+            if (wasEligible && p2pBridge != null) p2pBridge.discardPendingCursorSnapshots();
+            remoteCursor.reset();
+        } else if (!wasEligible) {
+            ApolloP2P bridge = p2pBridge;
+            bridge.discardPendingCursorSnapshots();
+            bridge.setCursorListener(remoteCursorHandler, new ApolloP2P.CursorListener() {
+                @Override
+                public void onSnapshot(long generation, long seq, boolean visible, int shapeId, long receivedAt) {
+                    if (bridge == p2pBridge && canPresentRemoteCursor() &&
+                            remoteCursor.accept(generation, seq, visible, shapeId, receivedAt,
+                                    SystemClock.uptimeMillis())) {
+                        renderRemoteCursor();
+                    }
+                }
+
+                @Override
+                public void onUnavailable() {
+                    if (bridge == p2pBridge) {
+                        remoteCursor.reset();
+                        renderRemoteCursor();
+                    }
+                }
+            });
+        }
+        renderRemoteCursor();
+    }
+
+    private void renderRemoteCursor() {
+        remoteCursorHandler.removeCallbacks(expireRemoteCursor);
+        if (localCursorOverlay == null) return;
+        long now = SystemClock.uptimeMillis();
+        remoteCursor.expire(now);
+        SoftCursorShape shape = remoteCursor.getShape();
+        boolean visible = virtualCursorActive && remoteCursor.isVisible();
+        if (localCursorOverlay.getShape() != shape || localCursorOverlay.isCursorShown() != visible) {
+            localCursorOverlay.setCursorPresentation(shape, visible);
+            TouchpadDiagnostics.remoteCursorPresentation(shape, visible);
+        }
+        if (remoteCursor.getHiddenUntil() != 0) {
+            remoteCursorHandler.postAtTime(expireRemoteCursor, remoteCursor.getHiddenUntil());
         }
     }
 

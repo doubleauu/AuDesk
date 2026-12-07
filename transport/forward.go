@@ -321,6 +321,11 @@ func receiveQUICDatagrams(ctx context.Context, connection *quic.Conn, receive me
 
 // ServeHostForPort exposes only Apollo's six streaming ports on loopback.
 func ServeHostForPort(connection *quic.Conn, httpPort int) error {
+	return ServeHostForPortWithCursor(connection, httpPort, nil)
+}
+
+// ServeHostForPortWithCursor adds an optional read-only stream on the same connection.
+func ServeHostForPortWithCursor(connection *quic.Conn, httpPort int, cursor CursorSource) error {
 	ports, err := protocol.ApolloPorts(httpPort)
 	if err != nil {
 		return err
@@ -336,10 +341,10 @@ func ServeHostForPort(connection *quic.Conn, httpPort int) error {
 			udpTargets[number] = uint16(port.Port)
 		}
 	}
-	return serveHost(connection, tcpTargets, udpTargets)
+	return serveHost(connection, tcpTargets, udpTargets, cursor)
 }
 
-func serveHost(connection *quic.Conn, tcpTargets, udpTargets map[uint16]uint16) error {
+func serveHost(connection *quic.Conn, tcpTargets, udpTargets map[uint16]uint16, cursor CursorSource) error {
 	ctx := connection.Context()
 	udp := make(map[uint16]*net.UDPConn, len(udpTargets))
 	for port, target := range udpTargets {
@@ -369,6 +374,7 @@ func serveHost(connection *quic.Conn, tcpTargets, udpTargets map[uint16]uint16) 
 		go forwardUDP(ctx, send, socket, port, nil)
 	}
 	go func() {
+		var cursorActive atomic.Bool
 		for {
 			stream, err := connection.AcceptStream(ctx)
 			if err != nil {
@@ -383,6 +389,15 @@ func serveHost(connection *quic.Conn, tcpTargets, udpTargets map[uint16]uint16) 
 				}
 				_ = stream.SetReadDeadline(time.Time{})
 				port := binary.BigEndian.Uint16(header[:])
+				if port == protocol.CursorStreamID && cursor != nil {
+					if !cursorActive.CompareAndSwap(false, true) {
+						abortStream(stream)
+						return
+					}
+					defer cursorActive.Store(false)
+					serveCursor(stream, cursor)
+					return
+				}
 				targetPort := tcpTargets[port]
 				if targetPort == 0 {
 					abortStream(stream)

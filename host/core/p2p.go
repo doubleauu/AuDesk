@@ -92,5 +92,5 @@ func (a *Agent) serveP2P(ctx context.Context, cfg HostConfig, answerURL string, 
 		return
 	}
 	a.logs.Info("p2p", "Direct session authenticated")
-	_ = transport.ServeHostForPort(quic, port)
+	_ = transport.ServeHostForPortWithCursor(quic, port, a.opts.CursorSource)
 }

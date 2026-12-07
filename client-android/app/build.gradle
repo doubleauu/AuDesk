@@ -19,6 +19,7 @@ android {
         versionName "20.2.6"
         versionCode = (project.findProperty('touchpadVersionCode') ?: (genericRelease ? artemisRelease.versionCode : '70')).toString().toInteger()
         buildConfigField 'boolean', 'AUDESK_PUBLIC_UPDATES', 'false'
+        buildConfigField 'boolean', 'AUDESK_P2P_BINDINGS', buildAuDeskP2P.toString()
 
         buildConfigField 'String', 'APOLLO_ROUTE_DISCOVERY_URL', '""'
         buildConfigField 'String', 'APOLLO_ROUTE_HOST_CERT_SHA256', '""'

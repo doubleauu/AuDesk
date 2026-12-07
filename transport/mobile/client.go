@@ -10,15 +10,26 @@ import (
 
 	"audesk/protocol"
 	"audesk/transport"
+	"github.com/quic-go/quic-go"
 )
 
+// CursorListener receives callbacks on a native worker. Implementations should
+// queue UI work and return promptly. A closed optional stream leaves P2P intact.
+type CursorListener interface {
+	OnCursorSnapshot(generation, seq int64, visible bool, shapeID int32)
+	OnCursorClosed()
+}
+
 type Client struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	peer   *transport.P2PPeer
-	offer  protocol.ICEDescription
-	mu     sync.Mutex
-	bridge func()
+	ctx          context.Context
+	cancel       context.CancelFunc
+	peer         *transport.P2PPeer
+	offer        protocol.ICEDescription
+	mu           sync.Mutex
+	bridge       func()
+	conn         *quic.Conn
+	cursor       CursorListener
+	cursorCancel context.CancelFunc
 }
 
 func NewClient(stunJSON string) (*Client, error) {
@@ -73,13 +84,71 @@ func (c *Client) Connect(answerJSON string, deep bool, port, timeoutMS int) erro
 		return ctx.Err()
 	}
 	c.bridge, err = transport.ServeClientForPort(quic, port)
+	if err == nil {
+		c.conn = quic
+		c.startCursorLocked()
+	}
 	return err
+}
+
+// SetCursorListener enables the optional stream before or after Connect.
+func (c *Client) SetCursorListener(listener CursorListener) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ctx.Err() != nil {
+		return
+	}
+	c.cursor = listener
+	if listener == nil && c.cursorCancel != nil {
+		c.cursorCancel()
+	}
+	c.startCursorLocked()
+}
+
+func (c *Client) startCursorLocked() {
+	if c.conn == nil || c.cursor == nil || c.cursorCancel != nil || c.ctx.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(c.conn.Context())
+	c.cursorCancel = cancel
+	go c.listenCursor(ctx, cancel, c.conn)
+}
+
+func (c *Client) listenCursor(ctx context.Context, cancel context.CancelFunc, conn *quic.Conn) {
+	defer cancel()
+	_ = transport.ListenCursor(ctx, conn, func(snapshot protocol.CursorSnapshot) {
+		c.mu.Lock()
+		listener := c.cursor
+		c.mu.Unlock()
+		if listener != nil && ctx.Err() == nil && c.ctx.Err() == nil {
+			listener.OnCursorSnapshot(int64(snapshot.Generation), int64(snapshot.Seq), snapshot.Visible, int32(snapshot.ShapeID))
+		}
+	})
+	c.mu.Lock()
+	c.cursorCancel = nil
+	if ctx.Err() != nil && conn.Context().Err() == nil && c.ctx.Err() == nil {
+		// An explicit detach cancelled the stream. A newer listener may already be waiting.
+		c.startCursorLocked()
+		c.mu.Unlock()
+		return
+	}
+	listener := c.cursor
+	c.cursor = nil
+	c.mu.Unlock()
+	if listener != nil && c.ctx.Err() == nil {
+		listener.OnCursorClosed()
+	}
 }
 
 func (c *Client) Close() {
 	c.cancel()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.cursor = nil
+	c.conn = nil
+	if c.cursorCancel != nil {
+		c.cursorCancel()
+	}
 	if c.bridge != nil {
 		c.bridge()
 		c.bridge = nil

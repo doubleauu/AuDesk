@@ -101,6 +101,12 @@ public class LocalCursorOverlayView extends FrameLayout {
         return spriteView.cursorShape;
     }
 
+    public void setCursorPresentation(SoftCursorShape shape, boolean visible) {
+        if (!visible) setCursorVisible(false);
+        if (getShape() != shape) setShape(shape);
+        if (visible) setCursorVisible(true);
+    }
+
     public float getHotspotX() {
         return spriteView.hotspotX;
     }

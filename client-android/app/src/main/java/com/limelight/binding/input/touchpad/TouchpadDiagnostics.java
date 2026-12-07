@@ -8,6 +8,7 @@ import android.view.InputDevice;
 import android.view.MotionEvent;
 import androidx.core.content.FileProvider;
 import com.limelight.BuildConfig;
+import com.limelight.binding.input.cursor.SoftCursorShape;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -46,6 +47,11 @@ public final class TouchpadDiagnostics {
     public static void pointerCaptureChanged(boolean hasCapture, boolean cursorVisible, boolean grabbedInput) {
         if (!isEnabled()) return;
         record("captureChange hasCapture=" + hasCapture + " cursorVis=" + cursorVisible + " grabbed=" + grabbedInput);
+    }
+
+    public static void remoteCursorPresentation(SoftCursorShape shape, boolean visible) {
+        if (!isEnabled()) return;
+        record("remoteCursor shape=" + shape.name() + " visible=" + visible);
     }
 
     public static void inputPath(String path, MotionEvent event, boolean hasPointerCapture, boolean cursorVisible) {

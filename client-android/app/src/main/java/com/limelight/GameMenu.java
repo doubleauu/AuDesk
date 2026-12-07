@@ -129,6 +129,11 @@ public class GameMenu implements Game.GameMenuCallbacks {
             currentDialog.dismiss();
         }
         currentDialog = builder.show();
+        currentDialog.setOnDismissListener(dialog -> {
+            if (dialog == currentDialog) currentDialog = null;
+            game.onCursorMenuChanged();
+        });
+        game.onCursorMenuChanged();
 
         Window window = currentDialog.getWindow();
 

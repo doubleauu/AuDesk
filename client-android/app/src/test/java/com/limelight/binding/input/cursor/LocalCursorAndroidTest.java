@@ -51,6 +51,30 @@ public class LocalCursorAndroidTest {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void remotePresentationRestoresArrowAndLatestHotspotAfterHiddenState() {
+        LocalCursorOverlayView overlay = new LocalCursorOverlayView(activity);
+        RemoteCursorStateTracker tracker = new RemoteCursorStateTracker();
+        overlay.snapToPosition(40.25f, 70.5f);
+        assertTrue(tracker.accept(1, 1, true, 32649, 0, 0));
+        overlay.setCursorPresentation(tracker.getShape(), tracker.isVisible());
+        assertEquals(SoftCursorShape.HAND, overlay.getShape());
+        assertEquals(40.25f, overlay.getCursorTranslationX() + overlay.getHotspotX(), 0.001f);
+
+        assertTrue(tracker.accept(1, 2, false, 32649, 1, 1));
+        overlay.setCursorPresentation(tracker.getShape(), tracker.isVisible());
+        assertFalse(overlay.isCursorShown());
+        overlay.updateCursorPosition(55.25f, 90.5f);
+
+        tracker.expire(tracker.getHiddenUntil());
+        overlay.setCursorPresentation(tracker.getShape(), tracker.isVisible());
+        assertTrue(overlay.isCursorShown());
+        assertEquals(SoftCursorShape.ARROW, overlay.getShape());
+        assertEquals(55.25f, overlay.getCursorTranslationX() + overlay.getHotspotX(), 0.001f);
+        assertEquals(90.5f, overlay.getCursorTranslationY() + overlay.getHotspotY(), 0.001f);
+    }
+
+    @Test
     public void settingsOfferBothStylesAndPersistTheSelection() {
         ContextThemeWrapper context = new ContextThemeWrapper(activity, R.style.AppTheme);
         PreferenceManager manager = new PreferenceManager(context);
