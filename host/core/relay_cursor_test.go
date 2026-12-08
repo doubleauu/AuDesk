@@ -317,6 +317,14 @@ func TestRelayCursorHostLifecyclePureRelayAndSharedHub(t *testing.T) {
 }
 
 func TestRelayCursorMidStreamToggleDiscoveredWithoutNewHookEvent(t *testing.T) {
+	testRelayDiscovery(t, false)
+}
+
+func TestRelayCursorHookBeforeMediaPorts(t *testing.T) {
+	testRelayDiscovery(t, true)
+}
+
+func testRelayDiscovery(t *testing.T, earlyHook bool) {
 	hostID := "0123456789abcdef"
 	token := "host_secret_token_0123456789"
 	clientFP := strings.Repeat("cd", 32)
@@ -326,7 +334,8 @@ func TestRelayCursorMidStreamToggleDiscoveredWithoutNewHookEvent(t *testing.T) {
 	var mu sync.Mutex
 	var demand *protocol.RelayCursorDemand
 	var streamActive atomic.Bool
-	streamActive.Store(true) // Stream is ALREADY running (no new start edge!)
+	streamActive.Store(!earlyHook)
+	var statusCalls atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -335,6 +344,7 @@ func TestRelayCursorMidStreamToggleDiscoveredWithoutNewHookEvent(t *testing.T) {
 		case r.Method == http.MethodPut && r.URL.Path == "/api/v2/hosts/"+hostID+"/lan":
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/hosts/"+hostID+"/status":
+			statusCalls.Add(1)
 			mu.Lock()
 			d := demand
 			mu.Unlock()
@@ -401,7 +411,16 @@ func TestRelayCursorMidStreamToggleDiscoveredWithoutNewHookEvent(t *testing.T) {
 		t.Fatal("CursorHub should remain idle while user has soft cursor OFF")
 	}
 
-	// User toggles soft cursor ON mid-stream (NO new hook event, NO stream start edge!).
+	if earlyHook {
+		before := statusCalls.Load()
+		agent.NotifyStreamActivity()
+		time.Sleep(700 * time.Millisecond)
+		if statusCalls.Load() != before {
+			t.Fatal("inactive local recheck triggered HTTP status discovery")
+		}
+		streamActive.Store(true)
+	}
+	// No further hook after media ports become available.
 	mu.Lock()
 	demand = &protocol.RelayCursorDemand{
 		ServerEpoch: serverEpoch,

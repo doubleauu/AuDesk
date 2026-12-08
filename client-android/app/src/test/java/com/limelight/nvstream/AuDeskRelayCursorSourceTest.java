@@ -50,6 +50,14 @@ import static org.robolectric.Shadows.shadowOf;
 @Config(sdk = 33)
 @ConscryptMode(ConscryptMode.Mode.OFF)
 public class AuDeskRelayCursorSourceTest {
+    @Test
+    public void onlyCursorReportsUseShortFailureBackoff() {
+        assertEquals(15, AuDeskStreamReporter.retrySeconds(null, 1));
+        assertEquals(2, AuDeskStreamReporter.retrySeconds("cursor", 1));
+        assertEquals(5, AuDeskStreamReporter.retrySeconds("cursor", 2));
+        assertEquals(15, AuDeskStreamReporter.retrySeconds("cursor", 3));
+    }
+
     private LimelightCryptoProvider crypto;
 
     @Before

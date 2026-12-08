@@ -326,8 +326,9 @@ public class ServerHelper {
                 Intent intent = createStartIntent(parent, app, target, uniqueId, withVDisplay,
                         address, httpsPort, offset, route == null ? 0 : address.port - offset,
                         route == null ? null : route.step);
-                if (route != null && route.bridge != null) {
-                    intent.putExtra(Game.EXTRA_AUDESK_P2P_TICKET, route.bridge.park());
+                String p2pTicket = route != null && route.bridge != null ? route.bridge.park() : null;
+                if (p2pTicket != null) {
+                    attachGameTicket(intent, Game.EXTRA_AUDESK_P2P_TICKET, p2pTicket);
                 }
                 PreferenceConfiguration launchPrefs = PreferenceConfiguration.readPreferences(parent);
                 String lanTicket = attachLanTicketIfEnabled(
@@ -337,6 +338,7 @@ public class ServerHelper {
                 try {
                     parent.startActivity(intent);
                 } catch (RuntimeException failure) {
+                    ApolloP2P.take(p2pTicket);
                     if (route != null && route.bridge != null) route.bridge.close();
                     if (lanTicket != null) com.limelight.nvstream.AuDeskLanCursorHandoff.take(lanTicket);
                     throw failure;
@@ -358,15 +360,17 @@ public class ServerHelper {
         if (startIntent == null || handoff == null || !experimentalVirtualCursor) {
             return null;
         }
-        Intent inner = startIntent.getParcelableExtra(ExternalDisplayControlActivity.EXTRA_LAUNCH_INTENT);
         String ticket = handoff.park();
-        if (inner != null) {
-            inner.putExtra(Game.EXTRA_AUDESK_LAN_TICKET, ticket);
-            startIntent.putExtra(ExternalDisplayControlActivity.EXTRA_LAUNCH_INTENT, inner);
-        } else {
-            startIntent.putExtra(Game.EXTRA_AUDESK_LAN_TICKET, ticket);
-        }
+        attachGameTicket(startIntent, Game.EXTRA_AUDESK_LAN_TICKET, ticket);
         return ticket;
+    }
+
+    public static void attachGameTicket(Intent startIntent, String key, String ticket) {
+        Intent inner = startIntent.getParcelableExtra(ExternalDisplayControlActivity.EXTRA_LAUNCH_INTENT);
+        (inner != null ? inner : startIntent).putExtra(key, ticket);
+        if (inner != null) {
+            startIntent.putExtra(ExternalDisplayControlActivity.EXTRA_LAUNCH_INTENT, inner);
+        }
     }
 
     @MainThread

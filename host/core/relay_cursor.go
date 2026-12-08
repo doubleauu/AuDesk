@@ -40,6 +40,9 @@ func (a *Agent) relayCursorEnabled() bool {
 	return a.opts.CursorSource != nil && a.opts.RelaySessionVerifier != nil
 }
 
+// Media sockets can appear after the start hook. Probe locally at 0.5, 1.5 and 3s.
+var streamProbeDelays = [...]time.Duration{defaultLocalStreamProbeCacheTTL, time.Second, 1500 * time.Millisecond}
+
 // probeLocalStreamActive coalesces redundant host-local stream-activity probes
 // (wgLoop, LAN 1s sweep, LAN 2s renew) within a short window while staying
 // immediately invalidated whenever NotifyStreamActivity() reports a hook edge.

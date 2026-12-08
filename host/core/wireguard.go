@@ -71,6 +71,8 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 	wakeFired := false
 	var wakeTimer *time.Timer
 	var wakeC <-chan time.Time
+	var probeC <-chan time.Time
+	probeIndex := 0
 	defer func() {
 		if wakeTimer != nil {
 			wakeTimer.Stop()
@@ -150,6 +152,9 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 		localStreamActive := false
 		if a.opts.ProbeLocalStreamActive != nil {
 			localStreamActive = a.probeLocalStreamActive()
+			if localStreamActive {
+				probeC = nil
+			}
 			if localStreamActive && !prevStreamActive {
 				armStreamWake()
 			}
@@ -261,18 +266,37 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 		if pendingDemand != nil {
 			a.notifyRelayCursorDemand(*pendingDemand)
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case now = <-ticker.C:
-			tunnelSyncDue = true
-		case <-a.statusWake:
-			now = time.Now()
-			armStreamWake()
-		case <-wakeC:
-			now = time.Now()
-			wakeC = nil
-			wakeFired = true
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now = <-ticker.C:
+				tunnelSyncDue = true
+			case <-a.statusWake:
+				now = time.Now()
+				if a.relayCursorEnabled() && a.opts.ProbeLocalStreamActive != nil && !a.probeLocalStreamActive() {
+					probeIndex = 0
+					probeC = time.After(streamProbeDelays[0])
+				} else {
+					armStreamWake()
+				}
+			case <-probeC:
+				probeC = nil
+				if !a.probeLocalStreamActive() {
+					probeIndex++
+					if probeIndex < len(streamProbeDelays) {
+						probeC = time.After(streamProbeDelays[probeIndex])
+					}
+					// Stay in the local wait loop without syncing the tunnel or calling /status.
+					continue
+				}
+				now = time.Now()
+			case <-wakeC:
+				now = time.Now()
+				wakeC = nil
+				wakeFired = true
+			}
+			break
 		}
 	}
 }

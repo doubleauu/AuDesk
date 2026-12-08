@@ -607,7 +607,7 @@ public final class ApolloRouteSelector {
         return ("apollo-route-v1\n" + timestamp + "\n" + nonce).getBytes(StandardCharsets.UTF_8);
     }
 
-    static boolean isPrivateIpv4(String value) {
+    public static boolean isPrivateIpv4(String value) {
         if (value == null) return false;
         String[] parts = value.split("\\.", -1);
         if (parts.length != 4) return false;

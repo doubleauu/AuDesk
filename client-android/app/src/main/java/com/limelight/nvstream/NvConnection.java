@@ -500,9 +500,24 @@ public class NvConnection {
         }
     }
     
+    // Touch contexts (including delayed trackpad moves) share this connection.
+    private volatile boolean virtualCursorOutOfSync;
+
+    public boolean needsVirtualCursorAnchor() {
+        return virtualCursorOutOfSync;
+    }
+
+    public void sendVirtualCursorPosition(short x, short y, short width, short height) {
+        virtualCursorOutOfSync = false;
+        if (!isMonkey) {
+            MoonBridge.sendMousePosition(x, y, width, height);
+        }
+    }
+
     public void sendMouseMove(final short deltaX, final short deltaY)
     {
         if (!isMonkey) {
+            virtualCursorOutOfSync = true;
             MoonBridge.sendMouseMove(deltaX, deltaY);
         }
     }
@@ -510,6 +525,7 @@ public class NvConnection {
     public void sendMousePosition(short x, short y, short referenceWidth, short referenceHeight)
     {
         if (!isMonkey) {
+            virtualCursorOutOfSync = true;
             MoonBridge.sendMousePosition(x, y, referenceWidth, referenceHeight);
         }
     }
@@ -517,6 +533,7 @@ public class NvConnection {
     public void sendMouseMoveAsMousePosition(short deltaX, short deltaY, short referenceWidth, short referenceHeight)
     {
         if (!isMonkey) {
+            virtualCursorOutOfSync = true;
             MoonBridge.sendMouseMoveAsMousePosition(deltaX, deltaY, referenceWidth, referenceHeight);
         }
     }
@@ -580,6 +597,7 @@ public class NvConnection {
     public int sendTouchEvent(byte eventType, int pointerId, float x, float y, float pressureOrDistance,
                               float contactAreaMajor, float contactAreaMinor, short rotation) {
         if (!isMonkey) {
+            virtualCursorOutOfSync = true;
             return MoonBridge.sendTouchEvent(eventType, pointerId, x, y, pressureOrDistance,
                     contactAreaMajor, contactAreaMinor, rotation);
         }
@@ -592,6 +610,7 @@ public class NvConnection {
                             float pressureOrDistance, float contactAreaMajor, float contactAreaMinor,
                             short rotation, byte tilt) {
         if (!isMonkey) {
+            virtualCursorOutOfSync = true;
             return MoonBridge.sendPenEvent(eventType, toolType, penButtons, x, y, pressureOrDistance,
                     contactAreaMajor, contactAreaMinor, rotation, tilt);
         }

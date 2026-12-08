@@ -866,6 +866,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                     @Override
                     public void scroll(short horizontal, short vertical) {
                         if (conn == null || !connected) return;
+                        ensureVirtualCursorAnchor();
                         if (horizontal != 0) conn.sendMouseHighResHScroll(horizontal);
                         if (vertical != 0) conn.sendMouseHighResScroll(vertical);
                     }
@@ -2889,6 +2890,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     private void sendTrackedMouseButton(int button, boolean down) {
         if (conn == null || !connected) return;
+        ensureVirtualCursorAnchor();
         TouchpadDiagnostics.record("remoteButton=" + button + " down=" + down);
         if (down) conn.sendMouseButtonDown((byte)button);
         else conn.sendMouseButtonUp((byte)button);
@@ -4460,7 +4462,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                     localCursorOverlay.snapToPosition(snap.overlayX, snap.overlayY);
                 }
                 if ((newlyActivated || sendRemoteAnchor || reanchored) && conn != null && connected) {
-                    conn.sendMousePosition(snap.remoteX, snap.remoteY, snap.referenceWidth, snap.referenceHeight);
+                    conn.sendVirtualCursorPosition(snap.remoteX, snap.remoteY, snap.referenceWidth, snap.referenceHeight);
                 }
                 if (newlyActivated && TouchpadDiagnostics.isEnabled()) {
                     TouchpadDiagnostics.record("virtualCursor active=true reason=" + reason +
@@ -4500,8 +4502,10 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         if (p2pBridge != null) {
             return true;
         }
-        if (activeStreamRouteStep == ApolloRouteSelector.RouteStep.DIRECT && lanCursorHandoff != null) {
-            return true;
+        if (activeStreamRouteStep == ApolloRouteSelector.RouteStep.DIRECT) {
+            return lanCursorSource != null || lanCursorHandoff != null ||
+                    (virtualCursorActive && ApolloRouteSelector.isPrivateIpv4(host) &&
+                            ApolloRouteStore.findByCert(serverCert) != null);
         }
         return AuDeskRelayCursorSource.isEligibleRoute(activeStreamRouteStep) &&
                 ApolloRouteStore.findByCert(serverCert) != null;
@@ -4512,9 +4516,9 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             return p2pBridge.asCursorSource();
         }
         if (activeStreamRouteStep == ApolloRouteSelector.RouteStep.DIRECT) {
-            if (lanCursorSource == null && lanCursorHandoff != null) {
+            if (lanCursorSource == null) {
                 lanCursorSource = AuDeskLanCursorSource.create(
-                        lanCursorHandoff,
+                        lanCursorHandoff, host,
                         ApolloRouteStore.findByCert(serverCert),
                         PlatformBinding.getCryptoProvider(Game.this));
             }
@@ -4557,9 +4561,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         boolean wasEligible = remoteCursorEligible;
         remoteCursorEligible = canPresentRemoteCursor();
         if (!remoteCursorEligible) {
-            if (p2pBridge != null && activeRemoteCursorSource != null &&
-                    activeRemoteCursorSource != relayCursorSource &&
-                    activeRemoteCursorSource != lanCursorSource && shouldKeepP2PCursorAttached()) {
+            if (activeRemoteCursorSource instanceof ApolloP2P.CursorSource && shouldKeepP2PCursorAttached()) {
                 // Keep the single-slot P2P QUIC cursor stream open across transient menu/focus
                 // transitions so rapid toggling never races host slot release; only drop pending state.
                 if (wasEligible) {
@@ -4573,11 +4575,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 remoteCursor.reset();
             }
         } else if (!wasEligible || activeRemoteCursorSource == null) {
-            if (p2pBridge != null && activeRemoteCursorSource != null &&
-                    activeRemoteCursorSource != relayCursorSource &&
-                    activeRemoteCursorSource != lanCursorSource && shouldKeepP2PCursorAttached()) {
-                // Re-entering presentable state on an already-attached P2P stream.
-                activeRemoteCursorSource.discardPending();
+            if (activeRemoteCursorSource instanceof ApolloP2P.CursorSource && shouldKeepP2PCursorAttached()) {
+                ((ApolloP2P.CursorSource) activeRemoteCursorSource).resume();
             } else {
                 RemoteCursorSource source = resolveRemoteCursorSource();
                 if (source != null) {
@@ -4674,13 +4673,23 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         }
     }
 
+    private void ensureVirtualCursorAnchor() {
+        if (!virtualCursorActive || !conn.needsVirtualCursorAnchor()) return;
+        CursorGeometrySnapshot geometry = getVirtualCursorGeometryForInput();
+        if (geometry == null) return;
+        VirtualCursorEngine.CursorUpdate snap = virtualCursorEngine.currentSnapshot(geometry);
+        if (snap != null) {
+            conn.sendVirtualCursorPosition(snap.remoteX, snap.remoteY, snap.referenceWidth, snap.referenceHeight);
+        }
+    }
+
     private void publishVirtualCursorUpdate(VirtualCursorEngine.CursorUpdate update) {
         if (update.moved) {
             if (localCursorOverlay != null) {
                 localCursorOverlay.updateCursorPosition(update.overlayX, update.overlayY);
             }
             if (conn != null && connected) {
-                conn.sendMousePosition(update.remoteX, update.remoteY, update.referenceWidth, update.referenceHeight);
+                conn.sendVirtualCursorPosition(update.remoteX, update.remoteY, update.referenceWidth, update.referenceHeight);
             }
         }
     }
@@ -4703,6 +4712,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         publishVirtualCursorUpdate(update);
 
         if (action == MotionEvent.ACTION_SCROLL && conn != null && connected) {
+            ensureVirtualCursorAnchor();
             conn.sendMouseHighResScroll((short) (event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120));
             conn.sendMouseHighResHScroll((short) (event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120));
         }

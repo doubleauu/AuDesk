@@ -37,6 +37,7 @@ public final class AuDeskStreamReporter implements AutoCloseable {
     private final ScheduledExecutorService worker;
     private final Object scheduleLock = new Object();
     private ScheduledFuture<?> nextReport;
+    private int cursorFailures;
     private boolean inFlight;
     private boolean immediateRefreshPending;
     private volatile String cursorStreamId;
@@ -115,6 +116,7 @@ public final class AuDeskStreamReporter implements AutoCloseable {
             if (closed) {
                 return;
             }
+            cursorFailures = 0;
             if (inFlight) {
                 // Coalesce into a single follow-up report when the in-flight request finishes.
                 immediateRefreshPending = true;
@@ -122,6 +124,11 @@ public final class AuDeskStreamReporter implements AutoCloseable {
             }
             scheduleNextLocked(0L, TimeUnit.MILLISECONDS);
         }
+    }
+
+    static int retrySeconds(String cursorStreamId, int failures) {
+        if (cursorStreamId == null || failures >= 3) return RETRY_INTERVAL_SECONDS;
+        return failures == 1 ? 2 : 5;
     }
 
     private void report() {
@@ -133,7 +140,7 @@ public final class AuDeskStreamReporter implements AutoCloseable {
             nextReport = null;
             immediateRefreshPending = false;
         }
-        int delaySeconds = RETRY_INTERVAL_SECONDS;
+        boolean success = false;
         try {
             JSONObject body = new JSONObject().put("route", route);
             if (renderer != null) {
@@ -159,9 +166,7 @@ public final class AuDeskStreamReporter implements AutoCloseable {
                 return;
             }
             try (Response response = call.execute()) {
-                if (response.isSuccessful()) {
-                    delaySeconds = REPORT_INTERVAL_SECONDS;
-                }
+                success = response.isSuccessful();
             }
         } catch (Exception ignored) {
             // Signaling failure does not affect the stream or its route.
@@ -169,12 +174,15 @@ public final class AuDeskStreamReporter implements AutoCloseable {
             pending = null;
             synchronized (scheduleLock) {
                 inFlight = false;
+                cursorFailures = success || immediateRefreshPending || cursorStreamId == null
+                        ? 0 : cursorFailures + 1;
                 if (!closed) {
                     if (immediateRefreshPending) {
                         immediateRefreshPending = false;
                         scheduleNextLocked(0L, TimeUnit.MILLISECONDS);
                     } else {
-                        scheduleNextLocked(delaySeconds, TimeUnit.SECONDS);
+                        scheduleNextLocked(success ? REPORT_INTERVAL_SECONDS :
+                                retrySeconds(cursorStreamId, cursorFailures), TimeUnit.SECONDS);
                     }
                 }
             }

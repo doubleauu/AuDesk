@@ -38,6 +38,14 @@ import static org.robolectric.Shadows.shadowOf;
 @ConscryptMode(ConscryptMode.Mode.OFF)
 public class AuDeskLanCursorSourceTest {
 
+    private final AuDeskLanCursorSource.Clock realClock = new AuDeskLanCursorSource.Clock() {
+        @Override public long uptimeMillis() { return System.nanoTime() / 1_000_000L; }
+        @Override public long elapsedRealtime() { return System.nanoTime() / 1_000_000L; }
+        @Override public void sleep(long millis) throws InterruptedException {
+            if (millis > 0) Thread.sleep(millis);
+        }
+    };
+
     @Test
     public void matchesGoProtocolGoldenVectorsByteForByte() throws Exception {
         byte[] probeKey = new byte[32];
@@ -101,7 +109,28 @@ public class AuDeskLanCursorSourceTest {
     }
 
     @Test
+    public void zeroWriteRetriesSameControlPacketOnlyOnce() throws Exception {
+        java.nio.channels.WritableByteChannel channel = org.mockito.Mockito.mock(java.nio.channels.WritableByteChannel.class);
+        ByteBuffer packet = ByteBuffer.allocate(AuDeskLanCursorProtocol.CONTROL_SIZE);
+        org.mockito.Mockito.when(channel.write(packet)).thenReturn(0);
+        AuDeskLanCursorSource.writeControl(channel, packet);
+        org.mockito.Mockito.verify(channel, org.mockito.Mockito.times(2)).write(packet);
+    }
+
+    @Test
     public void loopbackUdpHandshakeSnapshotRenewAndStop() throws Exception {
+        exerciseLease(false);
+    }
+
+    @Test
+    public void missingTicketAndLostConfirmsRecoverOnSameLease() throws Exception {
+        exerciseLease(true);
+    }
+
+    private void exerciseLease(boolean missingTicket) throws Exception {
+        AtomicInteger refreshes = new AtomicInteger();
+        AtomicInteger confirms = new AtomicInteger();
+        AtomicReference<byte[]> firstConfirm = new AtomicReference<>();
         byte[] probeKey = new byte[32];
         for (int i = 0; i < 32; i++) probeKey[i] = (byte) (i + 3);
         AuDeskLanCursorProtocol.Keys keys = AuDeskLanCursorProtocol.deriveKeys(probeKey);
@@ -127,6 +156,10 @@ public class AuDeskLanCursorSourceTest {
                             byte[] ch = buildChallenge(keys, nonce, leaseId);
                             hostSock.send(new DatagramPacket(ch, ch.length, pkt.getAddress(), pkt.getPort()));
                         } else if ("LCK1".equals(magic)) {
+                            byte[] confirm = Arrays.copyOf(buf, pkt.getLength());
+                            firstConfirm.compareAndSet(null, confirm);
+                            if (!Arrays.equals(firstConfirm.get(), confirm)) break;
+                            if (missingTicket && confirms.incrementAndGet() < 4) continue;
                             byte[] s1 = AuDeskLanCursorProtocol.encodeSnapshotForTest(keys, leaseId, 1L, 1L, true, 32513);
                             hostSock.send(new DatagramPacket(s1, s1.length, pkt.getAddress(), pkt.getPort()));
                             byte[] s2 = AuDeskLanCursorProtocol.encodeSnapshotForTest(keys, leaseId, 1L, 2L, true, 32649);
@@ -150,17 +183,13 @@ public class AuDeskLanCursorSourceTest {
             hostThread.setDaemon(true);
             hostThread.start();
 
-            AuDeskLanCursorSource.Clock realClock = new AuDeskLanCursorSource.Clock() {
-                @Override public long uptimeMillis() { return System.nanoTime() / 1_000_000L; }
-                @Override public long elapsedRealtime() { return System.nanoTime() / 1_000_000L; }
-                @Override public void sleep(long millis) throws InterruptedException {
-                    if (millis > 0) Thread.sleep(millis);
-                }
-            };
             AuDeskLanCursorHandoff handoff = new AuDeskLanCursorHandoff(
-                    "127.0.0.1", hostSock.getLocalPort(), probeKey, realClock.elapsedRealtime() + 60_000L);
+                    "127.0.0.1", hostSock.getLocalPort(), probeKey, 0L);
             AuDeskLanCursorSource source = AuDeskLanCursorSource.createForTest(
-                    handoff, null, realClock, 250, 120L, 4000L, 10_000L, 5000L);
+                    missingTicket ? null : handoff, (ip, cancel) -> {
+                        refreshes.incrementAndGet();
+                        return handoff;
+                    }, realClock, 250, 120L, 4000L, 10_000L, 5000L);
 
             RemoteCursorStateTracker tracker = new RemoteCursorStateTracker();
             source.attach(new Handler(Looper.getMainLooper()), new RemoteCursorSource.Listener() {
@@ -185,6 +214,8 @@ public class AuDeskLanCursorSourceTest {
                 shadowOf(Looper.getMainLooper()).idle();
                 Thread.sleep(15);
             }
+            assertEquals(missingTicket ? 1 : 0, refreshes.get());
+            if (missingTicket) assertEquals(4, confirms.get());
             assertEquals("HAND cursor must be delivered over UDP", 0, gotHand.getCount());
             assertEquals(SoftCursorShape.HAND, tracker.getShape());
             assertEquals("RENEW must be sent periodically", 0, gotRenew.getCount());
@@ -235,7 +266,7 @@ public class AuDeskLanCursorSourceTest {
             hostThread.setDaemon(true);
             hostThread.start();
 
-            // Initial handoff has ALREADY expired key -> triggers refresh to newKey!
+            // Failed UDP handshakes trigger refresh even when the directory entry expired.
             AuDeskLanCursorHandoff expiredHandoff = new AuDeskLanCursorHandoff(
                     "127.0.0.1", hostSock.getLocalPort(), oldKey, 0L);
             AuDeskLanCursorSource.KeyRefresher refresher = (ip, cancel) -> {
@@ -243,7 +274,7 @@ public class AuDeskLanCursorSourceTest {
                 return new AuDeskLanCursorHandoff(ip, hostSock.getLocalPort(), newKey, 9_999_999L);
             };
             AuDeskLanCursorSource source = AuDeskLanCursorSource.createForTest(
-                    expiredHandoff, refresher, null, 150, 2000L, 4000L, 10_000L, 5000L);
+                    expiredHandoff, refresher, realClock, 150, 2000L, 4000L, 10_000L, 5000L);
 
             AtomicReference<SoftCursorShape> seen = new AtomicReference<>(SoftCursorShape.ARROW);
             source.attach(new Handler(Looper.getMainLooper()), new RemoteCursorSource.Listener() {
@@ -337,13 +368,6 @@ public class AuDeskLanCursorSourceTest {
             hostThread.setDaemon(true);
             hostThread.start();
 
-            AuDeskLanCursorSource.Clock realClock = new AuDeskLanCursorSource.Clock() {
-                @Override public long uptimeMillis() { return System.nanoTime() / 1_000_000L; }
-                @Override public long elapsedRealtime() { return System.nanoTime() / 1_000_000L; }
-                @Override public void sleep(long millis) throws InterruptedException {
-                    if (millis > 0) Thread.sleep(millis);
-                }
-            };
             AuDeskLanCursorHandoff handoff = new AuDeskLanCursorHandoff(
                     "127.0.0.1", hostSock.getLocalPort(), probeKey, realClock.elapsedRealtime() + 60_000L);
             AuDeskLanCursorSource source = AuDeskLanCursorSource.createForTest(
@@ -448,13 +472,53 @@ public class AuDeskLanCursorSourceTest {
     }
 
     @Test
-    public void detachCancelsInFlightKeyRefreshViaCancelHandle() throws Exception {
+    public void establishedSilenceBypassesCooldownAndSameKeyRenewsDirectoryEntry() throws Exception {
         byte[] key = new byte[32];
-        Arrays.fill(key, (byte) 0x66);
+        byte[] lease = {1, 2, 3, 4, 5, 6, 7, 8};
+        AuDeskLanCursorProtocol.Keys keys = AuDeskLanCursorProtocol.deriveKeys(key);
+        AtomicInteger queries = new AtomicInteger();
+        try (DatagramSocket host = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"))) {
+            host.setSoTimeout(2000);
+            AuDeskLanCursorHandoff renewed = new AuDeskLanCursorHandoff(
+                    "127.0.0.1", host.getLocalPort(), key, realClock.elapsedRealtime() + 60_000L);
+            AuDeskLanCursorSource source = AuDeskLanCursorSource.createForTest(null,
+                    (ip, cancel) -> queries.incrementAndGet() == 1
+                            ? new AuDeskLanCursorHandoff(ip, host.getLocalPort(), key, 0L) : renewed,
+                    realClock, 100, 2000L, 180L, 5000L, 15000L);
+            Handler handler = new Handler(Looper.getMainLooper());
+            RemoteCursorSource.Listener listener = org.mockito.Mockito.mock(RemoteCursorSource.Listener.class);
+            try {
+                source.attach(handler, listener);
+                byte[] buf = new byte[128];
+                DatagramPacket packet = new DatagramPacket(buf, buf.length);
+                host.receive(packet);
+                byte[] challenge = buildChallenge(keys, Arrays.copyOfRange(buf, 13, 29), lease);
+                host.send(new DatagramPacket(challenge, challenge.length, packet.getSocketAddress()));
+                host.receive(packet);
+                assertEquals("LCK1", new String(buf, 0, 4));
+                byte[] snapshot = AuDeskLanCursorProtocol.encodeSnapshotForTest(keys, lease, 1, 1, true, 32513);
+                host.send(new DatagramPacket(snapshot, snapshot.length, packet.getSocketAddress()));
+                // After STOP and backoff, the next SUB means the refresh has been applied.
+                do {
+                    host.receive(packet);
+                } while (!"LCS1".equals(new String(buf, 0, 4)));
+                assertSame(renewed, org.robolectric.util.ReflectionHelpers.getField(source, "latestHandoff"));
+                source.detach();
+                source.attach(handler, listener);
+                // Two failed handshakes on reattach must respect the existing cooldown.
+                for (int i = 0; i < 5; i++) host.receive(packet);
+                assertEquals(2, queries.get());
+            } finally {
+                source.detach();
+            }
+        }
+    }
+
+    @Test
+    public void detachCancelsInFlightKeyRefreshViaCancelHandle() throws Exception {
         CountDownLatch enteredRefresh = new CountDownLatch(1);
         CountDownLatch cancelObserved = new CountDownLatch(1);
 
-        AuDeskLanCursorHandoff expiredHandoff = new AuDeskLanCursorHandoff("127.0.0.1", 49017, key, 0L);
         AuDeskLanCursorSource.KeyRefresher blockingRefresher = (ip, cancel) -> {
             cancel.registerHook(cancelObserved::countDown);
             enteredRefresh.countDown();
@@ -465,7 +529,7 @@ public class AuDeskLanCursorSourceTest {
             return null;
         };
         AuDeskLanCursorSource source = AuDeskLanCursorSource.createForTest(
-                expiredHandoff, blockingRefresher, null, 100, 2000L, 4000L, 10_000L, 5000L);
+                null, blockingRefresher, null, 100, 2000L, 4000L, 10_000L, 5000L);
         source.attach(new Handler(Looper.getMainLooper()), new RemoteCursorSource.Listener() {
             @Override public void onSnapshot(long g, long s, boolean v, int id, long r, String e, boolean a, boolean rs) {}
             @Override public void onUnavailable() {}
@@ -498,11 +562,14 @@ public class AuDeskLanCursorSourceTest {
         Intent innerGameIntent = new Intent();
         Intent outerWrapper = new Intent();
         outerWrapper.putExtra(ExternalDisplayControlActivity.EXTRA_LAUNCH_INTENT, innerGameIntent);
+        ServerHelper.attachGameTicket(outerWrapper, Game.EXTRA_AUDESK_P2P_TICKET, "bridge");
+        assertFalse(outerWrapper.hasExtra(Game.EXTRA_AUDESK_P2P_TICKET));
         String wrappedTicket = ServerHelper.attachLanTicketIfEnabled(outerWrapper, handoff, true);
         assertNotNull(wrappedTicket);
         assertNull("outer wrapper should not hold LAN ticket", outerWrapper.getStringExtra(Game.EXTRA_AUDESK_LAN_TICKET));
         Intent forwarded = outerWrapper.getParcelableExtra(ExternalDisplayControlActivity.EXTRA_LAUNCH_INTENT);
         assertNotNull(forwarded);
+        assertEquals("bridge", forwarded.getStringExtra(Game.EXTRA_AUDESK_P2P_TICKET));
         assertEquals("inner Game intent must receive LAN ticket",
                 wrappedTicket, forwarded.getStringExtra(Game.EXTRA_AUDESK_LAN_TICKET));
         assertSame(handoff, AuDeskLanCursorHandoff.take(wrappedTicket));

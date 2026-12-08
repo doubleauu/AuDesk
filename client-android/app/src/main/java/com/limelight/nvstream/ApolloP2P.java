@@ -91,8 +91,8 @@ public final class ApolloP2P implements AutoCloseable {
     }
 
     public interface CursorListener {
-        void onSnapshot(long generation, long seq, boolean visible, int shapeId, long receivedAt);
-        void onUnavailable();
+        void onSnapshot(long generation, long seq, boolean visible, int shapeId, long receivedAt, String epoch, boolean resync);
+        void onUnavailable(boolean receivedSnapshot);
     }
 
     static final class CursorDispatch {
@@ -115,7 +115,10 @@ public final class ApolloP2P implements AutoCloseable {
         private final Handler handler;
         private final Runnable drain = this::deliver;
         private CursorListener listener;
+        private final String sourceEpoch = UUID.randomUUID().toString();
+        private Snapshot latest;
         private Snapshot pending;
+        private boolean resync;
         private boolean posted;
         private boolean unavailable;
 
@@ -147,9 +150,9 @@ public final class ApolloP2P implements AutoCloseable {
 
         private synchronized void offer(long generation, long seq, boolean visible, int shape) {
             if (listener == null || unavailable || generation <= 0 || seq <= 0) return;
-            if (pending == null || generation > pending.generation ||
-                    (generation == pending.generation && seq > pending.seq)) {
-                pending = new Snapshot(generation, seq, visible, shape, SystemClock.uptimeMillis());
+            if (latest == null || generation > latest.generation ||
+                    (generation == latest.generation && seq > latest.seq)) {
+                pending = latest = new Snapshot(generation, seq, visible, shape, SystemClock.uptimeMillis());
                 schedule();
             }
         }
@@ -162,6 +165,14 @@ public final class ApolloP2P implements AutoCloseable {
 
         synchronized void discardPending() {
             pending = null;
+            resync = false;
+        }
+
+        synchronized void replay() {
+            if (listener == null || unavailable || latest == null) return;
+            pending = latest;
+            resync = true;
+            schedule();
         }
 
         synchronized void detach() {
@@ -178,21 +189,24 @@ public final class ApolloP2P implements AutoCloseable {
         private void deliver() {
             CursorListener receiver;
             Snapshot snapshot;
-            boolean ended;
+            boolean ended, replay, receivedSnapshot;
             synchronized (this) {
                 receiver = listener;
                 snapshot = pending;
                 ended = unavailable;
+                receivedSnapshot = latest != null;
+                replay = resync;
+                resync = false;
                 pending = null;
                 posted = false;
                 if (ended) listener = null;
             }
             if (receiver == null) return;
             if (ended) {
-                receiver.onUnavailable();
+                receiver.onUnavailable(receivedSnapshot);
             } else if (snapshot != null) {
                 receiver.onSnapshot(snapshot.generation, snapshot.seq, snapshot.visible, snapshot.shape,
-                        snapshot.receivedAt);
+                        snapshot.receivedAt, sourceEpoch, replay);
             }
         }
     }
@@ -205,7 +219,7 @@ public final class ApolloP2P implements AutoCloseable {
             invoke(setter, client, dispatch.nativeListener(setter.getParameterTypes()[0]));
             cursorDispatch = dispatch;
         } catch (Exception | LinkageError ignored) {
-            dispatch.detach();
+            dispatch.end();
         }
     }
 
@@ -224,33 +238,95 @@ public final class ApolloP2P implements AutoCloseable {
         }
     }
 
-    public RemoteCursorSource asCursorSource() {
-        return new RemoteCursorSource() {
-            @Override
-            public void attach(Handler handler, Listener listener) {
-                setCursorListener(handler, new CursorListener() {
-                    @Override
-                    public void onSnapshot(long generation, long seq, boolean visible, int shapeId, long receivedAt) {
-                        listener.onSnapshot(generation, seq, visible, shapeId, receivedAt, null, true, false);
-                    }
+    boolean isClosed() {
+        return closed.get();
+    }
 
-                    @Override
-                    public void onUnavailable() {
-                        listener.onUnavailable();
-                    }
-                });
-            }
+    private synchronized void replayCursorSnapshot() {
+        if (cursorDispatch != null) cursorDispatch.replay();
+    }
 
-            @Override
-            public void discardPending() {
-                discardPendingCursorSnapshots();
-            }
+    public CursorSource asCursorSource() {
+        return new CursorSource(this);
+    }
 
-            @Override
-            public void detach() {
-                detachCursorListener();
-            }
+    // All subscription transitions run on the Game UI handler.
+    public static final class CursorSource implements RemoteCursorSource, CursorListener {
+        private final ApolloP2P bridge;
+        private int retries;
+        private final Runnable retry = () -> {
+            recovering = false;
+            retries++;
+            subscribe();
         };
+        private Handler handler;
+        private Listener listener;
+        private boolean paused;
+        private boolean recovering;
+
+        CursorSource(ApolloP2P bridge) {
+            this.bridge = bridge;
+        }
+
+        @Override
+        public void attach(Handler handler, Listener listener) {
+            this.handler = handler;
+            this.listener = listener;
+            paused = false;
+            subscribe();
+        }
+
+        private void subscribe() {
+            if (!paused && listener != null && !bridge.isClosed()) {
+                bridge.setCursorListener(handler, this);
+            }
+        }
+
+        @Override
+        public void onSnapshot(long generation, long seq, boolean visible, int shapeId,
+                               long receivedAt, String epoch, boolean resync) {
+            recovering = false;
+            retries = 0;
+            if (!paused && listener != null) {
+                listener.onSnapshot(generation, seq, visible, shapeId, receivedAt, epoch, true, resync);
+            }
+        }
+
+        @Override
+        public void onUnavailable(boolean receivedSnapshot) {
+            if (listener == null) return;
+            bridge.detachCursorListener();
+            listener.onUnavailable();
+            if (receivedSnapshot) retries = 0;
+            recovering = receivedSnapshot || retries > 0;
+            scheduleRecovery();
+        }
+
+        private void scheduleRecovery() {
+            if (recovering && !paused && !bridge.isClosed() && retries < 3) {
+                handler.postDelayed(retry, 1000L << retries);
+            }
+        }
+
+        @Override
+        public void discardPending() {
+            paused = true;
+            if (handler != null) handler.removeCallbacks(retry);
+            bridge.discardPendingCursorSnapshots();
+        }
+
+        public void resume() {
+            paused = false;
+            bridge.replayCursorSnapshot();
+            scheduleRecovery();
+        }
+
+        @Override
+        public void detach() {
+            listener = null;
+            if (handler != null) handler.removeCallbacks(retry);
+            bridge.detachCursorListener();
+        }
     }
 
     @FunctionalInterface

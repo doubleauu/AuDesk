@@ -14,9 +14,11 @@ import java.nio.ByteBuffer;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
+import java.nio.channels.WritableByteChannel;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * Direct LAN UDP cursor source over existing port 49017 (zero new ports/firewall rules).
@@ -31,6 +33,8 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
     static final long DEFAULT_SILENCE_TIMEOUT_MS = 5000L;
     static final long DEFAULT_INITIAL_CAP_MS = 45_000L;
     static final long DEFAULT_KEY_REFRESH_COOLDOWN_MS = 15_000L;
+    private static final long CONFIRM_INTERVAL_MS = 350L;
+    private static final long CONFIRM_WINDOW_MS = 2500L;
     private static final long[] RETRY_BACKOFF_MS = {500L, 1000L, 2000L, 4000L, 8000L};
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -53,6 +57,8 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
     };
 
     private volatile AuDeskLanCursorHandoff latestHandoff;
+    private final String targetIpv4;
+    private long lastKeyRefreshMs = -1L;
     private final KeyRefresher keyRefresher;
     private final Clock clock;
     private final int handshakeTimeoutMs;
@@ -85,10 +91,11 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
     private ApolloRouteSelector.CancelHandle activeCancelHandle;
     private boolean sleepingInBackoff;
 
-    private AuDeskLanCursorSource(AuDeskLanCursorHandoff handoff, KeyRefresher keyRefresher, Clock clock,
+    private AuDeskLanCursorSource(AuDeskLanCursorHandoff handoff, String targetIpv4, KeyRefresher keyRefresher, Clock clock,
                                   int handshakeTimeoutMs, long renewIntervalMs, long silenceTimeoutMs,
                                   long initialCapMs, long keyRefreshCooldownMs) {
         this.latestHandoff = handoff;
+        this.targetIpv4 = targetIpv4;
         this.keyRefresher = keyRefresher;
         this.clock = clock;
         this.handshakeTimeoutMs = handshakeTimeoutMs;
@@ -98,17 +105,19 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
         this.keyRefreshCooldownMs = keyRefreshCooldownMs;
     }
 
-    public static AuDeskLanCursorSource create(AuDeskLanCursorHandoff handoff,
+    public static AuDeskLanCursorSource create(AuDeskLanCursorHandoff handoff, String targetIpv4,
                                                ApolloRouteStore.Profile profile,
                                                LimelightCryptoProvider crypto) {
-        if (handoff == null || !ApolloRouteSelector.isPrivateIpv4(handoff.ipv4)) {
+        if (handoff != null) targetIpv4 = handoff.ipv4;
+        if (!ApolloRouteSelector.isPrivateIpv4(targetIpv4) ||
+                (handoff == null && (profile == null || crypto == null))) {
             return null;
         }
         KeyRefresher refresher = (profile != null && crypto != null)
                 ? (expectedIpv4, cancelHandle) ->
                         ApolloRouteSelector.queryVerifiedLanHandoff(profile, crypto, expectedIpv4, cancelHandle)
                 : null;
-        return new AuDeskLanCursorSource(handoff, refresher, SYSTEM_CLOCK,
+        return new AuDeskLanCursorSource(handoff, targetIpv4, refresher, SYSTEM_CLOCK,
                 DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_RENEW_INTERVAL_MS,
                 DEFAULT_SILENCE_TIMEOUT_MS, DEFAULT_INITIAL_CAP_MS, DEFAULT_KEY_REFRESH_COOLDOWN_MS);
     }
@@ -116,7 +125,8 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
     static AuDeskLanCursorSource createForTest(AuDeskLanCursorHandoff handoff, KeyRefresher refresher,
                                                Clock clock, int handshakeTimeoutMs, long renewIntervalMs,
                                                long silenceTimeoutMs, long initialCapMs, long keyRefreshCooldownMs) {
-        return new AuDeskLanCursorSource(handoff, refresher, clock != null ? clock : SYSTEM_CLOCK,
+        return new AuDeskLanCursorSource(handoff, handoff == null ? "127.0.0.1" : handoff.ipv4,
+                refresher, clock != null ? clock : SYSTEM_CLOCK,
                 handshakeTimeoutMs, renewIntervalMs, silenceTimeoutMs, initialCapMs, keyRefreshCooldownMs);
     }
 
@@ -328,8 +338,32 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
         return Math.min(requestedMs, remaining);
     }
 
+    private boolean beginRefresh(long token, boolean leaseLost) {
+        synchronized (stateLock) {
+            long now = clock.uptimeMillis();
+            if (token != sessionToken || (!leaseLost && lastKeyRefreshMs >= 0 &&
+                    now - lastKeyRefreshMs < keyRefreshCooldownMs)) return false;
+            lastKeyRefreshMs = now;
+            return true;
+        }
+    }
+
     private void runLoop(long token, ApolloRouteSelector.CancelHandle cancelHandle) {
+        long initialDeadlineMs = initialCapMs > 0 ? clock.uptimeMillis() + initialCapMs : Long.MAX_VALUE;
         AuDeskLanCursorHandoff current = latestHandoff;
+        if (current == null) {
+            if (!isSessionActive(token)) return;
+            current = keyRefresher.refresh(targetIpv4, cancelHandle);
+            if (current == null || !targetIpv4.equals(current.ipv4) || clock.uptimeMillis() >= initialDeadlineMs) {
+                postUnavailable(token);
+                return;
+            }
+            synchronized (stateLock) {
+                if (sessionToken != token) return;
+                latestHandoff = current;
+                lastKeyRefreshMs = clock.uptimeMillis();
+            }
+        }
         AuDeskLanCursorProtocol.Codec codec;
         try {
             codec = new AuDeskLanCursorProtocol.Codec(
@@ -339,9 +373,6 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
             return;
         }
 
-        long initialStartMs = clock.uptimeMillis();
-        long initialDeadlineMs = initialCapMs > 0 ? initialStartMs + initialCapMs : Long.MAX_VALUE;
-        long lastKeyRefreshMs = 0L;
         boolean hasEverReceivedSnapshot = false;
         boolean needResync = false;
         int retryStreak = 0;
@@ -358,29 +389,7 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
                 return;
             }
 
-            // Refresh key proactively if the current directory entry expired.
-            if (keyRefresher != null && clock.elapsedRealtime() >= current.expiresAtElapsedMs - 3000L &&
-                    (lastKeyRefreshMs == 0L || clock.uptimeMillis() - lastKeyRefreshMs >= keyRefreshCooldownMs)) {
-                lastKeyRefreshMs = clock.uptimeMillis();
-                AuDeskLanCursorHandoff refreshed = keyRefresher.refresh(current.ipv4, cancelHandle);
-                if (!isSessionActive(token)) {
-                    return;
-                }
-                if (refreshed != null && refreshed.ipv4.equals(current.ipv4) && refreshed.udpPort == current.udpPort) {
-                    try {
-                        codec = new AuDeskLanCursorProtocol.Codec(
-                                AuDeskLanCursorProtocol.deriveKeys(refreshed.copyProbeKey()));
-                        current = refreshed;
-                        latestHandoff = refreshed;
-                    } catch (GeneralSecurityException ignored) {
-                    }
-                }
-                if (initialCapExceeded(hasEverReceivedSnapshot, initialDeadlineMs, clock.uptimeMillis())) {
-                    postUnavailable(token);
-                    return;
-                }
-            }
-
+            // Directory expiry does not invalidate a working UDP key.
             boolean silenceTimedOut = false;
             try (Selector selector = Selector.open();
                  DatagramChannel channel = DatagramChannel.open(StandardProtocolFamily.INET)) {
@@ -418,25 +427,27 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
                                 postUnavailable(token);
                                 return;
                             }
-                            if (now - lastHostPacketMs >= silenceTimeoutMs) {
-                                silenceTimedOut = true;
-                                needResync = true;
-                                postUnavailable(token);
+                            long timeout = hasAcceptedForLease ? silenceTimeoutMs : CONFIRM_WINDOW_MS;
+                            long interval = hasAcceptedForLease ? renewIntervalMs : CONFIRM_INTERVAL_MS;
+                            if (now - lastHostPacketMs >= timeout) {
+                                if (hasAcceptedForLease) {
+                                    silenceTimedOut = true;
+                                    needResync = true;
+                                    postUnavailable(token);
+                                }
                                 break;
                             }
-                            if (now - lastRenewAtMs >= renewIntervalMs) {
-                                clientSeq++;
-                                codec.encodeLeaseControlInto(
-                                        AuDeskLanCursorProtocol.MAGIC_RENEW, leaseId, clientSeq, sendArr);
-                                sendBuf.clear();
-                                sendBuf.limit(AuDeskLanCursorProtocol.CONTROL_SIZE);
-                                channel.write(sendBuf);
+                            if (now - lastRenewAtMs >= interval) {
+                                // Until the first snapshot sendArr still contains the original CONFIRM.
+                                if (hasAcceptedForLease) {
+                                    codec.encodeLeaseControlInto(
+                                            AuDeskLanCursorProtocol.MAGIC_RENEW, leaseId, ++clientSeq, sendArr);
+                                }
+                                writeControl(channel, sendBuf);
                                 lastRenewAtMs = now;
                             }
 
-                            long untilRenew = (lastRenewAtMs + renewIntervalMs) - now;
-                            long untilSilence = (lastHostPacketMs + silenceTimeoutMs) - now;
-                            long waitMs = Math.min(untilRenew, untilSilence);
+                            long waitMs = Math.min(lastRenewAtMs + interval, lastHostPacketMs + timeout) - now;
                             waitMs = capToInitialDeadline(waitMs, hasEverReceivedSnapshot, initialDeadlineMs, now);
                             if (waitMs <= 0) {
                                 continue;
@@ -475,6 +486,7 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
                                         continue;
                                     }
                                 }
+                                if (!hasAcceptedForLease) lastRenewAtMs = recvNow;
                                 hasAcceptedForLease = true;
                                 highestGen = decoded.generation;
                                 highestSeq = decoded.seq;
@@ -508,8 +520,7 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
                     return;
                 }
                 if (keyRefresher != null && (retryStreak >= 1 || silenceTimedOut) &&
-                        (lastKeyRefreshMs == 0L || clock.uptimeMillis() - lastKeyRefreshMs >= keyRefreshCooldownMs)) {
-                    lastKeyRefreshMs = clock.uptimeMillis();
+                        beginRefresh(token, silenceTimedOut)) {
                     AuDeskLanCursorHandoff refreshed = keyRefresher.refresh(current.ipv4, cancelHandle);
                     if (!isSessionActive(token)) {
                         return;
@@ -518,10 +529,12 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
                         try {
                             AuDeskLanCursorProtocol.Keys newKeys =
                                     AuDeskLanCursorProtocol.deriveKeys(refreshed.copyProbeKey());
+                            synchronized (stateLock) {
+                                if (sessionToken != token) return;
+                                latestHandoff = current = refreshed;
+                            }
                             if (!MessageDigest.isEqual(newKeys.keyId, codec.keys.keyId)) {
                                 codec = new AuDeskLanCursorProtocol.Codec(newKeys);
-                                current = refreshed;
-                                latestHandoff = refreshed;
                                 retryStreak = 0;
                                 continue;
                             }
@@ -564,6 +577,14 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
         }
     }
 
+    static void writeControl(WritableByteChannel channel, ByteBuffer packet) throws IOException {
+        packet.clear();
+        if (channel.write(packet) == 0) {
+            LockSupport.parkNanos(1_000_000L);
+            channel.write(packet);
+        }
+    }
+
     private void sendStopBestEffort(DatagramChannel channel,
                                     AuDeskLanCursorProtocol.Codec codec,
                                     byte[] leaseId,
@@ -573,9 +594,7 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
         boolean interrupted = Thread.interrupted();
         try {
             codec.encodeLeaseControlInto(AuDeskLanCursorProtocol.MAGIC_STOP, leaseId, stopSeq, sendArr);
-            sendBuf.clear();
-            sendBuf.limit(AuDeskLanCursorProtocol.CONTROL_SIZE);
-            channel.write(sendBuf);
+            writeControl(channel, sendBuf);
         } catch (Exception ignored) {
         } finally {
             if (interrupted) {
@@ -604,9 +623,7 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
                 return null;
             }
             codec.encodeSubInto(nonce, sendArr);
-            sendBuf.clear();
-            sendBuf.limit(AuDeskLanCursorProtocol.CONTROL_SIZE);
-            channel.write(sendBuf);
+            writeControl(channel, sendBuf);
 
             long attemptDeadline = startMs + handshakeTimeoutMs;
             if (!hasEverReceivedSnapshot && initialCapMs > 0) {
@@ -631,9 +648,7 @@ public final class AuDeskLanCursorSource implements RemoteCursorSource {
                     AuDeskLanCursorProtocol.Challenge ch = codec.decodeChallenge(recvArr, n);
                     if (ch != null && MessageDigest.isEqual(ch.clientNonce, nonce)) {
                         codec.encodeConfirmInto(nonce, ch.leaseId, sendArr);
-                        sendBuf.clear();
-                        sendBuf.limit(AuDeskLanCursorProtocol.CONTROL_SIZE);
-                        channel.write(sendBuf);
+                        writeControl(channel, sendBuf);
                         return ch.leaseId;
                     }
                 }
