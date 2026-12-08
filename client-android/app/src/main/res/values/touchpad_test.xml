@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="title_xiaomi_touchpad_compat">Xiaomi touchpad compatibility (test)</string>
+    <string name="title_xiaomi_touchpad_compat">Xiaomi touchpad compatibility</string>
     <string name="summary_xiaomi_touchpad_compat">Uses separate button and gesture states for a physical touchpad with the local cursor on Xiaomi devices. Turn off to use upstream handling.</string>
     <string name="title_touchpad_diagnostics">Record touchpad diagnostic metadata</string>
-    <string name="summary_touchpad_diagnostics">Off by default. Keeps up to 1024 events in memory, without coordinates, typed text, keys, screenshots or network information. Reconnect after changing.</string>
+    <string name="summary_touchpad_diagnostics">Off by default. Keeps the latest 2048 input and pointer event records in memory for troubleshooting. Records include pointer coordinates and exclude typed text, keystroke contents, screenshots and network information. Reconnect after changing.</string>
     <string name="title_export_touchpad_diagnostics">Export touchpad diagnostic metadata</string>
-    <string name="summary_export_touchpad_diagnostics">After reproducing, leave the stream and export before closing this test app. You choose whether and where to share.</string>
+    <string name="summary_export_touchpad_diagnostics">After reproducing, leave the stream and export before closing the app. You choose whether and where to share.</string>
     <string name="touchpad_test_keyboard_label">Artemis AU physical keyboard</string>
     <string name="title_xiaomi_touchpad_reverse_vertical">Reverse touchpad vertical scrolling</string>
-    <string name="summary_xiaomi_touchpad_reverse_vertical">On by default in this Xiaomi test build. Reverses only physical touchpad vertical scrolling; cursor movement and horizontal scrolling stay unchanged. Reconnect after changing.</string>
+    <string name="summary_xiaomi_touchpad_reverse_vertical">On by default. Reverses only vertical scrolling on a physical touchpad. Single-finger cursor movement and horizontal scrolling stay unchanged. Reconnect after changing.</string>
 </resources>

@@ -427,8 +427,8 @@
 
     <string name="title_checkbox_mouse_local_cursor">Use local mouse cursor</string>
     <string name="summary_checkbox_mouse_local_cursor">Default external physical mouse cursor will be captured, this option can display Android system cursor</string>
-    <string name="title_experimental_virtual_cursor">Captured local soft cursor (Experimental)</string>
-    <string name="summary_experimental_virtual_cursor">Render a local cursor for mice and touchpads while keeping pointer capture to prevent edge gestures. Press Ctrl+Alt+Shift+N to hide the Apollo cursor or Ctrl+Alt+Shift+C to cycle cursor modes.</string>
+    <string name="title_experimental_virtual_cursor">Captured local soft cursor</string>
+    <string name="summary_experimental_virtual_cursor">Keep pointer capture and draw the cursor locally for mice and touchpads. Its shape follows the remote cursor. Press Ctrl+Alt+Shift+N to hide the Apollo cursor or Ctrl+Alt+Shift+C to cycle cursor modes.</string>
     <string name="title_virtual_cursor_sensitivity">Soft cursor sensitivity</string>
     <string name="summary_virtual_cursor_sensitivity">Adjust movement speed of the captured local soft cursor</string>
     <string name="title_virtual_cursor_size">Soft cursor size</string>
@@ -582,12 +582,10 @@
     <string name="keyboard_layout_set_4">Profile 4</string>
     <string name="keyboard_layout_set_5">Profile 5</string>
     <string name="toggle_local_mouse_cursor">Toggle local mouse cursor(physical mouse needed)</string>
-    <string name="toggle_experimental_virtual_cursor">Toggle captured soft cursor (Experimental)</string>
-    <string name="virtual_cursor_mode_soft">Cursor mode: Captured local soft cursor (Experimental)</string>
+    <string name="toggle_experimental_virtual_cursor">Toggle captured soft cursor</string>
+    <string name="virtual_cursor_mode_soft">Cursor mode: Captured local soft cursor</string>
     <string name="virtual_cursor_mode_relative">Cursor mode: Remote cursor (Relative lock)</string>
     <string name="virtual_cursor_mode_system">Cursor mode: Android system cursor (Compatible)</string>
-    <string name="virtual_cursor_touchpad_fallback">Captured touchpad not yet supported in M1; switched to compatible cursor</string>
-    <string name="virtual_cursor_touchpad_diag_hold">Diagnostics active: captured touchpad logged (M1 soft cursor ignores touchpad)</string>
     <string name="debug_info_android_version">Android Version:</string>
     <string name="debug_info_api_version">API Version:</string>
     <string name="debug_info_kernel_version">Kernel Version:</string>
