@@ -10,6 +10,7 @@ AuDesk is a self-hosted remote desktop suite built around [Apollo](https://githu
 - **Native low-overhead forwarding**: The Windows host maintains a persistent kernel WireGuard tunnel to the VPS, where GOST forwards the six native Apollo streaming ports per host slot.
 - **Automatic HTTPS with or without a domain**: Built-in Caddy support issues and renews certificates automatically for your domain name or directly for a public IP address via Let's Encrypt short-lived IP certificates.
 - **Locked down by default**: The Apollo management port (`47990`) is blocked on both the VPS and host tunnel, Android pins the host certificate fingerprint from the QR invite, and host credentials stay behind system administrator ACLs.
+- **Captured local soft cursor with dynamic shape sync**: Android can render a local cursor for external mice and physical touchpads (with sensitivity, size, Windows/macOS themes, and 14 standard desktop shapes), syncing remote cursor shape changes over LAN direct, P2P, and VPS relay while keeping pointer capture to avoid edge gestures.
 
 ---
 
@@ -107,7 +108,8 @@ Add `-s -- --purge` to remove keys and enrollment state as well.
 
 1. Download and install the latest **`Artemis-AU-*-generic-arm64.apk`** from [GitHub Releases](https://github.com/doubleauu/AuDesk/releases/latest) or the [CNB China Mirror](https://cnb.cool/doubleauu/AuDesk/-/releases).
 2. Scan the QR code from the Windows tray console (or paste the `audesk://pair?v=2...` invite link), then finish the one-time Apollo PIN pairing.
-3. Choose your preferred route mode anytime in the app: **Auto**, **LAN Only**, **IPv6 Relay**, or **IPv4 Relay**.
+3. Choose your preferred route mode anytime in the app: **Auto**, **LAN Only**, **P2P Direct**, **IPv6 Relay**, or **IPv4 Relay**.
+4. For external mice or physical touchpads, you can enable **Captured local soft cursor** in Settings (off by default). Press `Ctrl+Alt+Shift+N` to hide the Apollo cursor or `Ctrl+Alt+Shift+C` to cycle cursor modes.
 
 ---
 

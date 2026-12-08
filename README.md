@@ -10,6 +10,7 @@ AuDesk 是一套面向 [Apollo](https://github.com/ClassicOldSong/Apollo) 串流
 - **原生低开销转发**：Windows 端与 VPS 之间维持常驻内核级 WireGuard 隧道，VPS 侧通过 GOST 原生转发串流端口，单台 VPS 可按槽位托管多台电脑。
 - **无域名也能自动 HTTPS**：内置 Caddy 自动签发并续期证书，既支持绑定自己的域名，也支持直接用 VPS 公网 IP 自动获取 Let's Encrypt 短期证书。
 - **默认安全隔离**：控制面与串流入口彻底阻断 Apollo 管理端口（`47990`），Android 首次配对校验证书指纹并钉扎，本机凭据仅允许系统管理员访问。
+- **捕获态本地自绘光标与动态形态同步**：Android 端支持为外接鼠标与实体触控板在本地渲染光标（支持灵敏度、大小、Windows/macOS 主题与 14 种标准桌面形态），在局域网直连、P2P 与 VPS 中继三条链路下均可自动同步远端光标形态变化，并保持指针捕获避免边缘误触。
 
 ---
 
@@ -111,7 +112,8 @@ curl -fsSL https://cnb.cool/doubleauu/AuDesk/-/git/raw/main/server/deploy/uninst
 
 1. 前往 [GitHub Releases](https://github.com/doubleauu/AuDesk/releases/latest) 或 [CNB 中国大陆镜像](https://cnb.cool/doubleauu/AuDesk/-/releases) 下载最新的 **`Artemis-AU-*-generic-arm64.apk`** 并安装。
 2. 扫描 Windows 托盘生成的二维码（或粘贴 `audesk://pair?v=2...` 配对链接），按提示完成一次 Apollo PIN 配对即可开始连接。
-3. 应用内支持按需切换连接路由：**自动**、**仅局域网**、**IPv6 中转**、**IPv4 中转**。
+3. 应用内支持按需切换连接路由：**自动**、**仅局域网**、**P2P 直连**、**IPv6 中转**、**IPv4 中转**。
+4. 使用外接鼠标或磁吸触控板时，可在设置中开启 **捕获态本地自绘光标**（默认关闭），配合 `Ctrl+Alt+Shift+N` 隐藏 Apollo 远端光标、`Ctrl+Alt+Shift+C` 切换光标模式。
 
 ---
 

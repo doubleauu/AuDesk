@@ -2,7 +2,7 @@
 
 #define MyAppName "AuDesk Host"
 #ifndef MyAppVersion
-#define MyAppVersion "0.2.7"
+#define MyAppVersion "0.2.8"
 #endif
 #define MyAppPublisher "AuDesk"
 #ifndef StageDir
