@@ -75,7 +75,6 @@ func TestLANCursorHandshakePushRenewStopAndIdleGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srvConn.Close()
 
 	hub := newStubCursorSource()
 	var streamActive atomic.Bool
@@ -92,13 +91,11 @@ func TestLANCursorHandshakePushRenewStopAndIdleGate(t *testing.T) {
 		SweepInterval:   50 * time.Millisecond,
 		MinPushInterval: 10 * time.Millisecond,
 	}, packets, done)
-	defer func() {
-		close(packets)
-		<-done
-	}()
 
 	// Forward UDP packets from srvConn into packets channel (simulating serveLANProbes dispatch).
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		buf := make([]byte, 256)
 		for {
 			n, src, err := srvConn.ReadFromUDP(buf)
@@ -113,6 +110,12 @@ func TestLANCursorHandshakePushRenewStopAndIdleGate(t *testing.T) {
 				packets <- p
 			}
 		}
+	}()
+	defer func() {
+		_ = srvConn.Close()
+		<-readerDone
+		close(packets)
+		<-done
 	}()
 
 	cliConn, err := net.DialUDP("udp4", nil, srvConn.LocalAddr().(*net.UDPAddr))
@@ -292,7 +295,6 @@ func TestLANCursorDuplicateConfirmNoExtendAndExpiredRenewRejected(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srvConn.Close()
 
 	hub := newStubCursorSource()
 	packets := make(chan lanCursorPacket, lanCursorPacketQueueSize)
@@ -305,12 +307,10 @@ func TestLANCursorDuplicateConfirmNoExtendAndExpiredRenewRejected(t *testing.T) 
 		SweepInterval:   5 * time.Second,
 		MinPushInterval: 10 * time.Millisecond,
 	}, packets, done)
-	defer func() {
-		close(packets)
-		<-done
-	}()
 
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		buf := make([]byte, 256)
 		for {
 			n, src, err := srvConn.ReadFromUDP(buf)
@@ -325,6 +325,12 @@ func TestLANCursorDuplicateConfirmNoExtendAndExpiredRenewRejected(t *testing.T) 
 				packets <- p
 			}
 		}
+	}()
+	defer func() {
+		_ = srvConn.Close()
+		<-readerDone
+		close(packets)
+		<-done
 	}()
 
 	cliConn, err := net.DialUDP("udp4", nil, srvConn.LocalAddr().(*net.UDPAddr))
@@ -412,7 +418,6 @@ func TestLANCursorForgedSubDoesNotExhaustValidClientRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srvConn.Close()
 
 	hub := newStubCursorSource()
 	packets := make(chan lanCursorPacket, lanCursorPacketQueueSize)
@@ -421,12 +426,10 @@ func TestLANCursorForgedSubDoesNotExhaustValidClientRateLimit(t *testing.T) {
 		CursorSource:   hub,
 		IsStreamActive: func() bool { return true },
 	}, packets, done)
-	defer func() {
-		close(packets)
-		<-done
-	}()
 
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		buf := make([]byte, 256)
 		for {
 			n, src, err := srvConn.ReadFromUDP(buf)
@@ -441,6 +444,12 @@ func TestLANCursorForgedSubDoesNotExhaustValidClientRateLimit(t *testing.T) {
 				packets <- p
 			}
 		}
+	}()
+	defer func() {
+		_ = srvConn.Close()
+		<-readerDone
+		close(packets)
+		<-done
 	}()
 
 	cliConn, err := net.DialUDP("udp4", nil, srvConn.LocalAddr().(*net.UDPAddr))
