@@ -13,6 +13,7 @@ import (
 const (
 	defaultRelayCursorMinInterval = 50 * time.Millisecond
 	defaultRelayCursorKeepalive   = 2 * time.Second
+	defaultRelayCursorActivePoll  = 2 * time.Second
 )
 
 // RelaySessionCheck identifies a client intent requesting relay cursor sync.
@@ -78,6 +79,13 @@ func (a *Agent) relayCursorKeepalive() time.Duration {
 		return a.opts.RelayCursorKeepalive
 	}
 	return defaultRelayCursorKeepalive
+}
+
+func (a *Agent) relayCursorActivePollInterval() time.Duration {
+	if a.opts.RelayCursorActivePollInterval > 0 {
+		return a.opts.RelayCursorActivePollInterval
+	}
+	return defaultRelayCursorActivePoll
 }
 
 func (a *Agent) isWGConnectedForRelay() bool {
@@ -167,7 +175,12 @@ func (a *Agent) driveRelayCursorSession(ctx context.Context, cfg HostConfig, ini
 	leaseDeadline := reqStart.Add(time.Duration(resp.LeaseMS) * time.Millisecond)
 	currentIntents = resp.Intents
 	a.relayCursorActive.Store(true)
-	defer a.relayCursorActive.Store(false)
+	defer func() {
+		a.relayCursorActive.Store(false)
+		// Re-evaluate active-stream fast discovery in case the stream is still running
+		// (e.g., user toggled soft cursor off/on or closed the in-stream menu).
+		a.NotifyStreamActivity()
+	}()
 
 	// Step 2: Lease confirmed by control plane -> subscribe to shared CursorHub.
 	updates, unsubscribe := a.opts.CursorSource.SubscribeCursor()

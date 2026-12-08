@@ -43,9 +43,10 @@ type AgentOptions struct {
 	EnableP2P              bool
 	CursorSource           transport.CursorSource
 	RelaySessionVerifier   RelaySessionVerifier
-	ProbeLocalStreamActive func() bool
-	RelayCursorMinInterval time.Duration
-	RelayCursorKeepalive   time.Duration
+	ProbeLocalStreamActive        func() bool
+	RelayCursorMinInterval        time.Duration
+	RelayCursorKeepalive          time.Duration
+	RelayCursorActivePollInterval time.Duration
 }
 
 type Agent struct {

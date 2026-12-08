@@ -315,3 +315,114 @@ func TestRelayCursorHostLifecyclePureRelayAndSharedHub(t *testing.T) {
 		t.Fatal("shared hub did not drop demand after all subscribers unsubscribed")
 	}
 }
+
+func TestRelayCursorMidStreamToggleDiscoveredWithoutNewHookEvent(t *testing.T) {
+	hostID := "0123456789abcdef"
+	token := "host_secret_token_0123456789"
+	clientFP := strings.Repeat("cd", 32)
+	intentID := "9988776655443322"
+	serverEpoch := "1122334455667788"
+
+	var mu sync.Mutex
+	var demand *protocol.RelayCursorDemand
+	var streamActive atomic.Bool
+	streamActive.Store(true) // Stream is ALREADY running (no new start edge!)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/healthz":
+			_ = json.NewEncoder(w).Encode(protocol.HealthResponse{Status: "ok"})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v2/hosts/"+hostID+"/lan":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/hosts/"+hostID+"/status":
+			mu.Lock()
+			d := demand
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(protocol.HostStatusResponse{
+				WGConnected: true,
+				RelayCursor: d,
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v2/hosts/"+hostID+"/cursor/producer":
+			var req protocol.RelayCursorProducerRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			var intents []protocol.RelayCursorIntent
+			if demand != nil {
+				intents = demand.Intents
+			}
+			lease := int64(4000)
+			if len(req.Grants) == 0 {
+				lease = 0
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(protocol.RelayCursorProducerResponse{
+				ServerEpoch: serverEpoch,
+				LeaseMS:     lease,
+				Intents:     intents,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	hub := NewCursorHub()
+	verifier := &stubRelayVerifier{}
+	verifier.Set(true, "sess-midstream-1")
+	tunnel := &stubTunnelManager{}
+	tunnel.SetStatus(hostwg.TunnelStatus{Running: true, Connected: true})
+
+	cfgPath := writeTestHostConfig(t, srv.URL, hostID, token)
+	agent, err := NewAgent(AgentOptions{
+		TunnelManager:                 tunnel,
+		ConfigPath:                    cfgPath,
+		LANProbePort:                  49218,
+		AllowHTTPForTest:              true,
+		EnableP2P:                     false,
+		CursorSource:                  hub,
+		RelaySessionVerifier:          verifier,
+		ProbeLocalStreamActive:        streamActive.Load,
+		RelayCursorMinInterval:        30 * time.Millisecond,
+		RelayCursorKeepalive:          150 * time.Millisecond,
+		RelayCursorActivePollInterval: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent.Start()
+	defer agent.Stop()
+
+	// Let the initial startup 3-shot window finish while soft cursor is still OFF (demand == nil).
+	time.Sleep(600 * time.Millisecond)
+	if active, _ := hub.CursorDemand(); active {
+		t.Fatal("CursorHub should remain idle while user has soft cursor OFF")
+	}
+
+	// User toggles soft cursor ON mid-stream (NO new hook event, NO stream start edge!).
+	mu.Lock()
+	demand = &protocol.RelayCursorDemand{
+		ServerEpoch: serverEpoch,
+		Intents: []protocol.RelayCursorIntent{{
+			IntentID:         intentID,
+			ClientCertSHA256: clientFP,
+			StreamID:         "stream_mid_0123456789",
+			Route:            "relay_ipv4",
+			RemainingMS:      15000,
+		}},
+	}
+	mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if active, _ := hub.CursorDemand(); active {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if active, _ := hub.CursorDemand(); !active {
+		t.Fatal("mid-stream soft cursor toggle was not discovered by active-stream fast poll")
+	}
+}

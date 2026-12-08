@@ -62,11 +62,13 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 	}
 	selectedAt := now
 	lastTick := selectedAt
+	tunnelSyncDue := true
 	lastHealth := time.Time{}
 	lastWakeCheck := time.Time{}
+	activePollInterval := a.relayCursorActivePollInterval()
+	minWakeGap := min(1500*time.Millisecond, activePollInterval)
 	wakeRemaining := 0
 	wakeFired := false
-	const minWakeGap = 1500 * time.Millisecond
 	var wakeTimer *time.Timer
 	var wakeC <-chan time.Time
 	defer func() {
@@ -95,12 +97,15 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 		if !a.relayCursorEnabled() || a.relayCursorActive.Load() || wakeRemaining > 0 {
 			return
 		}
+		if a.opts.ProbeLocalStreamActive != nil && !a.opts.ProbeLocalStreamActive() {
+			return
+		}
 		// Bounded 3-shot probe window (~0.8s, ~2.8s, ~5.8s) so a newly started
 		// relay stream discovers Android's cursor intent within ~1-2s while idle
 		// hosts still send zero extra status requests.
 		wakeRemaining = 3
 		wakeFired = false
-		delay := 800 * time.Millisecond
+		delay := min(800*time.Millisecond, activePollInterval)
 		if since := time.Since(lastWakeCheck); since < minWakeGap {
 			if wait := minWakeGap - since; wait > delay {
 				delay = wait
@@ -110,6 +115,7 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 	}
 	prevStreamActive := false
 	serverOnline := false
+	status := wg.TunnelStatus{}
 	remote := protocol.HostStatusResponse{}
 	var applied wg.TunnelConfig
 	for {
@@ -117,13 +123,14 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 		if gap > 30*time.Second || gap < 0 {
 			selectedAt = now
 			lastHealth = time.Time{}
+			tunnelSyncDue = true
 			serverOnline = false
 		}
 		lastTick = now
-		var status wg.TunnelStatus
 		if cfg.WGPrivateKey == "" {
-			status.Error = "Register again with the upgraded control plane to activate WireGuard"
-		} else {
+			status = wg.TunnelStatus{Error: "Register again with the upgraded control plane to activate WireGuard"}
+		} else if tunnelSyncDue || !status.Connected {
+			tunnelSyncDue = false
 			a.tunnelMu.Lock()
 			desired := cfg.tunnelConfig(family)
 			// A refreshed endpoint or MTU takes effect on recovery or an explicit reconnect.
@@ -140,17 +147,20 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 			}
 			a.tunnelMu.Unlock()
 		}
+		localStreamActive := false
 		if a.opts.ProbeLocalStreamActive != nil {
-			active := a.opts.ProbeLocalStreamActive()
-			if active && !prevStreamActive {
+			localStreamActive = a.opts.ProbeLocalStreamActive()
+			if localStreamActive && !prevStreamActive {
 				armStreamWake()
 			}
-			prevStreamActive = active
+			prevStreamActive = localStreamActive
 		}
+		activeStreamFastPoll := a.relayCursorEnabled() && localStreamActive &&
+			status.Running && status.Connected && !a.relayCursorActive.Load()
 		switchDue := cfg.WGPrivateKey != "" && cfg.WGEndpointFamily == "auto" &&
 			cfg.WGEndpointIPv4 != "" && cfg.WGEndpointIPv6 != "" &&
 			!status.Connected && time.Since(selectedAt) >= 45*time.Second
-		eventStatusDue := wakeFired && wakeRemaining > 0
+		eventStatusDue := wakeFired && (wakeRemaining > 0 || activeStreamFastPoll)
 		wakeFired = false
 		if a.relayCursorActive.Load() {
 			wakeRemaining = 0
@@ -217,9 +227,9 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 				} else {
 					wakeRemaining--
 					if wakeRemaining > 0 {
-						delay := 2 * time.Second
-						if wakeRemaining == 1 {
-							delay = 3 * time.Second
+						delay := activePollInterval
+						if wakeRemaining == 1 && delay < 3*time.Second {
+							delay = max(activePollInterval, 2*time.Second)
 						}
 						resetWakeTimer(delay)
 					} else {
@@ -227,6 +237,21 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 					}
 				}
 			}
+		}
+		// While an Apollo stream is actively running over WireGuard and relay cursor is
+		// not yet active, keep discovering mid-stream toggles (e.g., enabling soft cursor
+		// or closing the in-stream menu) within ~2s. Idle hosts remain on the 30s cadence.
+		if activeStreamFastPoll && wakeC == nil {
+			delay := activePollInterval
+			if since := time.Since(lastWakeCheck); since < delay {
+				delay -= since
+			}
+			resetWakeTimer(delay)
+		} else if !activeStreamFastPoll && wakeRemaining == 0 && wakeC != nil {
+			if wakeTimer != nil {
+				wakeTimer.Stop()
+			}
+			wakeC = nil
 		}
 		// Publish fresh local WG + server status BEFORE delivering relay cursor demand
 		// so isWGConnectedForRelay() always sees the current tick's local tunnel state.
@@ -240,6 +265,7 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 		case <-ctx.Done():
 			return
 		case now = <-ticker.C:
+			tunnelSyncDue = true
 		case <-a.statusWake:
 			now = time.Now()
 			armStreamWake()
