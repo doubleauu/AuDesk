@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"audesk/host/lan"
@@ -33,25 +34,32 @@ type AgentStatus struct {
 }
 
 type AgentOptions struct {
-	TunnelManager    hostwg.Manager
-	ConfigPath       string
-	LogPath          string
-	LANProbePort     int
-	AllowHTTPForTest bool
-	SandboxMode      bool
-	EnableP2P        bool
-	CursorSource     transport.CursorSource
+	TunnelManager          hostwg.Manager
+	ConfigPath             string
+	LogPath                string
+	LANProbePort           int
+	AllowHTTPForTest       bool
+	SandboxMode            bool
+	EnableP2P              bool
+	CursorSource           transport.CursorSource
+	RelaySessionVerifier   RelaySessionVerifier
+	ProbeLocalStreamActive func() bool
+	RelayCursorMinInterval time.Duration
+	RelayCursorKeepalive   time.Duration
 }
 
 type Agent struct {
-	tunnel       hostwg.Manager
-	tunnelMu     sync.Mutex
-	tunnelStatus hostwg.TunnelStatus
-	serverWG     protocol.HostStatusResponse
-	opts         AgentOptions
-	logs         *LogBuffer
-	httpClient   *http.Client
-	lanPub       *lan.Publisher
+	tunnel        hostwg.Manager
+	tunnelMu      sync.Mutex
+	tunnelStatus  hostwg.TunnelStatus
+	serverWG      protocol.HostStatusResponse
+	opts          AgentOptions
+	logs          *LogBuffer
+	httpClient    *http.Client
+	lanPub        *lan.Publisher
+	statusWake        chan struct{}
+	relayDemandCh     chan protocol.RelayCursorDemand
+	relayCursorActive atomic.Bool
 
 	cfgWriteMu sync.Mutex // Serializes config mutations + disk persistence + worker restart (#18)
 
@@ -123,12 +131,14 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 
 	a := &Agent{
-		opts:       opts,
-		logs:       logs,
-		cfg:        cfg,
-		cfgVersion: 1,
-		rootCtx:    rootCtx,
-		rootCancel: rootCancel,
+		opts:          opts,
+		logs:          logs,
+		cfg:           cfg,
+		cfgVersion:    1,
+		rootCtx:       rootCtx,
+		rootCancel:    rootCancel,
+		statusWake:    make(chan struct{}, 1),
+		relayDemandCh: make(chan protocol.RelayCursorDemand, 1),
 		httpClient: &http.Client{
 			Transport:     baseTransport,
 			Timeout:       12 * time.Second,
@@ -144,6 +154,12 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 		a.logs.Log(level, "lan", "%s", msg)
 	})
 	return a, nil
+}
+
+func (a *Agent) SetRelaySessionVerifier(verifier RelaySessionVerifier) {
+	a.loopMu.Lock()
+	a.opts.RelaySessionVerifier = verifier
+	a.loopMu.Unlock()
 }
 
 func (a *Agent) Start() {
@@ -427,6 +443,9 @@ func (a *Agent) restartWorkers() {
 	if a.opts.EnableP2P {
 		a.wg.Go(func() { a.runP2P(runCtx, cfg) })
 	}
+	if a.relayCursorEnabled() {
+		a.wg.Go(func() { a.runRelayCursor(runCtx, cfg) })
+	}
 }
 
 func (a *Agent) stopWorkersLocked() {
@@ -459,6 +478,7 @@ func (a *Agent) validateServerURL(raw string) (string, error) {
 type httpStatusError struct {
 	code    int
 	message string
+	rawBody []byte
 }
 
 func (e *httpStatusError) Error() string {
@@ -469,6 +489,10 @@ func (e *httpStatusError) Error() string {
 }
 
 func (a *Agent) doJSON(ctx context.Context, client *http.Client, method, targetURL, bearer string, reqBody any, out any) error {
+	return a.doJSONWithHeaders(ctx, client, method, targetURL, bearer, nil, reqBody, out)
+}
+
+func (a *Agent) doJSONWithHeaders(ctx context.Context, client *http.Client, method, targetURL, bearer string, headers map[string]string, reqBody any, out any) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		encoded, err := json.Marshal(reqBody)
@@ -487,6 +511,9 @@ func (a *Agent) doJSON(ctx context.Context, client *http.Client, method, targetU
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -501,7 +528,7 @@ func (a *Agent) doJSON(ctx context.Context, client *http.Client, method, targetU
 			Error string `json:"error"`
 		}
 		_ = json.Unmarshal(raw, &errBody)
-		return &httpStatusError{code: resp.StatusCode, message: errBody.Error}
+		return &httpStatusError{code: resp.StatusCode, message: errBody.Error, rawBody: raw}
 	}
 	if out != nil {
 		if len(bytes.TrimSpace(raw)) == 0 {

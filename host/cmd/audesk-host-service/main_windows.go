@@ -43,17 +43,18 @@ func (m *hostService) Execute(_ []string, r <-chan svc.ChangeRequest, changes ch
 	}
 	opts := m.opts
 	opts.TunnelManager = manager
-	var cursorHub *core.CursorHub
-	if opts.EnableP2P {
-		cursorHub = core.NewCursorHub()
-		opts.CursorSource = cursorHub
+	// Always create a single shared CursorHub so both P2P and pure-relay cursor sync
+	// reuse the same on-demand sampler (zero 30Hz polling while subscriber count is 0).
+	cursorHub := core.NewCursorHub()
+	opts.CursorSource = cursorHub
+	opts.ProbeLocalStreamActive = func() bool {
+		state, ports, err := syswin.ProbeStreamActivity()
+		return err == nil && state == syswin.StreamActive && len(ports) > 0
 	}
 	agent, err := core.NewAgent(opts)
 	if err != nil {
 		return false, 1
 	}
-	agent.Start()
-	defer agent.Stop()
 
 	ipcSrv, err := ipc.StartServerWithOperator(m.pipeName, m.operatorSID, filepath.Join(dir, syswin.ApolloSessionFile), agent)
 	if err != nil {
@@ -61,9 +62,12 @@ func (m *hostService) Execute(_ []string, r <-chan svc.ChangeRequest, changes ch
 		return false, 2
 	}
 	defer ipcSrv.Close()
+	agent.SetRelaySessionVerifier(syswin.NewApolloRelaySessionVerifier(ipcSrv.ApolloSession()))
+	agent.Start()
+	defer agent.Stop()
 	agent.LogBuffer().Info("service", "AuDeskHostService started (pipe=%s)", m.pipeName)
 	cursorSessions := make(chan struct{}, 1)
-	if cursorHub != nil {
+	{
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() {

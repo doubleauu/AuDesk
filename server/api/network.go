@@ -126,6 +126,7 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 	delete(s.lan, id)
 	s.lanMu.Unlock()
 	s.p2p.revoke(id, "")
+	s.relayCursor.RevokeHost(id)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -150,6 +151,9 @@ func (s *Server) handleHostStatus(w http.ResponseWriter, r *http.Request) {
 	if !last.IsZero() {
 		response.WGLatestHandshake = last.Unix()
 		response.WGConnected = s.nowFunc().Sub(last) < 3*time.Minute
+	}
+	if r.Header.Get(protocol.HeaderRelayCursorCap) == "1" {
+		response.RelayCursor = s.relayCursor.PendingDemand(host.HostID, s.nowFunc())
 	}
 	s.store.TouchHost(host.HostID)
 	writeJSON(w, http.StatusOK, response)

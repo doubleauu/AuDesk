@@ -415,6 +415,18 @@ func (s *Store) AuthenticateHost(hostID, bearerToken string) (*HostRecord, error
 	return cloneHost(rec), nil
 }
 
+// VerifyHostTokenReadOnly checks the host's current bearer token under a read lock
+// without cloning host records or triggering rotation persistence on disk.
+func (s *Store) VerifyHostTokenReadOnly(hostID, bearerToken string) bool {
+	if !protocol.IsHexID(hostID, 16) || bearerToken == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec := s.hosts[hostID]
+	return !s.closed && rec != nil && protocol.ConstantTimeSecretMatch(bearerToken, rec.TokenSHA256)
+}
+
 func (s *Store) TouchHost(hostID string) {
 	now := s.nowFunc().Unix()
 	s.mu.Lock()
@@ -571,6 +583,47 @@ func (s *Store) GetAuthorizedClient(hostID, clientCertSHA256 string) (*x509.Cert
 	return parsed, clonedHost, true
 }
 
+// GetAuthorizedClientCertReadOnly returns the authorized client's parsed X.509 certificate
+// without cloning the host record or updating LastSeenAt.
+func (s *Store) GetAuthorizedClientCertReadOnly(hostID, clientCertSHA256 string) (*x509.Certificate, bool) {
+	cleanFP, err := protocol.NormalizeFingerprint(clientCertSHA256)
+	if err != nil || !protocol.IsHexID(hostID, 16) {
+		return nil, false
+	}
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return nil, false
+	}
+	host, ok := s.hosts[hostID]
+	if !ok {
+		s.mu.RUnlock()
+		return nil, false
+	}
+	clientRec, ok := host.Clients[cleanFP]
+	if !ok || clientRec == nil {
+		s.mu.RUnlock()
+		return nil, false
+	}
+	cert := s.parsedCerts[cleanFP]
+	certPEM := clientRec.CertPEM
+	s.mu.RUnlock()
+
+	if cert != nil {
+		return cert, true
+	}
+	parsed, parsedFP, err := protocol.ParseCertificatePEM(certPEM)
+	if err != nil || parsedFP != cleanFP {
+		return nil, false
+	}
+	s.mu.Lock()
+	if !s.closed {
+		s.parsedCerts[cleanFP] = parsed
+	}
+	s.mu.Unlock()
+	return parsed, true
+}
+
 func (s *Store) TouchClient(hostID, clientCertSHA256 string) {
 	now := s.nowFunc().Unix()
 	s.mu.Lock()
@@ -618,6 +671,7 @@ func (s *Store) ReportClientStream(hostID, fingerprint string, report protocol.C
 	if host == nil || host.Clients[fingerprint] == nil {
 		return false
 	}
+	report.CursorStreamID = ""
 	report.ObservedAt = s.nowFunc().Unix()
 	host.Clients[fingerprint].stream = &report
 	return true

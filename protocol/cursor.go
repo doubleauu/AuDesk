@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"strconv"
 )
 
 const (
@@ -15,6 +16,12 @@ const (
 	cursorSnapshot   = 2
 	cursorReceipt    = 3
 	cursorHeaderSize = 2
+
+	HeaderRelayCursorCap       = "X-Audesk-Relay-Cursor"
+	RelayCursorMaxBodyBytes    = 512
+	RelayCursorStatePending    = "pending"
+	RelayCursorStateActive     = "active"
+	RelayCursorStateUnavailable = "unavailable"
 )
 
 var ErrCursorFrame = errors.New("invalid cursor frame")
@@ -48,9 +55,134 @@ func (s CursorSnapshot) NewerThan(previous CursorSnapshot) bool {
 	return s.Generation > previous.Generation || s.Generation == previous.Generation && s.Seq > previous.Seq
 }
 
-// Keep positions representable as positive signed longs in the mobile binding.
-func (s CursorSnapshot) validPosition() bool {
+// ValidPosition keeps positions representable as positive signed longs in the mobile binding.
+func (s CursorSnapshot) ValidPosition() bool {
 	return s.Generation > 0 && s.Generation <= math.MaxInt64 && s.Seq > 0 && s.Seq <= math.MaxInt64
+}
+
+func (s CursorSnapshot) validPosition() bool {
+	return s.ValidPosition()
+}
+
+func (s CursorSnapshot) Valid() bool {
+	return s.Version == CursorVersion && s.ValidPosition() && s.CursorState.Valid()
+}
+
+// RelayCursorSnapshot is the JSON representation of a CursorSnapshot exchanged
+// over the HTTPS relay cursor control plane.
+type RelayCursorSnapshot struct {
+	Generation string `json:"generation"`
+	Seq        string `json:"seq"`
+	Visible    *bool  `json:"visible"`
+	ShapeID    uint16 `json:"shape_id"`
+}
+
+type RelayCursorIntent struct {
+	IntentID         string `json:"intent_id"`
+	ClientCertSHA256 string `json:"client_cert_sha256"`
+	StreamID         string `json:"stream_id"`
+	Route            string `json:"route"`
+	RemainingMS      int64  `json:"remaining_ms"`
+}
+
+type RelayCursorDemand struct {
+	ServerEpoch string              `json:"server_epoch"`
+	Intents     []RelayCursorIntent `json:"intents,omitempty"`
+}
+
+type RelayCursorPollRequest struct {
+	StreamID string `json:"stream_id"`
+	After    string `json:"after,omitempty"`
+}
+
+type RelayCursorPollResponse struct {
+	State       string               `json:"state"`
+	After       string               `json:"after,omitempty"`
+	SourceEpoch string               `json:"source_epoch,omitempty"`
+	Snapshot    *RelayCursorSnapshot `json:"snapshot,omitempty"`
+}
+
+type RelayCursorGrant struct {
+	IntentID      string `json:"intent_id"`
+	HostSessionID string `json:"host_session_id"`
+}
+
+type RelayCursorProducerRequest struct {
+	ServerEpoch string               `json:"server_epoch"`
+	ProducerID  string               `json:"producer_id"`
+	OpSeq       uint64               `json:"op_seq"`
+	Grants      []RelayCursorGrant   `json:"grants"`
+	Snapshot    *RelayCursorSnapshot `json:"snapshot,omitempty"`
+}
+
+type RelayCursorProducerResponse struct {
+	ServerEpoch string              `json:"server_epoch"`
+	LeaseMS     int64               `json:"lease_ms"`
+	Intents     []RelayCursorIntent `json:"intents,omitempty"`
+}
+
+func IsRelayRoute(route string) bool {
+	return route == "relay_ipv4" || route == "relay_ipv6"
+}
+
+func IsRelayCursorID(s string) bool {
+	return IsBase64URL(s, 16, 64)
+}
+
+func parsePositiveDecimalInt64(raw string) (uint64, error) {
+	if len(raw) == 0 || len(raw) > 19 || raw[0] < '1' || raw[0] > '9' {
+		return 0, ErrCursorFrame
+	}
+	for i := 1; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, ErrCursorFrame
+		}
+	}
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || v == 0 || v > math.MaxInt64 {
+		return 0, ErrCursorFrame
+	}
+	return v, nil
+}
+
+func (s RelayCursorSnapshot) ToCursorSnapshot() (CursorSnapshot, error) {
+	if s.Visible == nil {
+		return CursorSnapshot{}, ErrCursorFrame
+	}
+	gen, err := parsePositiveDecimalInt64(s.Generation)
+	if err != nil {
+		return CursorSnapshot{}, ErrCursorFrame
+	}
+	seq, err := parsePositiveDecimalInt64(s.Seq)
+	if err != nil {
+		return CursorSnapshot{}, ErrCursorFrame
+	}
+	snap := CursorSnapshot{
+		Version:     CursorVersion,
+		Generation:  gen,
+		Seq:         seq,
+		CursorState: CursorState{Visible: *s.Visible, ShapeID: s.ShapeID},
+	}
+	if !snap.Valid() {
+		return CursorSnapshot{}, ErrCursorFrame
+	}
+	return snap, nil
+}
+
+func RelayCursorSnapshotFrom(s CursorSnapshot) (RelayCursorSnapshot, error) {
+	if s.Version == 0 {
+		s.Version = CursorVersion
+	}
+	if !s.Valid() {
+		return RelayCursorSnapshot{}, ErrCursorFrame
+	}
+	visible := s.Visible
+	return RelayCursorSnapshot{
+		Generation: strconv.FormatUint(s.Generation, 10),
+		Seq:        strconv.FormatUint(s.Seq, 10),
+		Visible:    &visible,
+		ShapeID:    s.ShapeID,
+	}, nil
 }
 
 // The subscribe frame reserves two capability bytes. V1 requires them to be

@@ -7,9 +7,11 @@ import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.Call;
@@ -27,16 +29,23 @@ public final class AuDeskStreamReporter implements AutoCloseable {
             .followSslRedirects(false)
             .build();
 
+    private final OkHttpClient httpClient;
     private final HttpUrl endpoint;
     private final String route;
     private final LimelightCryptoProvider crypto;
     private final MediaCodecDecoderRenderer renderer;
     private final ScheduledExecutorService worker;
+    private final Object scheduleLock = new Object();
+    private ScheduledFuture<?> nextReport;
+    private boolean inFlight;
+    private boolean immediateRefreshPending;
+    private volatile String cursorStreamId;
     private volatile boolean closed;
     private volatile Call pending;
 
-    private AuDeskStreamReporter(HttpUrl endpoint, String route, LimelightCryptoProvider crypto,
-                                 MediaCodecDecoderRenderer renderer) {
+    private AuDeskStreamReporter(OkHttpClient httpClient, HttpUrl endpoint, String route,
+                                 LimelightCryptoProvider crypto, MediaCodecDecoderRenderer renderer) {
+        this.httpClient = httpClient;
         this.endpoint = endpoint;
         this.route = route;
         this.crypto = crypto;
@@ -57,28 +66,92 @@ public final class AuDeskStreamReporter implements AutoCloseable {
         if (endpoint == null || !endpoint.isHttps()) {
             return null;
         }
-        AuDeskStreamReporter reporter = new AuDeskStreamReporter(endpoint, kind, crypto, renderer);
-        reporter.worker.execute(reporter::report);
+        return startWithEndpoint(HTTP, endpoint, kind, crypto, renderer);
+    }
+
+    static AuDeskStreamReporter startWithEndpoint(OkHttpClient client, HttpUrl endpoint, String kind,
+                                                  LimelightCryptoProvider crypto, MediaCodecDecoderRenderer renderer) {
+        AuDeskStreamReporter reporter = new AuDeskStreamReporter(client, endpoint, kind, crypto, renderer);
+        synchronized (reporter.scheduleLock) {
+            reporter.scheduleNextLocked(0L, TimeUnit.MILLISECONDS);
+        }
         return reporter;
     }
 
-    private void report() {
+    private void scheduleNextLocked(long delay, TimeUnit unit) {
         if (closed) {
             return;
+        }
+        if (nextReport != null) {
+            nextReport.cancel(false);
+            nextReport = null;
+        }
+        try {
+            nextReport = worker.schedule(this::report, delay, unit);
+        } catch (RejectedExecutionException ignored) {
+            // Stream closed concurrently.
+        }
+    }
+
+    /**
+     * Attaches or clears an optional relay cursor session identifier on subsequent
+     * stream reports. Only relay_ipv4/relay_ipv6 routes carry this field; other
+     * routes and disabled virtual cursor always omit it.
+     */
+    public void setCursorStreamId(String streamId) {
+        String normalized = null;
+        if (streamId != null && !streamId.isEmpty() &&
+                (route.equals("relay_ipv4") || route.equals("relay_ipv6"))) {
+            normalized = streamId;
+        }
+        if (Objects.equals(cursorStreamId, normalized)) {
+            return;
+        }
+        cursorStreamId = normalized;
+        if (closed) {
+            return;
+        }
+        synchronized (scheduleLock) {
+            if (closed) {
+                return;
+            }
+            if (inFlight) {
+                // Coalesce into a single follow-up report when the in-flight request finishes.
+                immediateRefreshPending = true;
+                return;
+            }
+            scheduleNextLocked(0L, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void report() {
+        synchronized (scheduleLock) {
+            if (closed || inFlight) {
+                return;
+            }
+            inFlight = true;
+            nextReport = null;
+            immediateRefreshPending = false;
         }
         int delaySeconds = RETRY_INTERVAL_SECONDS;
         try {
             JSONObject body = new JSONObject().put("route", route);
-            int loss = renderer.getNetworkFrameLossBasisPoints();
-            if (loss >= 0) {
-                body.put("frame_loss_bp", loss);
+            if (renderer != null) {
+                int loss = renderer.getNetworkFrameLossBasisPoints();
+                if (loss >= 0) {
+                    body.put("frame_loss_bp", loss);
+                }
+                int rtt = renderer.getControlRttMs();
+                if (rtt >= 0) {
+                    body.put("control_rtt_ms", rtt);
+                }
             }
-            int rtt = renderer.getControlRttMs();
-            if (rtt >= 0) {
-                body.put("control_rtt_ms", rtt);
+            String csid = cursorStreamId;
+            if (csid != null && !csid.isEmpty()) {
+                body.put("cursor_stream_id", csid);
             }
 
-            Call call = HTTP.newCall(ApolloRouteStore.buildSignedRequest(endpoint, "PUT",
+            Call call = httpClient.newCall(ApolloRouteStore.buildSignedRequest(endpoint, "PUT",
                     body.toString().getBytes(StandardCharsets.UTF_8), crypto, true));
             pending = call;
             if (closed) {
@@ -94,11 +167,15 @@ public final class AuDeskStreamReporter implements AutoCloseable {
             // Signaling failure does not affect the stream or its route.
         } finally {
             pending = null;
-            if (!closed) {
-                try {
-                    worker.schedule(this::report, delaySeconds, TimeUnit.SECONDS);
-                } catch (RejectedExecutionException ignored) {
-                    // The stream closed while the report was being sent.
+            synchronized (scheduleLock) {
+                inFlight = false;
+                if (!closed) {
+                    if (immediateRefreshPending) {
+                        immediateRefreshPending = false;
+                        scheduleNextLocked(0L, TimeUnit.MILLISECONDS);
+                    } else {
+                        scheduleNextLocked(delaySeconds, TimeUnit.SECONDS);
+                    }
                 }
             }
         }
@@ -107,6 +184,14 @@ public final class AuDeskStreamReporter implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        cursorStreamId = null;
+        synchronized (scheduleLock) {
+            immediateRefreshPending = false;
+            if (nextReport != null) {
+                nextReport.cancel(false);
+                nextReport = null;
+            }
+        }
         Call call = pending;
         if (call != null) {
             call.cancel();

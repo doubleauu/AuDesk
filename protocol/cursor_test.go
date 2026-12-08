@@ -2,7 +2,10 @@ package protocol
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"math"
+	"strconv"
 	"testing"
 )
 
@@ -84,5 +87,71 @@ func TestCursorOrdering(t *testing.T) {
 	if !(CursorSnapshot{Generation: 5, Seq: 11}).NewerThan(previous) ||
 		!(CursorSnapshot{Generation: 6, Seq: 1}).NewerThan(previous) {
 		t.Fatal("rejected a newer position")
+	}
+}
+
+func TestRelayCursorSnapshotJSONValidation(t *testing.T) {
+	ids := []uint16{0, 32512, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651}
+	for i, id := range ids {
+		visible := true
+		if id != 0 && i%2 == 1 {
+			visible = false
+		}
+		orig := CursorSnapshot{
+			Version:     CursorVersion,
+			Generation:  uint64(i + 1),
+			Seq:         math.MaxInt64,
+			CursorState: CursorState{Visible: visible, ShapeID: id},
+		}
+		wire, err := RelayCursorSnapshotFrom(orig)
+		if err != nil {
+			t.Fatalf("RelayCursorSnapshotFrom(%v) failed: %v", orig, err)
+		}
+		raw, err := json.Marshal(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded RelayCursorSnapshot
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		got, err := decoded.ToCursorSnapshot()
+		if err != nil || got != orig {
+			t.Fatalf("roundtrip got (%v, %v), want %v", got, err, orig)
+		}
+	}
+
+	maxPlusOne := strconv.FormatUint(uint64(math.MaxInt64)+1, 10)
+	invalidPayloads := []struct {
+		name string
+		raw  string
+	}{
+		{"missing visible", `{"generation":"1","seq":"1","shape_id":32512}`},
+		{"unknown hidden", `{"generation":"1","seq":"1","visible":false,"shape_id":0}`},
+		{"non-standard shape", `{"generation":"1","seq":"1","visible":true,"shape_id":32647}`},
+		{"zero generation", `{"generation":"0","seq":"1","visible":true,"shape_id":32512}`},
+		{"zero seq", `{"generation":"1","seq":"0","visible":true,"shape_id":32512}`},
+		{"leading zero", `{"generation":"01","seq":"1","visible":true,"shape_id":32512}`},
+		{"negative", `{"generation":"-1","seq":"1","visible":true,"shape_id":32512}`},
+		{"plus prefix", `{"generation":"+1","seq":"1","visible":true,"shape_id":32512}`},
+		{"overflow maxint64", `{"generation":"` + maxPlusOne + `","seq":"1","visible":true,"shape_id":32512}`},
+		{"seq overflow", `{"generation":"1","seq":"` + maxPlusOne + `","visible":true,"shape_id":32512}`},
+	}
+	for _, tc := range invalidPayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			var wire RelayCursorSnapshot
+			if err := json.Unmarshal([]byte(tc.raw), &wire); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := wire.ToCursorSnapshot(); !errors.Is(err, ErrCursorFrame) {
+				t.Fatalf("expected ErrCursorFrame for %s, got %v", tc.name, err)
+			}
+		})
+	}
+	if !IsRelayRoute("relay_ipv4") || !IsRelayRoute("relay_ipv6") || IsRelayRoute("p2p") || IsRelayRoute("direct") || IsRelayRoute("relay_v4") {
+		t.Fatal("IsRelayRoute accepted or rejected unexpected route")
+	}
+	if !IsRelayCursorID("0123456789abcdef") || IsRelayCursorID("short") || IsRelayCursorID("bad/char+0123456789") {
+		t.Fatal("IsRelayCursorID validation failed")
 	}
 }

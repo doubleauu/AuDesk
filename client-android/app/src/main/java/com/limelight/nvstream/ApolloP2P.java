@@ -6,6 +6,7 @@ import android.net.Network;
 import android.os.Handler;
 import android.os.SystemClock;
 
+import com.limelight.binding.input.cursor.RemoteCursorSource;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 
@@ -221,6 +222,35 @@ public final class ApolloP2P implements AutoCloseable {
             invoke(nativeBindings.cursorListener, client, (Object) null);
         } catch (Exception | LinkageError ignored) {
         }
+    }
+
+    public RemoteCursorSource asCursorSource() {
+        return new RemoteCursorSource() {
+            @Override
+            public void attach(Handler handler, Listener listener) {
+                setCursorListener(handler, new CursorListener() {
+                    @Override
+                    public void onSnapshot(long generation, long seq, boolean visible, int shapeId, long receivedAt) {
+                        listener.onSnapshot(generation, seq, visible, shapeId, receivedAt, null, true, false);
+                    }
+
+                    @Override
+                    public void onUnavailable() {
+                        listener.onUnavailable();
+                    }
+                });
+            }
+
+            @Override
+            public void discardPending() {
+                discardPendingCursorSnapshots();
+            }
+
+            @Override
+            public void detach() {
+                detachCursorListener();
+            }
+        };
     }
 
     @FunctionalInterface

@@ -63,6 +63,52 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 	selectedAt := now
 	lastTick := selectedAt
 	lastHealth := time.Time{}
+	lastWakeCheck := time.Time{}
+	wakeRemaining := 0
+	wakeFired := false
+	const minWakeGap = 1500 * time.Millisecond
+	var wakeTimer *time.Timer
+	var wakeC <-chan time.Time
+	defer func() {
+		if wakeTimer != nil {
+			wakeTimer.Stop()
+		}
+	}()
+	resetWakeTimer := func(d time.Duration) {
+		if d < 0 {
+			d = 0
+		}
+		if wakeTimer == nil {
+			wakeTimer = time.NewTimer(d)
+		} else {
+			if !wakeTimer.Stop() {
+				select {
+				case <-wakeTimer.C:
+				default:
+				}
+			}
+			wakeTimer.Reset(d)
+		}
+		wakeC = wakeTimer.C
+	}
+	armStreamWake := func() {
+		if !a.relayCursorEnabled() || a.relayCursorActive.Load() || wakeRemaining > 0 {
+			return
+		}
+		// Bounded 3-shot probe window (~0.8s, ~2.8s, ~5.8s) so a newly started
+		// relay stream discovers Android's cursor intent within ~1-2s while idle
+		// hosts still send zero extra status requests.
+		wakeRemaining = 3
+		wakeFired = false
+		delay := 800 * time.Millisecond
+		if since := time.Since(lastWakeCheck); since < minWakeGap {
+			if wait := minWakeGap - since; wait > delay {
+				delay = wait
+			}
+		}
+		resetWakeTimer(delay)
+	}
+	prevStreamActive := false
 	serverOnline := false
 	remote := protocol.HostStatusResponse{}
 	var applied wg.TunnelConfig
@@ -94,53 +140,113 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 			}
 			a.tunnelMu.Unlock()
 		}
+		if a.opts.ProbeLocalStreamActive != nil {
+			active := a.opts.ProbeLocalStreamActive()
+			if active && !prevStreamActive {
+				armStreamWake()
+			}
+			prevStreamActive = active
+		}
 		switchDue := cfg.WGPrivateKey != "" && cfg.WGEndpointFamily == "auto" &&
 			cfg.WGEndpointIPv4 != "" && cfg.WGEndpointIPv6 != "" &&
 			!status.Connected && time.Since(selectedAt) >= 45*time.Second
-		if time.Since(lastHealth) >= 30*time.Second || (switchDue && serverOnline) {
-			healthCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-			rtt, err := a.ProbeServerHealth(healthCtx)
-			cancel()
-			lastHealth = now
-			serverOnline = err == nil
-			a.mu.Lock()
-			a.serverOnline, a.serverErr, a.serverRTTMs = err == nil, "", rtt
-			if err != nil {
-				a.serverErr = SanitizeLogMessage(err.Error())
+		eventStatusDue := wakeFired && wakeRemaining > 0
+		wakeFired = false
+		if a.relayCursorActive.Load() {
+			wakeRemaining = 0
+			wakeC = nil
+			eventStatusDue = false
+		}
+		fullRefreshDue := time.Since(lastHealth) >= 30*time.Second || (switchDue && serverOnline)
+		var pendingDemand *protocol.RelayCursorDemand
+		if fullRefreshDue || eventStatusDue {
+			if fullRefreshDue {
+				healthCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				rtt, err := a.ProbeServerHealth(healthCtx)
+				cancel()
+				lastHealth = now
+				serverOnline = err == nil
+				a.mu.Lock()
+				a.serverOnline, a.serverErr, a.serverRTTMs = err == nil, "", rtt
+				if err != nil {
+					a.serverErr = SanitizeLogMessage(err.Error())
+				}
+				a.mu.Unlock()
 			}
-			a.mu.Unlock()
+			lastWakeCheck = time.Now()
 			statusCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 			remote = protocol.HostStatusResponse{}
-			err = a.doJSON(statusCtx, a.httpClient, "GET", cfg.ServerURL+"/api/v2/hosts/"+cfg.HostID+"/status", cfg.HostToken, nil, &remote)
+			var statusHeaders map[string]string
+			if a.relayCursorEnabled() {
+				statusHeaders = map[string]string{protocol.HeaderRelayCursorCap: "1"}
+			}
+			err := a.doJSONWithHeaders(statusCtx, a.httpClient, "GET", cfg.ServerURL+"/api/v2/hosts/"+cfg.HostID+"/status", cfg.HostToken, statusHeaders, nil, &remote)
 			cancel()
 			if err == nil {
 				cfg = a.syncEndpoints(ctx, cfg, remote)
+				if remote.RelayCursor != nil && len(remote.RelayCursor.Intents) > 0 {
+					copied := *remote.RelayCursor
+					pendingDemand = &copied
+				}
+				// Strip transient cursor intent metadata before publishing serverWG to local IPC /status.
+				remote.RelayCursor = nil
 			} else {
 				remote = protocol.HostStatusResponse{}
 			}
-			switch {
-			case cfg.tunnelConfig(family).Endpoint == "":
-				family = "ipv4"
-				if cfg.WGEndpointIPv4 == "" {
-					family = "ipv6"
-				}
-				selectedAt = time.Now()
-			case switchDue && serverOnline && cfg.WGEndpointIPv4 != "" && cfg.WGEndpointIPv6 != "":
-				if family == "ipv4" {
-					family = "ipv6"
-				} else {
+			if fullRefreshDue {
+				switch {
+				case cfg.tunnelConfig(family).Endpoint == "":
 					family = "ipv4"
+					if cfg.WGEndpointIPv4 == "" {
+						family = "ipv6"
+					}
+					selectedAt = time.Now()
+				case switchDue && serverOnline && cfg.WGEndpointIPv4 != "" && cfg.WGEndpointIPv6 != "":
+					if family == "ipv4" {
+						family = "ipv6"
+					} else {
+						family = "ipv4"
+					}
+					selectedAt = time.Now()
 				}
-				selectedAt = time.Now()
+			}
+			if wakeRemaining > 0 {
+				if a.relayCursorActive.Load() {
+					wakeRemaining = 0
+					wakeC = nil
+				} else {
+					wakeRemaining--
+					if wakeRemaining > 0 {
+						delay := 2 * time.Second
+						if wakeRemaining == 1 {
+							delay = 3 * time.Second
+						}
+						resetWakeTimer(delay)
+					} else {
+						wakeC = nil
+					}
+				}
 			}
 		}
+		// Publish fresh local WG + server status BEFORE delivering relay cursor demand
+		// so isWGConnectedForRelay() always sees the current tick's local tunnel state.
 		a.mu.Lock()
 		a.tunnelStatus, a.serverWG = status, remote
 		a.mu.Unlock()
+		if pendingDemand != nil {
+			a.notifyRelayCursorDemand(*pendingDemand)
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case now = <-ticker.C:
+		case <-a.statusWake:
+			now = time.Now()
+			armStreamWake()
+		case <-wakeC:
+			now = time.Now()
+			wakeC = nil
+			wakeFired = true
 		}
 	}
 }

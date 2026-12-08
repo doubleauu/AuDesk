@@ -172,6 +172,10 @@ func StartServerWithOperator(pipeName, operatorSID, apolloSessionPath string, ag
 	return s, nil
 }
 
+func (s *Server) ApolloSession() *syswin.ApolloWebSession {
+	return &s.apollo
+}
+
 func (s *Server) Close() error {
 	s.cancelPendingRestart()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -409,6 +413,9 @@ func (s *Server) handleHookEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.agent.LogBuffer().Info("hook", "%s: %s", ev.Event, core.SanitizeLogMessage(ev.Message))
+	if ev.Event == "lock_cancel" {
+		s.agent.NotifyStreamActivity()
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

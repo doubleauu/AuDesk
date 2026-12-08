@@ -30,8 +30,10 @@ import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.binding.video.PerfOverlayListener;
 import com.limelight.nvstream.NvConnection;
+import com.limelight.nvstream.AuDeskRelayCursorSource;
 import com.limelight.nvstream.AuDeskStreamReporter;
 import com.limelight.nvstream.ApolloP2P;
+import com.limelight.nvstream.ApolloRouteSelector;
 import com.limelight.nvstream.ApolloRouteStore;
 import com.limelight.nvstream.NvConnectionListener;
 import com.limelight.nvstream.StreamConfiguration;
@@ -144,6 +146,7 @@ import com.limelight.binding.input.cursor.CapturedTouchpadHandler;
 import com.limelight.binding.input.cursor.CursorGeometrySnapshot;
 import com.limelight.binding.input.cursor.LocalCursorOverlayView;
 import com.limelight.binding.input.cursor.PointerSpeedSetting;
+import com.limelight.binding.input.cursor.RemoteCursorSource;
 import com.limelight.binding.input.cursor.RemoteCursorStateTracker;
 import com.limelight.binding.input.cursor.SoftCursorShape;
 import com.limelight.binding.input.cursor.VirtualCursorEngine;
@@ -169,6 +172,10 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     private final RemoteCursorStateTracker remoteCursor = new RemoteCursorStateTracker();
     private final Handler remoteCursorHandler = new Handler(Looper.getMainLooper());
     private final Runnable expireRemoteCursor = this::renderRemoteCursor;
+    private RemoteCursorSource activeRemoteCursorSource;
+    private RemoteCursorSource.Listener activeRemoteCursorListener;
+    private AuDeskRelayCursorSource relayCursorSource;
+    private ApolloRouteSelector.RouteStep activeStreamRouteStep;
     private boolean remoteCursorResumed;
     private boolean remoteCursorEligible;
     private CursorGeometrySnapshot cursorGeometrySnapshot;
@@ -3644,6 +3651,14 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     }
 
     private void stopRouteReporter() {
+        if (relayCursorSource != null) {
+            if (activeRemoteCursorSource == relayCursorSource) {
+                detachActiveRemoteCursorSource();
+            } else {
+                relayCursorSource.detach();
+            }
+            relayCursorSource = null;
+        }
         if (routeReporter != null) {
             routeReporter.close();
             routeReporter = null;
@@ -3854,12 +3869,13 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
                 connected = true;
                 connecting = false;
-                syncRemoteCursor();
                 String streamRoute = getIntent().getStringExtra(EXTRA_AUDESK_STREAM_ROUTE);
+                activeStreamRouteStep = parseStreamRouteStep(streamRoute);
                 if (streamRoute != null && routeReporter == null && !isFinishing() && !isDestroyed()) {
                     routeReporter = AuDeskStreamReporter.start(ApolloRouteStore.findByCert(serverCert),
                             streamRoute, PlatformBinding.getCryptoProvider(Game.this), decoderRenderer);
                 }
+                syncRemoteCursor();
                 updatePipAutoEnter();
 
                 // Hide the mouse cursor now after a short delay.
@@ -4451,8 +4467,59 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         syncRemoteCursor();
     }
 
+    private static ApolloRouteSelector.RouteStep parseStreamRouteStep(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        try {
+            return ApolloRouteSelector.RouteStep.valueOf(raw);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    private boolean hasRemoteCursorTransport() {
+        if (p2pBridge != null) {
+            return true;
+        }
+        return AuDeskRelayCursorSource.isEligibleRoute(activeStreamRouteStep) &&
+                ApolloRouteStore.findByCert(serverCert) != null;
+    }
+
+    private RemoteCursorSource resolveRemoteCursorSource() {
+        if (p2pBridge != null) {
+            return p2pBridge.asCursorSource();
+        }
+        if (!AuDeskRelayCursorSource.isEligibleRoute(activeStreamRouteStep)) {
+            return null;
+        }
+        if (relayCursorSource == null) {
+            relayCursorSource = AuDeskRelayCursorSource.create(
+                    ApolloRouteStore.findByCert(serverCert),
+                    activeStreamRouteStep,
+                    PlatformBinding.getCryptoProvider(Game.this),
+                    routeReporter);
+        }
+        return relayCursorSource;
+    }
+
+    private void detachActiveRemoteCursorSource() {
+        RemoteCursorSource current = activeRemoteCursorSource;
+        activeRemoteCursorSource = null;
+        activeRemoteCursorListener = null;
+        if (current != null) {
+            current.detach();
+            remoteCursor.resetSource();
+        }
+    }
+
+    private boolean shouldKeepP2PCursorAttached() {
+        return p2pBridge != null && connected && prefConfig != null &&
+                prefConfig.experimentalVirtualCursor && virtualCursorModeSelected;
+    }
+
     private boolean canPresentRemoteCursor() {
-        return p2pBridge != null && connected && virtualCursorActive && remoteCursorResumed &&
+        return hasRemoteCursorTransport() && connected && virtualCursorActive && remoteCursorResumed &&
                 hasWindowFocus() && (gameMenuCallbacks == null || !gameMenuCallbacks.isMenuOpen());
     }
 
@@ -4460,29 +4527,62 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         boolean wasEligible = remoteCursorEligible;
         remoteCursorEligible = canPresentRemoteCursor();
         if (!remoteCursorEligible) {
-            if (wasEligible && p2pBridge != null) p2pBridge.discardPendingCursorSnapshots();
-            remoteCursor.reset();
-        } else if (!wasEligible) {
-            ApolloP2P bridge = p2pBridge;
-            bridge.discardPendingCursorSnapshots();
-            bridge.setCursorListener(remoteCursorHandler, new ApolloP2P.CursorListener() {
-                @Override
-                public void onSnapshot(long generation, long seq, boolean visible, int shapeId, long receivedAt) {
-                    if (bridge == p2pBridge && canPresentRemoteCursor() &&
-                            remoteCursor.accept(generation, seq, visible, shapeId, receivedAt,
-                                    SystemClock.uptimeMillis())) {
-                        renderRemoteCursor();
-                    }
+            if (p2pBridge != null && activeRemoteCursorSource != null &&
+                    activeRemoteCursorSource != relayCursorSource && shouldKeepP2PCursorAttached()) {
+                // Keep the single-slot P2P QUIC cursor stream open across transient menu/focus
+                // transitions so rapid toggling never races host slot release; only drop pending state.
+                if (wasEligible) {
+                    activeRemoteCursorSource.discardPending();
                 }
+                remoteCursor.reset();
+            } else {
+                // Detach HTTPS relay immediately on any non-presentable state, and detach P2P when
+                // soft cursor mode is actually turned off or the stream disconnects.
+                detachActiveRemoteCursorSource();
+                remoteCursor.reset();
+            }
+        } else if (!wasEligible || activeRemoteCursorSource == null) {
+            if (p2pBridge != null && activeRemoteCursorSource != null &&
+                    activeRemoteCursorSource != relayCursorSource && shouldKeepP2PCursorAttached()) {
+                // Re-entering presentable state on an already-attached P2P stream.
+                activeRemoteCursorSource.discardPending();
+            } else {
+                RemoteCursorSource source = resolveRemoteCursorSource();
+                if (source != null) {
+                    boolean switchedSource = activeRemoteCursorSource != null && activeRemoteCursorSource != source;
+                    detachActiveRemoteCursorSource();
+                    if (switchedSource) {
+                        remoteCursor.resetSource();
+                    }
+                    activeRemoteCursorSource = source;
+                    source.discardPending();
+                    final RemoteCursorSource.Listener[] holder = new RemoteCursorSource.Listener[1];
+                    RemoteCursorSource.Listener listener = new RemoteCursorSource.Listener() {
+                        @Override
+                        public void onSnapshot(long generation, long seq, boolean visible, int shapeId,
+                                               long receivedAt, String sourceEpoch, boolean allowHide,
+                                               boolean allowSamePosition) {
+                            if (holder[0] == activeRemoteCursorListener && source == activeRemoteCursorSource &&
+                                    canPresentRemoteCursor() &&
+                                    remoteCursor.accept(sourceEpoch, generation, seq, visible, shapeId,
+                                            receivedAt, SystemClock.uptimeMillis(), allowHide, allowSamePosition)) {
+                                renderRemoteCursor();
+                            }
+                        }
 
-                @Override
-                public void onUnavailable() {
-                    if (bridge == p2pBridge) {
-                        remoteCursor.reset();
-                        renderRemoteCursor();
-                    }
+                        @Override
+                        public void onUnavailable() {
+                            if (holder[0] == activeRemoteCursorListener && source == activeRemoteCursorSource) {
+                                remoteCursor.reset();
+                                renderRemoteCursor();
+                            }
+                        }
+                    };
+                    holder[0] = listener;
+                    activeRemoteCursorListener = listener;
+                    source.attach(remoteCursorHandler, listener);
                 }
-            });
+            }
         }
         renderRemoteCursor();
     }

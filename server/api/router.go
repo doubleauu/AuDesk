@@ -47,8 +47,9 @@ type Server struct {
 	pairReplay *protocol.ReplayCache
 	pairLimit  *ipRateLimiter
 	adminLimit *ipRateLimiter
-	p2p        *p2pDirectory
-	hostMu     sync.RWMutex
+	p2p         *p2pDirectory
+	relayCursor *relayCursorDirectory
+	hostMu      sync.RWMutex
 	lanMu      sync.RWMutex
 	lan        map[string]lanEntry
 	mux        *http.ServeMux
@@ -71,8 +72,9 @@ func NewServer(cfg Config, st *store.Store, wgController wg.Controller, forwarde
 		pairReplay: protocol.NewReplayCache(protocol.MaxReplayEntries, 2*protocol.TimeWindowSeconds+1),
 		pairLimit:  newIPRateLimiter(12, time.Minute, 4096),
 		adminLimit: newIPRateLimiter(10, time.Minute, 1024),
-		p2p:        newP2PDirectory(),
-		lan:        make(map[string]lanEntry), mux: http.NewServeMux(), nowFunc: time.Now,
+		p2p:         newP2PDirectory(),
+		relayCursor: newRelayCursorDirectory(),
+		lan:         make(map[string]lanEntry), mux: http.NewServeMux(), nowFunc: time.Now,
 	}
 	s.registerRoutes()
 	return s
@@ -96,6 +98,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v2/hosts/{hostId}/clients/{clientId}", s.handleRevokeClient)
 	s.mux.HandleFunc("DELETE /api/v2/hosts/{hostId}/clients/self", s.handleRevokeSelf)
 	s.mux.HandleFunc("PUT /api/v2/hosts/{hostId}/clients/self/stream", s.handleReportClientStream)
+	s.mux.HandleFunc("POST /api/v2/hosts/{hostId}/clients/self/cursor/poll", s.handleRelayCursorPoll)
+	s.mux.HandleFunc("PUT /api/v2/hosts/{hostId}/cursor/producer", s.handleRelayCursorProducer)
 	s.mux.HandleFunc("PUT /api/v2/hosts/{hostId}/lan", s.handlePublishLAN)
 	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/lan", s.handleGetLAN)
 	s.mux.HandleFunc("GET /api/v2/hosts/{hostId}/p2p/inbox", s.handleP2PInbox)
@@ -118,14 +122,17 @@ func (s *Server) handleReportClientStream(w http.ResponseWriter, r *http.Request
 	if len(body) > 512 || json.Unmarshal(body, &report) != nil ||
 		(report.Route != "p2p" && report.Route != "direct" && report.Route != "relay_ipv4" && report.Route != "relay_ipv6") ||
 		(report.FrameLossBP != nil && (*report.FrameLossBP < 0 || *report.FrameLossBP > 10000)) ||
-		(report.ControlRTTMS != nil && (*report.ControlRTTMS < 0 || *report.ControlRTTMS > 60000)) {
+		(report.ControlRTTMS != nil && (*report.ControlRTTMS < 0 || *report.ControlRTTMS > 60000)) ||
+		(report.CursorStreamID != "" && (!protocol.IsRelayRoute(report.Route) || !protocol.IsRelayCursorID(report.CursorStreamID))) {
 		writeError(w, http.StatusBadRequest, "invalid stream sample")
 		return
 	}
+	cursorStreamID := report.CursorStreamID
 	if !s.store.ReportClientStream(host.HostID, fingerprint, report) {
 		writeError(w, http.StatusUnauthorized, "client authorization not found")
 		return
 	}
+	s.relayCursor.RecordStreamReport(host.HostID, fingerprint, report.Route, cursorStreamID, s.nowFunc())
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -180,6 +187,7 @@ func (s *Server) handleRotateHost(w http.ResponseWriter, r *http.Request) {
 		s.writeHostMutationError(w, err)
 		return
 	}
+	s.relayCursor.RevokeHost(hostID)
 	writeJSON(w, http.StatusOK, s.enrollResponse(host, newToken))
 
 }
@@ -340,6 +348,7 @@ func (s *Server) revokeClient(w http.ResponseWriter, hostID, clientID string) {
 		return
 	}
 	s.p2p.revoke(hostID, clientID)
+	s.relayCursor.RevokeClient(hostID, clientID)
 	writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
 }
 

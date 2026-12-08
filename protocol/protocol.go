@@ -102,10 +102,11 @@ type ClientSummary struct {
 
 // ClientStreamReport carries a current client-side sample without network addresses.
 type ClientStreamReport struct {
-	Route        string `json:"route"`
-	FrameLossBP  *int   `json:"frame_loss_bp,omitempty"`
-	ControlRTTMS *int   `json:"control_rtt_ms,omitempty"`
-	ObservedAt   int64  `json:"observed_at,omitempty"`
+	Route          string `json:"route"`
+	FrameLossBP    *int   `json:"frame_loss_bp,omitempty"`
+	ControlRTTMS   *int   `json:"control_rtt_ms,omitempty"`
+	ObservedAt     int64  `json:"observed_at,omitempty"`
+	CursorStreamID string `json:"cursor_stream_id,omitempty"`
 }
 
 type ListClientsResponse struct {
@@ -285,12 +286,13 @@ func SanitizeLabel(s string, maxLen int) (string, error) {
 }
 
 type HostStatusResponse struct {
-	WGLatestHandshake int64  `json:"wg_latest_handshake"`
-	WGConnected       bool   `json:"wg_connected"`
-	WGEndpointIPv4    string `json:"wg_endpoint_ipv4,omitempty"`
-	WGEndpointIPv6    string `json:"wg_endpoint_ipv6,omitempty"`
-	RelayIPv4         string `json:"relay_ipv4,omitempty"`
-	RelayIPv6         string `json:"relay_ipv6,omitempty"`
-	RelayPortOffset   int    `json:"relay_port_offset,omitempty"`
-	WGMTU             int    `json:"wg_mtu,omitempty"`
+	WGLatestHandshake int64              `json:"wg_latest_handshake"`
+	WGConnected       bool               `json:"wg_connected"`
+	WGEndpointIPv4    string             `json:"wg_endpoint_ipv4,omitempty"`
+	WGEndpointIPv6    string             `json:"wg_endpoint_ipv6,omitempty"`
+	RelayIPv4         string             `json:"relay_ipv4,omitempty"`
+	RelayIPv6         string             `json:"relay_ipv6,omitempty"`
+	RelayPortOffset   int                `json:"relay_port_offset,omitempty"`
+	WGMTU             int                `json:"wg_mtu,omitempty"`
+	RelayCursor       *RelayCursorDemand `json:"relay_cursor,omitempty"`
 }

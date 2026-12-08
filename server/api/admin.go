@@ -556,6 +556,7 @@ func (s *Server) handleAdminDeleteHost(w http.ResponseWriter, r *http.Request) {
 	delete(s.lan, hostID)
 	s.lanMu.Unlock()
 	s.p2p.revoke(hostID, "")
+	s.relayCursor.RevokeHost(hostID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

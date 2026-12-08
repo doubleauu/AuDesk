@@ -261,6 +261,41 @@ func (s *ApolloWebSession) ConnectedClients(ctx context.Context) (int, error) {
 	return active, nil
 }
 
+// ConnectedClientFingerprints joins Apollo's live connected UUIDs to local
+// installed client certificate fingerprints. When the local pairing index and
+// live client set disagree, exact is false so callers never guess identity.
+func (s *ApolloWebSession) ConnectedClientFingerprints(ctx context.Context) (map[string]string, bool, error) {
+	clients, err := s.listClients(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	live := make(map[string]bool, len(clients))
+	connectedUUID := make(map[string]bool, len(clients))
+	for _, client := range clients {
+		live[client.UUID] = true
+		if client.Connected != nil && *client.Connected {
+			connectedUUID[client.UUID] = true
+		}
+	}
+	index, err := apolloPairingIndex(ApolloInstallDir())
+	if err != nil {
+		return nil, false, err
+	}
+	if !sameClientPairs(index, live) {
+		return nil, false, nil
+	}
+	out := make(map[string]string)
+	for fp, ids := range index {
+		for _, id := range ids {
+			if connectedUUID[id] {
+				out[strings.ToLower(fp)] = id
+				break
+			}
+		}
+	}
+	return out, true, nil
+}
+
 func (s *ApolloWebSession) DriverState(ctx context.Context) (string, error) {
 	var result struct {
 		Status bool `json:"status"`

@@ -332,6 +332,7 @@ func main() {
 
 	reconcileCtx, stopReconcile := context.WithCancel(context.Background())
 	defer stopReconcile()
+	go handler.RunRelayCursorSweeper(reconcileCtx)
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()

@@ -50,6 +50,37 @@ public class RemoteCursorStateTrackerTest {
         assertDefault();
     }
 
+    @Test
+    public void relayHiddenSnapshotAlwaysFallsBackToVisibleArrow() {
+        assertTrue(tracker.accept("epoch-1", 1, 1, true, 32513, 1000, 1000, false));
+        assertSame(SoftCursorShape.IBEAM, tracker.getShape());
+        assertTrue(tracker.isVisible());
+
+        // Relay transport sets allowHide=false so hidden snapshots render as visible arrow.
+        assertTrue(tracker.accept("epoch-1", 1, 2, false, 32649, 1050, 1050, false));
+        assertDefault();
+
+        // Same epoch still enforces monotonic replay boundary.
+        assertFalse(tracker.accept("epoch-1", 1, 2, true, 32649, 1060, 1060, false));
+        assertDefault();
+
+        // New sourceEpoch resets monotonic boundary after control-plane restart or re-grant.
+        assertTrue(tracker.accept("epoch-2", 1, 1, true, 32649, 1100, 1100, false));
+        assertSame(SoftCursorShape.HAND, tracker.getShape());
+        assertTrue(tracker.isVisible());
+
+        // Explicit resync after transient fallback allows re-presenting the same validated position,
+        // while strictly older snapshots remain rejected.
+        tracker.reset();
+        assertDefault();
+        assertFalse(tracker.accept("epoch-2", 1, 1, true, 32649, 1150, 1150, false, false));
+        assertTrue(tracker.accept("epoch-2", 1, 1, true, 32649, 1160, 1160, false, true));
+        assertSame(SoftCursorShape.HAND, tracker.getShape());
+        assertTrue(tracker.accept("epoch-2", 1, 2, true, 32513, 1170, 1170, false, false));
+        assertFalse(tracker.accept("epoch-2", 1, 1, true, 32649, 1180, 1180, false, true));
+        assertSame(SoftCursorShape.IBEAM, tracker.getShape());
+    }
+
     private void assertDefault() {
         assertSame(SoftCursorShape.ARROW, tracker.getShape());
         assertTrue(tracker.isVisible());
