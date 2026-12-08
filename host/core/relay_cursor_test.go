@@ -426,3 +426,50 @@ func TestRelayCursorMidStreamToggleDiscoveredWithoutNewHookEvent(t *testing.T) {
 		t.Fatal("mid-stream soft cursor toggle was not discovered by active-stream fast poll")
 	}
 }
+
+func TestAgentProbeLocalStreamActiveCoalescedAndInvalidated(t *testing.T) {
+	var probeCalls atomic.Int32
+	var active atomic.Bool
+	active.Store(true)
+
+	cfgPath := writeTestHostConfig(t, "http://127.0.0.1:1", "0123456789abcdef", "host_secret_token_0123456789")
+	agent, err := NewAgent(AgentOptions{
+		TunnelManager:    &stubTunnelManager{},
+		ConfigPath:       cfgPath,
+		LANProbePort:     49219,
+		AllowHTTPForTest: true,
+		ProbeLocalStreamActive: func() bool {
+			probeCalls.Add(1)
+			return active.Load()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Stop()
+
+	// Multiple rapid probes within the short 500ms window must coalesce to a single underlying call.
+	for i := 0; i < 5; i++ {
+		if !agent.probeLocalStreamActive() {
+			t.Fatal("expected active stream")
+		}
+	}
+	if got := probeCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced probe call, got %d", got)
+	}
+
+	// NotifyStreamActivity() must invalidate the cache immediately and signal lanStreamChange.
+	active.Store(false)
+	agent.NotifyStreamActivity()
+	select {
+	case <-agent.lanStreamChange:
+	default:
+		t.Fatal("NotifyStreamActivity did not signal lanStreamChange")
+	}
+	if agent.probeLocalStreamActive() {
+		t.Fatal("cache was not invalidated after NotifyStreamActivity")
+	}
+	if got := probeCalls.Load(); got != 2 {
+		t.Fatalf("expected 2nd probe call after invalidation, got %d", got)
+	}
+}

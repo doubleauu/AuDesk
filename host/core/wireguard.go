@@ -94,10 +94,10 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 		wakeC = wakeTimer.C
 	}
 	armStreamWake := func() {
-		if !a.relayCursorEnabled() || a.relayCursorActive.Load() || wakeRemaining > 0 {
+		if !a.relayCursorEnabled() || a.relayCursorActive.Load() || a.lanCursorActive.Load() || wakeRemaining > 0 {
 			return
 		}
-		if a.opts.ProbeLocalStreamActive != nil && !a.opts.ProbeLocalStreamActive() {
+		if a.opts.ProbeLocalStreamActive != nil && !a.probeLocalStreamActive() {
 			return
 		}
 		// Bounded 3-shot probe window (~0.8s, ~2.8s, ~5.8s) so a newly started
@@ -149,20 +149,20 @@ func (a *Agent) wgLoop(ctx context.Context, cfg HostConfig) {
 		}
 		localStreamActive := false
 		if a.opts.ProbeLocalStreamActive != nil {
-			localStreamActive = a.opts.ProbeLocalStreamActive()
+			localStreamActive = a.probeLocalStreamActive()
 			if localStreamActive && !prevStreamActive {
 				armStreamWake()
 			}
 			prevStreamActive = localStreamActive
 		}
 		activeStreamFastPoll := a.relayCursorEnabled() && localStreamActive &&
-			status.Running && status.Connected && !a.relayCursorActive.Load()
+			status.Running && status.Connected && !a.relayCursorActive.Load() && !a.lanCursorActive.Load()
 		switchDue := cfg.WGPrivateKey != "" && cfg.WGEndpointFamily == "auto" &&
 			cfg.WGEndpointIPv4 != "" && cfg.WGEndpointIPv6 != "" &&
 			!status.Connected && time.Since(selectedAt) >= 45*time.Second
 		eventStatusDue := wakeFired && (wakeRemaining > 0 || activeStreamFastPoll)
 		wakeFired = false
-		if a.relayCursorActive.Load() {
+		if a.relayCursorActive.Load() || a.lanCursorActive.Load() {
 			wakeRemaining = 0
 			wakeC = nil
 			eventStatusDue = false

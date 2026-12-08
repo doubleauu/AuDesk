@@ -329,10 +329,16 @@ public class ServerHelper {
                 if (route != null && route.bridge != null) {
                     intent.putExtra(Game.EXTRA_AUDESK_P2P_TICKET, route.bridge.park());
                 }
+                PreferenceConfiguration launchPrefs = PreferenceConfiguration.readPreferences(parent);
+                String lanTicket = attachLanTicketIfEnabled(
+                        intent,
+                        route != null ? route.lanHandoff : null,
+                        launchPrefs.experimentalVirtualCursor);
                 try {
                     parent.startActivity(intent);
                 } catch (RuntimeException failure) {
                     if (route != null && route.bridge != null) route.bridge.close();
+                    if (lanTicket != null) com.limelight.nvstream.AuDeskLanCursorHandoff.take(lanTicket);
                     throw failure;
                 }
                 notifyDone.run();
@@ -340,6 +346,27 @@ public class ServerHelper {
         }, "Apollo route preparation");
         cancelHandle.attachThread(worker);
         worker.start();
+    }
+
+    /**
+     * Parks the LAN cursor handoff ticket ONLY when experimentalVirtualCursor is enabled,
+     * and attaches it to the inner Game intent if wrapped in ExternalDisplayControlActivity.
+     */
+    public static String attachLanTicketIfEnabled(Intent startIntent,
+                                                  com.limelight.nvstream.AuDeskLanCursorHandoff handoff,
+                                                  boolean experimentalVirtualCursor) {
+        if (startIntent == null || handoff == null || !experimentalVirtualCursor) {
+            return null;
+        }
+        Intent inner = startIntent.getParcelableExtra(ExternalDisplayControlActivity.EXTRA_LAUNCH_INTENT);
+        String ticket = handoff.park();
+        if (inner != null) {
+            inner.putExtra(Game.EXTRA_AUDESK_LAN_TICKET, ticket);
+            startIntent.putExtra(ExternalDisplayControlActivity.EXTRA_LAUNCH_INTENT, inner);
+        } else {
+            startIntent.putExtra(Game.EXTRA_AUDESK_LAN_TICKET, ticket);
+        }
+        return ticket;
     }
 
     @MainThread

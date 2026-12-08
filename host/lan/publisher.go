@@ -25,6 +25,7 @@ const (
 	ProbeMessageSize = ProbePrefixSize + sha256.Size // 52 bytes
 	ScanInterval     = 5 * time.Second
 	PublishInterval  = 20 * time.Second
+	DefaultKeyTTL    = 30 * time.Minute
 )
 
 var excludedAdapterTokens = []string{
@@ -185,11 +186,13 @@ func SelectCandidate(preferredAlias string) (*InterfaceCandidate, error) {
 type PublishFunc func(ctx context.Context, req protocol.LanRoutePublish) error
 
 // Publisher watches the active LAN interface, runs the authenticated UDP 49017
-// probe responder, and publishes updates to audesk-server.
+// probe responder (and optional LAN cursor channel), and publishes updates to audesk-server.
 type Publisher struct {
 	udpPort int
+	keyTTL  time.Duration
 	publish PublishFunc
 	logFn   func(level, msg string)
+	cursor  CursorConfig
 
 	mu            sync.RWMutex
 	preferredName string
@@ -198,22 +201,31 @@ type Publisher struct {
 }
 
 type activeBinding struct {
-	candidate InterfaceCandidate
-	key       []byte
-	keyB64    string
-	conn      *net.UDPConn
-	done      chan struct{}
+	candidate    InterfaceCandidate
+	key          []byte
+	keyB64       string
+	keyCreatedAt time.Time
+	conn         *net.UDPConn
+	done         chan struct{}
+	cursorCh     chan lanCursorPacket
+	cursorDone   chan struct{}
 }
 
 func NewPublisher(udpPort int, preferredAlias string, publish PublishFunc, logFn func(level, msg string)) *Publisher {
+	return NewPublisherWithCursor(udpPort, preferredAlias, publish, logFn, CursorConfig{})
+}
+
+func NewPublisherWithCursor(udpPort int, preferredAlias string, publish PublishFunc, logFn func(level, msg string), cursor CursorConfig) *Publisher {
 	if udpPort <= 0 {
 		udpPort = protocol.DefaultProbePort
 	}
 	return &Publisher{
 		udpPort:       udpPort,
+		keyTTL:        DefaultKeyTTL,
 		preferredName: preferredAlias,
 		publish:       publish,
 		logFn:         logFn,
+		cursor:        cursor,
 	}
 }
 
@@ -267,7 +279,8 @@ func (p *Publisher) syncOnce(ctx context.Context, lastPublish *time.Time) {
 
 	rebound := false
 	ipv6Changed := false
-	if cur == nil || cur.candidate.IP != cand.IP || cur.candidate.Prefix != cand.Prefix || cur.candidate.Name != cand.Name {
+	keyExpired := cur != nil && p.keyTTL > 0 && time.Since(cur.keyCreatedAt) >= p.keyTTL
+	if cur == nil || keyExpired || cur.candidate.IP != cand.IP || cur.candidate.Prefix != cand.Prefix || cur.candidate.Name != cand.Name {
 		p.closeBinding()
 		b, err := p.startBinding(*cand)
 		if err != nil {
@@ -329,11 +342,19 @@ func (p *Publisher) startBinding(cand InterfaceCandidate) (*activeBinding, error
 		return nil, err
 	}
 	b := &activeBinding{
-		candidate: cand,
-		key:       key,
-		keyB64:    base64.RawURLEncoding.EncodeToString(key),
-		conn:      conn,
-		done:      make(chan struct{}),
+		candidate:    cand,
+		key:          key,
+		keyB64:       base64.RawURLEncoding.EncodeToString(key),
+		keyCreatedAt: time.Now(),
+		conn:         conn,
+		done:         make(chan struct{}),
+	}
+	if p.cursor.enabled() {
+		if keys, err := protocol.DeriveLanCursorKeys(key); err == nil {
+			b.cursorCh = make(chan lanCursorPacket, lanCursorPacketQueueSize)
+			b.cursorDone = make(chan struct{})
+			go serveLANCursor(conn, keys, p.cursor, b.cursorCh, b.cursorDone)
+		}
 	}
 	go serveLANProbes(b)
 	return b, nil
@@ -348,6 +369,10 @@ func (p *Publisher) closeBinding() {
 	if b != nil {
 		_ = b.conn.Close()
 		<-b.done
+		if b.cursorCh != nil {
+			close(b.cursorCh)
+			<-b.cursorDone
+		}
 	}
 }
 
@@ -377,7 +402,7 @@ func serveLANProbes(b *activeBinding) {
 			}
 			continue
 		}
-		if n != ProbeMessageSize || src == nil || src.Port == 0 {
+		if src == nil || src.Port == 0 || (n != ProbeMessageSize && n != protocol.LanCursorControlSize) {
 			continue
 		}
 		peerAddr, ok := netip.AddrFromSlice(src.IP)
@@ -386,6 +411,20 @@ func serveLANProbes(b *activeBinding) {
 		}
 		peerAddr = peerAddr.Unmap()
 		if !peerAddr.Is4() || !IsRFC1918(peerAddr) || peerAddr == b.candidate.IP || !subnet.Contains(peerAddr) {
+			continue
+		}
+		if n == protocol.LanCursorControlSize {
+			if b.cursorCh != nil && protocol.IsLanCursorClientHeader(buf[:n]) {
+				var pkt lanCursorPacket
+				pkt.src = *src
+				pkt.peerIP = peerAddr
+				copy(pkt.data[:], buf[:n])
+				// Non-blocking handoff ensures LAN cursor traffic can never stall APQ1/APR1 probing.
+				select {
+				case b.cursorCh <- pkt:
+				default:
+				}
+			}
 			continue
 		}
 		reply, valid := ComputeProbeReply(buf[:n], b.key)

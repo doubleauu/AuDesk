@@ -57,10 +57,18 @@ type Agent struct {
 	opts          AgentOptions
 	logs          *LogBuffer
 	httpClient    *http.Client
-	lanPub        *lan.Publisher
+	lanPub            *lan.Publisher
 	statusWake        chan struct{}
+	lanStreamChange   chan struct{}
 	relayDemandCh     chan protocol.RelayCursorDemand
 	relayCursorActive atomic.Bool
+	lanCursorActive   atomic.Bool
+
+	streamProbeMu     sync.Mutex
+	streamProbeEpoch  uint64
+	streamProbeValid  bool
+	streamProbeActive bool
+	streamProbeAt     time.Time
 
 	cfgWriteMu sync.Mutex // Serializes config mutations + disk persistence + worker restart (#18)
 
@@ -132,14 +140,15 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 
 	a := &Agent{
-		opts:          opts,
-		logs:          logs,
-		cfg:           cfg,
-		cfgVersion:    1,
-		rootCtx:       rootCtx,
-		rootCancel:    rootCancel,
-		statusWake:    make(chan struct{}, 1),
-		relayDemandCh: make(chan protocol.RelayCursorDemand, 1),
+		opts:            opts,
+		logs:            logs,
+		cfg:             cfg,
+		cfgVersion:      1,
+		rootCtx:         rootCtx,
+		rootCancel:      rootCancel,
+		statusWake:      make(chan struct{}, 1),
+		lanStreamChange: make(chan struct{}, 1),
+		relayDemandCh:   make(chan protocol.RelayCursorDemand, 1),
 		httpClient: &http.Client{
 			Transport:     baseTransport,
 			Timeout:       12 * time.Second,
@@ -151,8 +160,17 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 	if opts.SandboxMode {
 		a.tunnel = hostwg.NewDryRun(filepath.Dir(CredentialsPathFor(opts.ConfigPath)))
 	}
-	a.lanPub = lan.NewPublisher(opts.LANProbePort, cfg.WlanAlias, a.publishLAN, func(level, msg string) {
+	var lanStreamProbe func() bool
+	if opts.ProbeLocalStreamActive != nil {
+		lanStreamProbe = a.probeLocalStreamActive
+	}
+	a.lanPub = lan.NewPublisherWithCursor(opts.LANProbePort, cfg.WlanAlias, a.publishLAN, func(level, msg string) {
 		a.logs.Log(level, "lan", "%s", msg)
+	}, lan.CursorConfig{
+		CursorSource:    opts.CursorSource,
+		IsStreamActive:  lanStreamProbe,
+		OnActiveChanged: a.lanCursorActive.Store,
+		StreamChange:    a.lanStreamChange,
 	})
 	return a, nil
 }

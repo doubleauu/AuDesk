@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	defaultRelayCursorMinInterval = 50 * time.Millisecond
-	defaultRelayCursorKeepalive   = 2 * time.Second
-	defaultRelayCursorActivePoll  = 2 * time.Second
+	defaultRelayCursorMinInterval   = 50 * time.Millisecond
+	defaultRelayCursorKeepalive     = 2 * time.Second
+	defaultRelayCursorActivePoll    = 2 * time.Second
+	defaultLocalStreamProbeCacheTTL = 500 * time.Millisecond
 )
 
 // RelaySessionCheck identifies a client intent requesting relay cursor sync.
@@ -39,10 +40,50 @@ func (a *Agent) relayCursorEnabled() bool {
 	return a.opts.CursorSource != nil && a.opts.RelaySessionVerifier != nil
 }
 
-// NotifyStreamActivity wakes the WireGuard status loop so a newly started
-// relay stream discovers pending cursor demand within ~1-2 seconds instead of
-// waiting for the 30-second idle status cadence.
+// probeLocalStreamActive coalesces redundant host-local stream-activity probes
+// (wgLoop, LAN 1s sweep, LAN 2s renew) within a short window while staying
+// immediately invalidated whenever NotifyStreamActivity() reports a hook edge.
+func (a *Agent) probeLocalStreamActive() bool {
+	if a.opts.ProbeLocalStreamActive == nil {
+		return false
+	}
+	a.streamProbeMu.Lock()
+	if a.streamProbeValid && time.Since(a.streamProbeAt) < defaultLocalStreamProbeCacheTTL {
+		active := a.streamProbeActive
+		a.streamProbeMu.Unlock()
+		return active
+	}
+	epoch := a.streamProbeEpoch
+	a.streamProbeMu.Unlock()
+
+	active := a.opts.ProbeLocalStreamActive()
+
+	a.streamProbeMu.Lock()
+	if a.streamProbeEpoch == epoch {
+		a.streamProbeActive = active
+		a.streamProbeAt = time.Now()
+		a.streamProbeValid = true
+	}
+	a.streamProbeMu.Unlock()
+	return active
+}
+
+// NotifyStreamActivity invalidates the cached stream-activity probe, notifies
+// the LAN cursor loop for prompt stream-end cleanup, and wakes the WireGuard
+// status loop so a newly started relay stream discovers pending cursor demand
+// within ~1-2 seconds instead of waiting for the 30-second idle status cadence.
 func (a *Agent) NotifyStreamActivity() {
+	a.streamProbeMu.Lock()
+	a.streamProbeEpoch++
+	a.streamProbeValid = false
+	a.streamProbeMu.Unlock()
+
+	if a.lanStreamChange != nil {
+		select {
+		case a.lanStreamChange <- struct{}{}:
+		default:
+		}
+	}
 	if a.statusWake == nil {
 		return
 	}

@@ -30,6 +30,8 @@ import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.binding.video.PerfOverlayListener;
 import com.limelight.nvstream.NvConnection;
+import com.limelight.nvstream.AuDeskLanCursorHandoff;
+import com.limelight.nvstream.AuDeskLanCursorSource;
 import com.limelight.nvstream.AuDeskRelayCursorSource;
 import com.limelight.nvstream.AuDeskStreamReporter;
 import com.limelight.nvstream.ApolloP2P;
@@ -175,6 +177,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     private RemoteCursorSource activeRemoteCursorSource;
     private RemoteCursorSource.Listener activeRemoteCursorListener;
     private AuDeskRelayCursorSource relayCursorSource;
+    private AuDeskLanCursorHandoff lanCursorHandoff;
+    private AuDeskLanCursorSource lanCursorSource;
     private ApolloRouteSelector.RouteStep activeStreamRouteStep;
     private boolean remoteCursorResumed;
     private boolean remoteCursorEligible;
@@ -300,6 +304,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     public static final String EXTRA_PORT_OFFSET = "ApolloPortOffset";
     public static final String EXTRA_AUDESK_STREAM_ROUTE = "AuDeskStreamRoute";
     public static final String EXTRA_AUDESK_P2P_TICKET = "AuDeskP2PTicket";
+    public static final String EXTRA_AUDESK_LAN_TICKET = "AuDeskLanTicket";
     public static final String EXTRA_APOLLO_HTTP_PORT = "ApolloHttpPort";
     public static final String EXTRA_PORT = "Port";
     public static final String EXTRA_HTTPS_PORT = "HttpsPort";
@@ -620,6 +625,10 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 return;
             }
             p2pBridge.watchNetwork(this);
+        }
+        String lanTicket = getIntent().getStringExtra(EXTRA_AUDESK_LAN_TICKET);
+        if (lanTicket != null) {
+            lanCursorHandoff = AuDeskLanCursorHandoff.take(lanTicket);
         }
         int portOffset = getIntent().getIntExtra(EXTRA_PORT_OFFSET, 0);
         int apolloHttpPort = getIntent().getIntExtra(EXTRA_APOLLO_HTTP_PORT, 0);
@@ -3659,6 +3668,15 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             }
             relayCursorSource = null;
         }
+        if (lanCursorSource != null) {
+            if (activeRemoteCursorSource == lanCursorSource) {
+                detachActiveRemoteCursorSource();
+            } else {
+                lanCursorSource.detach();
+            }
+            lanCursorSource = null;
+        }
+        lanCursorHandoff = null;
         if (routeReporter != null) {
             routeReporter.close();
             routeReporter = null;
@@ -4482,6 +4500,9 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         if (p2pBridge != null) {
             return true;
         }
+        if (activeStreamRouteStep == ApolloRouteSelector.RouteStep.DIRECT && lanCursorHandoff != null) {
+            return true;
+        }
         return AuDeskRelayCursorSource.isEligibleRoute(activeStreamRouteStep) &&
                 ApolloRouteStore.findByCert(serverCert) != null;
     }
@@ -4489,6 +4510,15 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     private RemoteCursorSource resolveRemoteCursorSource() {
         if (p2pBridge != null) {
             return p2pBridge.asCursorSource();
+        }
+        if (activeStreamRouteStep == ApolloRouteSelector.RouteStep.DIRECT) {
+            if (lanCursorSource == null && lanCursorHandoff != null) {
+                lanCursorSource = AuDeskLanCursorSource.create(
+                        lanCursorHandoff,
+                        ApolloRouteStore.findByCert(serverCert),
+                        PlatformBinding.getCryptoProvider(Game.this));
+            }
+            return lanCursorSource;
         }
         if (!AuDeskRelayCursorSource.isEligibleRoute(activeStreamRouteStep)) {
             return null;
@@ -4528,7 +4558,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         remoteCursorEligible = canPresentRemoteCursor();
         if (!remoteCursorEligible) {
             if (p2pBridge != null && activeRemoteCursorSource != null &&
-                    activeRemoteCursorSource != relayCursorSource && shouldKeepP2PCursorAttached()) {
+                    activeRemoteCursorSource != relayCursorSource &&
+                    activeRemoteCursorSource != lanCursorSource && shouldKeepP2PCursorAttached()) {
                 // Keep the single-slot P2P QUIC cursor stream open across transient menu/focus
                 // transitions so rapid toggling never races host slot release; only drop pending state.
                 if (wasEligible) {
@@ -4536,14 +4567,15 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 }
                 remoteCursor.reset();
             } else {
-                // Detach HTTPS relay immediately on any non-presentable state, and detach P2P when
-                // soft cursor mode is actually turned off or the stream disconnects.
+                // Detach LAN UDP / HTTPS relay immediately on any non-presentable state, and detach P2P
+                // when soft cursor mode is actually turned off or the stream disconnects.
                 detachActiveRemoteCursorSource();
                 remoteCursor.reset();
             }
         } else if (!wasEligible || activeRemoteCursorSource == null) {
             if (p2pBridge != null && activeRemoteCursorSource != null &&
-                    activeRemoteCursorSource != relayCursorSource && shouldKeepP2PCursorAttached()) {
+                    activeRemoteCursorSource != relayCursorSource &&
+                    activeRemoteCursorSource != lanCursorSource && shouldKeepP2PCursorAttached()) {
                 // Re-entering presentable state on an already-attached P2P stream.
                 activeRemoteCursorSource.discardPending();
             } else {

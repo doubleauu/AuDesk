@@ -176,18 +176,25 @@ public final class ApolloRouteSelector {
         public final String description;
         public final int portOffset;
         public final ApolloP2P bridge;
+        public final AuDeskLanCursorHandoff lanHandoff;
 
         public Selection(ComputerDetails.AddressTuple address, RouteStep step, int portOffset) {
-            this(address, step, portOffset, null);
+            this(address, step, portOffset, null, null);
         }
 
         Selection(ComputerDetails.AddressTuple address, RouteStep step, int portOffset, ApolloP2P bridge) {
+            this(address, step, portOffset, bridge, null);
+        }
+
+        Selection(ComputerDetails.AddressTuple address, RouteStep step, int portOffset,
+                  ApolloP2P bridge, AuDeskLanCursorHandoff lanHandoff) {
             this.address = address;
             this.httpsPort = address.port - 5;
             this.step = step;
             this.description = step.defaultDescription;
             this.portOffset = portOffset;
             this.bridge = bridge;
+            this.lanHandoff = lanHandoff;
         }
 
         public NvHTTP openHttp(String clientId, X509Certificate cert, LimelightCryptoProvider identity) throws IOException {
@@ -345,12 +352,16 @@ public final class ApolloRouteSelector {
                     }
                     return result;
                 }
-                ComputerDetails.AddressTuple address = step == RouteStep.DIRECT
+                VerifiedLan verifiedLan = step == RouteStep.DIRECT
                         ? verifyLan(lan, profile.apolloHttpPort, cancel)
+                        : null;
+                ComputerDetails.AddressTuple address = step == RouteStep.DIRECT
+                        ? (verifiedLan == null ? null : verifiedLan.address)
                         : profile.getRelayAddress(step == RouteStep.RELAY_IPV6);
                 if (address != null) {
                     T result = operation.run(new Selection(address, step,
-                            step == RouteStep.DIRECT ? 0 : profile.getRelayPortOffset()));
+                            step == RouteStep.DIRECT ? 0 : profile.getRelayPortOffset(),
+                            null, verifiedLan == null ? null : verifiedLan.handoff));
                     if (isCancelledOrInterrupted(cancel)) return null;
                     if (result != null) {
                         synchronized (ipv6Failures) {
@@ -475,15 +486,54 @@ public final class ApolloRouteSelector {
         if (isCancelledOrInterrupted(cancelHandle)) throw new InterruptedIOException("Apollo route cancelled");
     }
 
-    private static ComputerDetails.AddressTuple verifyLan(JSONObject lan, int httpPort,
-                                                          CancelHandle cancel) throws Exception {
+    private static final class VerifiedLan {
+        final ComputerDetails.AddressTuple address;
+        final AuDeskLanCursorHandoff handoff;
+
+        VerifiedLan(ComputerDetails.AddressTuple address, AuDeskLanCursorHandoff handoff) {
+            this.address = address;
+            this.handoff = handoff;
+        }
+    }
+
+    private static VerifiedLan verifyLan(JSONObject lan, int httpPort,
+                                         CancelHandle cancel) throws Exception {
         if (lan == null || !lan.optBoolean("available", false)) return null;
         String address = lan.optString("ipv4", "");
         int expires = lan.optInt("expires_in", 0);
         if (!isPrivateIpv4(address) || lan.optInt("udp_port", 0) != HEALTH_PORT ||
                 expires <= 0 || expires > 75) return null;
-        verifyUdp(address, HEALTH_PORT, decodeCanonicalBase64(lan.getString("probe_key"), 32), cancel);
-        return new ComputerDetails.AddressTuple(address, httpPort);
+        byte[] key = decodeCanonicalBase64(lan.getString("probe_key"), 32);
+        long expiresAtElapsedMs = SystemClock.elapsedRealtime() + expires * 1000L;
+        verifyUdp(address, HEALTH_PORT, key, cancel);
+        return new VerifiedLan(
+                new ComputerDetails.AddressTuple(address, httpPort),
+                new AuDeskLanCursorHandoff(address, HEALTH_PORT, key, expiresAtElapsedMs));
+    }
+
+    static AuDeskLanCursorHandoff queryVerifiedLanHandoff(ApolloRouteStore.Profile profile,
+                                                          LimelightCryptoProvider identity,
+                                                          String expectedIpv4,
+                                                          CancelHandle cancelHandle) {
+        if (profile == null || identity == null || !isPrivateIpv4(expectedIpv4) ||
+                isCancelledOrInterrupted(cancelHandle)) {
+            return null;
+        }
+        try {
+            JSONObject lan = queryLanV2(profile, identity, cancelHandle);
+            if (lan == null || !lan.optBoolean("available", false)) return null;
+            String address = lan.optString("ipv4", "");
+            int expires = lan.optInt("expires_in", 0);
+            if (!expectedIpv4.equals(address) || lan.optInt("udp_port", 0) != HEALTH_PORT ||
+                    expires <= 0 || expires > 75) {
+                return null;
+            }
+            byte[] key = decodeCanonicalBase64(lan.getString("probe_key"), 32);
+            long expiresAtElapsedMs = SystemClock.elapsedRealtime() + expires * 1000L;
+            return new AuDeskLanCursorHandoff(address, HEALTH_PORT, key, expiresAtElapsedMs);
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private static final class RouteAuthorizationException extends IOException {}
