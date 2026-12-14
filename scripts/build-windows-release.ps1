@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Version = '0.2.9',
+    [ValidatePattern('^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Version = '0.3.0',
     [string]$OutputDirectory,
     [string]$WireGuardBundleDir = (Join-Path $env:ProgramFiles 'WireGuard'),
     [string]$IsccPath,

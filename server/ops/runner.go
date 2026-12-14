@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"audesk/server/deploy"
@@ -83,6 +82,7 @@ func RunPending(ctx context.Context, cfg RunnerConfig) error {
 
 	startedAt := time.Now().Unix()
 	status := OpsStatus{
+		Sanitized: true,
 		Available: true,
 		ID:        req.ID,
 		Action:    req.Action,
@@ -112,7 +112,7 @@ func RunPending(ctx context.Context, cfg RunnerConfig) error {
 	writeLog("Starting ops task id=%s action=%s", req.ID, req.Action)
 	saveStatus()
 
-	runErr := executeTask(ctx, cfg, req, logFile, writeLog, func(msg, resolvedTag string) {
+	runErr := executeTask(ctx, cfg, req, writeLog, func(msg, resolvedTag string) {
 		status.Message = msg
 		if resolvedTag != "" {
 			status.TargetTag = resolvedTag
@@ -120,6 +120,9 @@ func RunPending(ctx context.Context, cfg RunnerConfig) error {
 		saveStatus()
 	})
 
+	if runErr != nil {
+		writeLog("Failed: %s", FailureSummary(runErr))
+	}
 	_ = logFile.Sync()
 	_ = logFile.Close()
 	matchGroupReadable(cfg.DataDir, logPath)
@@ -127,8 +130,8 @@ func RunPending(ctx context.Context, cfg RunnerConfig) error {
 	status.FinishedAt = time.Now().Unix()
 	if runErr != nil {
 		status.State = "failed"
-		status.Error = runErr.Error()
-		status.Message = "任务执行失败（若已触及系统文件，部署脚本已尝试自动回滚）"
+		status.Error = FailureSummary(runErr)
+		status.Message = "运维任务未完成"
 	} else {
 		status.State = "succeeded"
 		status.Error = ""
@@ -146,18 +149,17 @@ func executeTask(
 	ctx context.Context,
 	cfg RunnerConfig,
 	req OpsRequest,
-	logWriter io.Writer,
 	writeLog func(string, ...any),
 	updateProgress func(msg, resolvedTag string),
 ) error {
 	deployCfg, err := ReadDeployEnv(cfg.DeployEnvPath)
 	if err != nil {
-		return fmt.Errorf("读取 %s 失败: %w", cfg.DeployEnvPath, err)
+		return failure("读取部署配置失败", err)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "audesk-ops-*")
 	if err != nil {
-		return err
+		return failure("创建暂存目录失败", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
@@ -176,7 +178,10 @@ func executeTask(
 
 		resolved, err := cfg.Release.ResolveRelease(ctx, req.TargetTag, deployCfg.Mirror, deployCfg.ReleaseRepo, deployCfg.CNBRepo)
 		if err != nil {
-			return err
+			return failure("解析版本或校验清单失败", err)
+		}
+		if !isUpgrade(resolved.Tag) {
+			return failure("没有更新的稳定版，未执行部署", nil)
 		}
 		writeLog("Resolved release %s (source=%s sha256=%s)", resolved.Tag, resolved.Source, resolved.SHA256)
 		updateProgress(fmt.Sprintf("正在下载并校验 %s…", resolved.Tag), resolved.Tag)
@@ -184,7 +189,7 @@ func executeTask(
 		serverBin = filepath.Join(tmpDir, serverAssetName)
 		dlSource, err := cfg.Release.DownloadVerifiedServer(ctx, resolved, serverBin)
 		if err != nil {
-			return err
+			return failure("下载或 SHA-256 校验失败", err)
 		}
 		serverSHA = resolved.SHA256
 		writeLog("Downloaded and verified %s from %s", serverAssetName, dlSource)
@@ -195,8 +200,7 @@ func executeTask(
 		var extracted bytes.Buffer
 		extractCmd.Stdout = &extracted
 		if err := extractCmd.Run(); err != nil || !bytes.HasPrefix(extracted.Bytes(), []byte("#!/usr/bin/env bash")) {
-			writeLog("Target binary %s does not export embedded deploy-vps.sh (%v); aborting upgrade", resolved.Tag, err)
-			return fmt.Errorf("目标版本 %s 不包含内嵌部署脚本（不支持 Web 面板整机升级），已中止以免丢失管理面板", resolved.Tag)
+			return failure("目标程序未能导出有效部署脚本，已中止", err)
 		}
 		scriptBytes = extracted.Bytes()
 		writeLog("Extracted embedded deploy-vps.sh from %s (%d bytes)", resolved.Tag, len(scriptBytes))
@@ -204,44 +208,42 @@ func executeTask(
 
 	case "apply_config":
 		if req.DeployConfig == nil {
-			return errors.New("missing deploy_config payload")
+			return failure("缺少部署配置", nil)
 		}
 		merged, err := MergeEditableDeployConfig(deployCfg, *req.DeployConfig)
 		if err != nil {
-			return err
+			return failure("部署配置校验失败", err)
 		}
 		deployCfg = merged
 		serverBin = cfg.ServerBinaryPath
 		serverSHA, err = sha256File(serverBin)
 		if err != nil {
-			return fmt.Errorf("校验当前服务端程序失败: %w", err)
+			return failure("当前程序校验失败", err)
 		}
 		scriptBytes = cfg.FallbackScript
-		writeLog("Applying updated VPS deployment config (https=%s public_url=%s http_port=%d mirror=%s)",
-			deployCfg.HTTPSMode, deployCfg.PublicURL, deployCfg.HTTPPort, deployCfg.Mirror)
+		writeLog("Applying updated VPS deployment config")
 		updateProgress("正在应用 VPS 部署配置…", "")
 
 	default:
-		return fmt.Errorf("unsupported ops action %q", req.Action)
+		return failure("不支持该运维操作", nil)
 	}
 
 	if len(scriptBytes) == 0 {
-		return errors.New("embedded deploy-vps.sh is empty")
+		return failure("找不到内嵌部署脚本", nil)
 	}
 	scriptPath := filepath.Join(tmpDir, "deploy-vps.sh")
 	if err := os.WriteFile(scriptPath, scriptBytes, 0700); err != nil {
-		return err
+		return failure("部署脚本暂存失败", err)
 	}
 
 	args := append([]string{scriptPath}, BuildDeployArgs(deployCfg, serverBin, serverSHA)...)
-	writeLog("Running bash deploy-vps.sh %s", strings.Join(args[1:], " "))
+	writeLog("Running deploy-vps.sh")
 
 	cmd := cfg.ExecCommand(ctx, "bash", args...)
-	cmd.Stdout = logWriter
-	cmd.Stderr = logWriter
+	var report deployReport
+	cmd.Stderr = &report
 	if err := cmd.Run(); err != nil {
-		writeLog("deploy-vps.sh exited with error: %v", err)
-		return fmt.Errorf("部署脚本执行失败: %w", err)
+		return report.failure(err)
 	}
 	writeLog("deploy-vps.sh completed successfully")
 	return nil

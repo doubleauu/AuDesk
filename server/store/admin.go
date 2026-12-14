@@ -16,7 +16,15 @@ import (
 
 var ErrNotFound = errors.New("host not found")
 
+func (rc RuntimeConfig) RetentionDays() int {
+	if rc.HistoryDays == 0 {
+		return 30
+	}
+	return rc.HistoryDays
+}
+
 type RuntimeConfig struct {
+	HistoryDays    int      `json:"history_days,omitempty"`
 	AllowEnroll    *bool    `json:"allow_enroll,omitempty"`
 	P2PEnabled     *bool    `json:"p2p_enabled,omitempty"`
 	P2PSTUN        []string `json:"p2p_stun,omitempty"`
@@ -25,8 +33,8 @@ type RuntimeConfig struct {
 
 func (rc RuntimeConfig) Clone() RuntimeConfig {
 	out := RuntimeConfig{
-		DefaultPairTTL: rc.DefaultPairTTL,
-		P2PSTUN:        slices.Clone(rc.P2PSTUN),
+		HistoryDays: rc.HistoryDays, DefaultPairTTL: rc.DefaultPairTTL,
+		P2PSTUN: slices.Clone(rc.P2PSTUN),
 	}
 	if rc.AllowEnroll != nil {
 		v := *rc.AllowEnroll
@@ -77,8 +85,16 @@ func (s *Store) loadRuntimeConfig() error {
 	return nil
 }
 
+func ValidateRuntimeConfig(rc RuntimeConfig) error {
+	_, err := sanitizeRuntimeConfig(rc)
+	return err
+}
+
 func sanitizeRuntimeConfig(rc RuntimeConfig) (RuntimeConfig, error) {
 	out := rc.Clone()
+	if out.RetentionDays() < 7 || out.RetentionDays() > 365 {
+		return RuntimeConfig{}, errors.New("统计保留期须为 7 至 365 天")
+	}
 	if out.DefaultPairTTL != 0 {
 		if out.DefaultPairTTL < int(minPairTTL.Seconds()) || out.DefaultPairTTL > int(maxPairTTL.Seconds()) {
 			return RuntimeConfig{}, fmt.Errorf("default_pair_ttl must be between %d and %d", int(minPairTTL.Seconds()), int(maxPairTTL.Seconds()))
@@ -194,6 +210,18 @@ func (s *Store) ListAdminHosts() []AdminHostSnapshot {
 	return out
 }
 
+var ErrStreaming = errors.New("主机正在串流，请结束串流后再调整端口")
+
+func (s *Store) streamingLocked(h *HostRecord) bool {
+	since := s.nowFunc().Unix() - 15
+	for _, c := range h.Clients {
+		if c != nil && c.stream != nil && c.stream.ObservedAt >= since {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) AdminUpdateHost(hostID string, update HostUpdate, change NetworkChange) (*HostRecord, error) {
 	if !protocol.IsHexID(hostID, 16) {
 		return nil, ErrNotFound
@@ -229,6 +257,9 @@ func (s *Store) AdminUpdateHost(hostID string, update HostUpdate, change Network
 		return nil, ErrNotFound
 	}
 
+	if (update.PortSlot != nil && *update.PortSlot != existing.PortSlot || update.ApolloHTTPPort != nil && *update.ApolloHTTPPort != existing.ApolloHTTPPort) && s.streamingLocked(existing) {
+		return nil, ErrStreaming
+	}
 	updated := *cloneHost(existing)
 	if update.Name != nil {
 		updated.Name = cleanName
@@ -296,6 +327,9 @@ func (s *Store) AdminSwapHostSlots(hostIDA, hostIDB string, syncAll func([]HostR
 	}
 	if first.WGPublicKey == "" || second.WGPublicKey == "" {
 		return errors.New("both hosts must have active WireGuard assignments")
+	}
+	if s.streamingLocked(first) || s.streamingLocked(second) {
+		return ErrStreaming
 	}
 	if first.PortSlot == second.PortSlot {
 		return nil

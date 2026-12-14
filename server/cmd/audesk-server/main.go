@@ -24,6 +24,7 @@ import (
 	"audesk/server/gost"
 	"audesk/server/ops"
 	"audesk/server/store"
+	"audesk/server/version"
 	"audesk/server/wg"
 )
 
@@ -135,7 +136,7 @@ func main() {
 			DataDir:       *dataDir,
 			DeployEnvPath: *deployEnvPath,
 		}); err != nil {
-			log.Fatalf("ops task failed: %v", err)
+			log.Fatalf("Ops failed: %s", ops.FailureSummary(err))
 		}
 		os.Exit(0)
 	}
@@ -309,7 +310,14 @@ func main() {
 
 	buildInfo, _ := debug.ReadBuildInfo()
 	revision := resolveRevision(buildRev, buildInfo)
+	history, historyErr := api.OpenHistory(*dataDir)
+	if historyErr != nil {
+		log.Printf("Admin history unavailable (%s), continuing without statistics", api.HistoryErrorKind(historyErr))
+	} else {
+		defer history.Close()
+	}
 	handler := api.NewServer(api.Config{
+		History:   history,
 		PublicURL: *publicURL, Revision: revision, WGInterface: *wgIface, WGPort: *wgPort,
 		WGServerPublicKey: publicKey, WGSubnet: subnet, RelayIPv4: cleanV4, RelayIPv6: cleanV6,
 		TrustedProxyCIDRs: parseCIDRs(*trustedProxies),
@@ -332,6 +340,11 @@ func main() {
 
 	reconcileCtx, stopReconcile := context.WithCancel(context.Background())
 	defer stopReconcile()
+	if history != nil {
+		done := make(chan struct{})
+		go func() { defer close(done); handler.RunHistory(reconcileCtx) }()
+		defer func() { stopReconcile(); <-done }()
+	}
 	go handler.RunRelayCursorSweeper(reconcileCtx)
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
@@ -359,7 +372,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("AuDesk server v%s revision=%s HTTP API listening on %s (WireGuard UDP %d)", protocol.Version, revision, *httpAddr, *wgPort)
+		log.Printf("AuDesk server v%s revision=%s HTTP API listening on %s (WireGuard UDP %d)", version.Current, revision, *httpAddr, *wgPort)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}

@@ -53,3 +53,24 @@ test('formatting helpers render bytes, duration, routes, firewall, and ops state
     /47990/,
   );
 });
+
+test('upgrade guard requires a newer stable version after a negative latest check', () => {
+  const can = (target) => helpers.canStartUpgrade(true, target, '0.3.0-rc.2', true);
+  for (const tag of ['', 'latest', 'v0.2.9', 'v0.3.0-rc.3', 'v01.0.0']) assert.equal(can(tag), false);
+  assert.equal(can('v0.3.0'), true);
+  assert.equal(helpers.canStartUpgrade(true, 'v0.3.0', '0.3.0', false), false);
+  assert.equal(helpers.canStartUpgrade(false, 'v1.0.0', '0.3.0', false), false);
+});
+
+test('control panel destination matches Caddy port and proxy origin', () => {
+  const get = (partial) => helpers.adminDestination({ https_mode: 'caddy', ...partial }, 'https://old.example');
+  assert.equal(get({ domain: 'new.example', https_port: 8443 }), 'https://new.example:8443/admin/');
+  assert.equal(get({ domain: '2001:db8::1' }), 'https://[2001:db8::1]/admin/');
+  assert.equal(get({ public_url: 'https://old.example:8443', https_port: 443 }), '');
+  assert.equal(get({ public_url: 'https://new.example:8443', https_mode: 'proxy' }), 'https://new.example:8443/admin/');
+  assert.equal(get({ public_url: 'http://new.example' }), '');
+});
+
+test('a measured zero is distinct from a missing chart sample', () => {
+  assert.notEqual(helpers.chartOpacity(0), helpers.chartOpacity(null));
+});

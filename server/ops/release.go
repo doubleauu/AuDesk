@@ -135,11 +135,14 @@ func (c *ReleaseClient) CheckUpdate(ctx context.Context, currentVersion, mirror,
 	if cnbRepo == "" {
 		cnbRepo = DefaultCNBRepo
 	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
 	resolved, err := c.ResolveRelease(ctx, "latest", mirror, releaseRepo, cnbRepo)
 	if err != nil {
 		return UpdateInfo{}, err
 	}
-	available := compareVersions(currentVersion, resolved.Version) < 0
+	_, stable, ok := parseVersionTuple(resolved.Version)
+	available := ok && stable && compareVersions(currentVersion, resolved.Version) < 0
 	return UpdateInfo{
 		CurrentVersion: currentVersion,
 		LatestVersion:  resolved.Version,
@@ -149,6 +152,24 @@ func (c *ReleaseClient) CheckUpdate(ctx context.Context, currentVersion, mirror,
 		SHA256:         resolved.SHA256,
 		CheckedAt:      time.Now().Unix(),
 	}, nil
+}
+
+// Reserve time for a second mirror if the preferred source stalls.
+func (c *ReleaseClient) latestStable(ctx context.Context, source, releaseRepo, cnbRepo string, reserveFallback bool) (string, string, error) {
+	if deadline, ok := ctx.Deadline(); ok && reserveFallback {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+	}
+	tag, err := c.latestTag(ctx, source, releaseRepo, cnbRepo)
+	if err != nil {
+		return "", "", err
+	}
+	if _, stable, ok := parseVersionTuple(tag); !ok || !stable {
+		return "", "", errors.New("未找到有效稳定版本")
+	}
+	digest, err := c.fetchServerDigest(ctx, source, tag, releaseRepo, cnbRepo)
+	return tag, digest, err
 }
 
 func (c *ReleaseClient) ResolveRelease(ctx context.Context, tagOrLatest, mirror, releaseRepo, cnbRepo string) (ResolvedRelease, error) {
@@ -167,15 +188,10 @@ func (c *ReleaseClient) ResolveRelease(ctx context.Context, tagOrLatest, mirror,
 	var resolvedTag, resolvedSource, sha string
 	var errs []error
 	if tag == "latest" {
-		for _, src := range order {
-			foundTag, err := c.latestTag(ctx, src, releaseRepo, cnbRepo)
+		for i, src := range order {
+			foundTag, digest, err := c.latestStable(ctx, src, releaseRepo, cnbRepo, i+1 < len(order))
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", src, err))
-				continue
-			}
-			digest, err := c.fetchServerDigest(ctx, src, foundTag, releaseRepo, cnbRepo)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("%s manifest: %w", src, err))
 				continue
 			}
 			// If CNB is behind GitHub when mirror=cnb, check GitHub too when both are in order.

@@ -28,6 +28,7 @@
         当前使用首次启动自动生成的初始密码，可在 VPS 执行 <code>sudo cat /var/lib/audesk/admin-password.txt</code> 查看，登录后建议在「配置管理」修改。
       </p>
       <p class="form-error" id="loginError" hidden></p>
+      <button class="btn full" type="button" id="retryLogout" hidden>重试退出</button>
       <button class="btn primary full" type="submit" id="btnLogin">登录面板</button>
     </form>
   </div>
@@ -50,13 +51,17 @@
           <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5"/><path d="M5.5 13.5h5M8 11v2.5"/></svg>
           主机与端口
         </a>
+        <a href="#history">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2v12h12M4 10l3-4 3 2 4-6"/></svg>
+          历史统计
+        </a>
         <a href="#config">
           <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/></svg>
           配置管理
         </a>
         <a href="#upgrade">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12V3.5M4.5 6.8 8 3.3l3.5 3.5M2.5 13.5h11"/></svg>
-          系统升级
+          运维中心
         </a>
       </nav>
       <div class="rail-foot">
@@ -94,6 +99,14 @@
               <button class="btn primary" type="button" id="btnSyncNetwork">手动对账</button>
             </div>
           </header>
+          <div class="metrics" id="liveTiles">
+            <div>今日流量<strong id="todayBytes">—</strong></div>
+            <div>本月流量<strong id="monthBytes">—</strong></div>
+            <div>接收速率<strong id="rxRate">—</strong></div>
+            <div>发送速率<strong id="txRate">—</strong></div>
+          </div>
+          <div class="resource-list" id="resources"></div>
+          <p class="hint" id="sampleNote" role="status">等待首个 WireGuard 样本…</p>
           <div class="facts" id="ovFacts">
             <div><span>服务端版本</span><strong id="ovVersion">--</strong></div>
             <div><span>运行时长</span><strong id="ovUptime">--</strong></div>
@@ -158,6 +171,36 @@
         </section>
       </section>
 
+      <section class="page-view" id="history" tabindex="-1" hidden>
+        <header class="page-head">
+          <div><h1>历史统计</h1><p>按北京时间汇总，包含当前小时或今天</p></div>
+          <div class="actions filters">
+            <select id="historyHost" aria-label="选择主机"><option value="">全部主机</option></select>
+            <select id="historySpan" aria-label="时间范围"><option value="24h">近 24 小时</option><option value="7d">近 7 天</option><option value="30d">近 30 天</option></select>
+            <button class="btn" id="historyRefresh">刷新</button>
+          </div>
+        </header>
+        <p class="hint" id="historyNote" role="status"></p>
+        <section class="card" id="trendCard">
+          <div class="metrics" id="totals"></div>
+          <header class="section-head"><h2>分时趋势</h2>
+            <select id="metric" aria-label="统计指标">
+              <option value="traffic">双向流量</option><option value="Rx">接收流量</option><option value="Tx">发送流量</option>
+              <option value="duration">串流时长</option><option value="Online">在线时长</option>
+              <option value="RTT">平均控制延迟</option><option value="Loss">平均丢帧率</option>
+            </select>
+          </header>
+          <p class="chart-value" id="chartValue" aria-live="polite"></p>
+          <div class="chart" id="chart" role="group" aria-label="逐时段数据，选择柱形查看数值"></div>
+          <div class="axis" id="axis"></div>
+        </section>
+        <section class="card" id="routeCard">
+          <h2>串流路由占比</h2>
+          <div class="route-list" id="routes"></div>
+          <p class="hint">时长按相邻上报估算，多设备同时串流会累加。P2P 成功率按首次激活的信令会话计算。在线时长按最近 3 分钟内有握手估算，多台主机会累加。</p>
+          <p class="hint">仅统计 VPS 采到的 WireGuard 收发增量，包含隧道开销。局域网和 P2P 直连视频不经过 VPS。无样本的时段不代表实际用量为零。</p>
+        </section>
+      </section>
       <!-- TAB 3: CONFIG -->
       <section class="page-view" id="config" tabindex="-1" hidden>
         <header class="page-head">
@@ -202,6 +245,12 @@
             <div class="field narrow">
               <label for="cfgPairTTL">配对码默认有效期（秒，60–600）</label>
               <input id="cfgPairTTL" type="number" min="60" max="600" step="10">
+              <small class="hint">仅用于未指定时长的请求。Windows v0.2.9 / v0.3.0 固定请求 300 秒。</small>
+            </div>
+            <div class="field narrow">
+              <label for="cfgDays">历史与操作记录保留天数</label>
+              <input id="cfgDays" type="number" min="7" max="365" required>
+              <small class="hint">7–365 天。每小时清理过期数据，缩短后无法恢复已清理的记录。</small>
             </div>
             <div class="form-actions">
               <button class="btn primary" type="submit" id="btnSaveRuntime">保存热配置</button>
@@ -308,7 +357,7 @@
                 <input id="depDomain" type="text" placeholder="留空则跟随 Public URL">
               </div>
               <div class="field">
-                <label for="depHTTPSPort">Caddy HTTPS 端口</label>
+                <label for="depHTTPSPort">Caddy HTTPS 端口（留空恢复 443，与公网地址联动）</label>
                 <input id="depHTTPSPort" type="number" min="1" max="65535" placeholder="443">
               </div>
             </div>
@@ -354,10 +403,19 @@
       <section class="page-view" id="upgrade" tabindex="-1" hidden>
         <header class="page-head">
           <div>
-            <h1>系统升级</h1>
+            <h1>运维中心</h1>
             <p>拉取并 SHA-256 校验目标 Release，直接升级整个 VPS 组件（服务端、GOST、防火墙、systemd 与 Caddy 配置）。</p>
           </div>
         </header>
+
+        <section class="card">
+          <header class="section-head">
+            <div><h2>服务检查</h2><p id="checksTime">正在检查服务…</p></div>
+            <button class="btn" type="button" id="refreshChecks">重新检查</button>
+          </header>
+          <div class="actions" id="checks" role="status"></div>
+          <p class="hint" id="streamWarning">重启或更改端口前，请在宿主机确认 Apollo 空闲且串流 UDP 端口未占用。</p>
+        </section>
 
         <div class="callout warn" id="upgradeOpsMissing" hidden>
           <div>
@@ -405,8 +463,18 @@
               <button class="btn" type="button" id="btnRefreshOps">刷新状态</button>
             </div>
           </div>
+          <a class="btn" id="nextAdmin" rel="noreferrer" hidden>打开变更后的管理入口</a>
           <p class="form-error" id="opsErrorLine" hidden></p>
           <pre class="log-box" id="opsLogBox">暂无任务日志。</pre>
+        </section>
+        <section class="card">
+          <header class="section-head"><div><h2>运行配置快照</h2><p>保留最近 10 份。只含注册开关、P2P、配对有效期与保留天数，恢复前自动备份当前值。</p></div>
+          <button class="btn" id="saveSnapshot">创建快照</button></header>
+          <div id="snapshots"></div>
+        </section>
+        <section class="card">
+          <header class="section-head"><div><h2>最近管理操作</h2><p>显示最近 30 次请求，已受理的任务请查看上方执行结果。</p></div><button class="btn" id="refreshActions">刷新</button></header>
+          <div id="actionList"></div>
         </section>
       </section>
     </main>
@@ -423,7 +491,7 @@
       <div class="callout warn" id="editHostStreamWarn" hidden>
         <div>
           <strong>该主机当前检测到活跃串流</strong>
-          <p>修改槽位端口会立即切换 GOST 转发端口，可能导致当前中转串流短暂断开（重连即自动切换新端口）。</p>
+          <p>检测到活跃串流时无法更改槽位，请先结束串流。仍可修改主机名。</p>
         </div>
       </div>
       <div class="field">

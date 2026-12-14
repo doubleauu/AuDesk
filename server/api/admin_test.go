@@ -89,6 +89,10 @@ func TestAdminPanelEndToEnd(t *testing.T) {
 	var relSrv *httptest.Server
 	relSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/gh-latest":
+			_, _ = w.Write([]byte(`{"tag_name":"v0.2.8"}`))
+		case "/gh/download/v0.2.8/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  audesk-server-linux-amd64\n", fakeHex)
 		case "/cnb/latest":
 			http.Redirect(w, r, relSrv.URL+"/cnb/tag/v9.9.9", http.StatusFound)
 		case "/cnb/download/v9.9.9/SHA256SUMS.txt":
@@ -114,7 +118,13 @@ func TestAdminPanelEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	history, err := OpenHistory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer history.Close()
 	srv := NewServer(Config{
+		History:           history,
 		PublicURL:         "https://remote.example.com",
 		Revision:          "abc12345",
 		WGInterface:       "wg-audesk",
@@ -200,6 +210,9 @@ func TestAdminPanelEndToEnd(t *testing.T) {
 	if code := doAdminJSON(t, adminClient, "POST", ts.URL+"/admin/api/login", true, map[string]string{"password": "wrong"}, nil); code != 401 {
 		t.Fatalf("wrong login = %d", code)
 	}
+	if code := doAdminJSON(t, adminClient, "GET", ts.URL+"/admin/api/history", false, nil, nil); code != 401 {
+		t.Fatal(code)
+	}
 	// Correct login succeeds.
 	if code := doAdminJSON(t, adminClient, "POST", ts.URL+"/admin/api/login", true, map[string]string{"password": initialPw}, nil); code != 200 {
 		t.Fatalf("valid login = %d", code)
@@ -209,6 +222,41 @@ func TestAdminPanelEndToEnd(t *testing.T) {
 		t.Fatalf("missing csrf = %d", code)
 	}
 
+	if code := doAdminJSON(t, adminClient, "HEAD", ts.URL+"/admin/api/maintenance", false, nil, nil); code != 200 {
+		t.Fatal(code)
+	}
+	if _, b, err := history.maintenance(t.Context()); err != nil || len(b) != 0 {
+		t.Fatal("HEAD must not create a snapshot")
+	}
+	if code := doAdminJSON(t, adminClient, "POST", ts.URL+"/admin/api/backups", false, nil, nil); code != 403 {
+		t.Fatal(code)
+	}
+	if code := doAdminJSON(t, adminClient, "POST", ts.URL+"/admin/api/backups", true, nil, nil); code != 201 {
+		t.Fatal(code)
+	}
+	if code := doAdminJSON(t, adminClient, "PUT", ts.URL+"/admin/api/runtime-config", true, map[string]int{"history_days": 366}, nil); code != 400 {
+		t.Fatal(code)
+	}
+	if code := doAdminJSON(t, adminClient, "GET", ts.URL+"/admin/api/history?span=7d", false, nil, nil); code != 200 {
+		t.Fatal(code)
+	}
+	if code := doAdminJSON(t, adminClient, "POST", ts.URL+"/admin/api/upgrade/start", true, map[string]string{"target_tag": "latest"}, nil); code != 409 {
+		t.Fatal(code)
+	}
+	if code := doAdminJSON(t, adminClient, "POST", ts.URL+"/admin/api/deploy-config/apply", true, map[string]any{}, nil); code != 409 {
+		t.Fatalf("active deploy %d", code)
+	}
+	if code := doAdminJSON(t, adminClient, "PATCH", ts.URL+"/admin/api/hosts/"+hostB.HostID, true, map[string]string{"name": "NewName"}, nil); code != 200 {
+		t.Fatal(code)
+	}
+	for _, param := range []string{"span=invalid", "host=invalid"} {
+		if code := doAdminJSON(t, adminClient, "GET", ts.URL+"/admin/api/history?"+param, false, nil, nil); code != 400 {
+			t.Fatal(code)
+		}
+	}
+	if code := doAdminJSON(t, adminClient, "GET", ts.URL+"/admin/api/history?host="+hostA.HostID, false, nil, nil); code != 200 {
+		t.Fatal(code)
+	}
 	// Fetch overview and verify WG stats, active stream, firewall ports, and lowercase reserved_ports JSON keys.
 	var overview adminOverviewResponse
 	if code := doAdminJSON(t, adminClient, "GET", ts.URL+"/admin/api/overview", false, nil, &overview); code != 200 {
@@ -236,6 +284,25 @@ func TestAdminPanelEndToEnd(t *testing.T) {
 		t.Fatalf("expected 400 rejecting apollo_http_port mutation, got %d", code)
 	}
 
+	if code := doAdminJSON(t, adminClient, "PATCH", ts.URL+"/admin/api/hosts/"+hostB.HostID, true, map[string]int{"port_slot": 2}, nil); code != 409 {
+		t.Fatalf("active slot change = %d", code)
+	}
+	if code := doAdminJSON(t, adminClient, "POST", ts.URL+"/admin/api/hosts/swap-slots", true, map[string]string{"host_id_a": hostA.HostID, "host_id_b": hostB.HostID}, nil); code != 409 {
+		t.Fatalf("active swap = %d", code)
+	}
+	// Replace the active pairing with an idle one.
+	if code := doAdminJSON(t, adminClient, "DELETE", ts.URL+"/admin/api/hosts/"+hostB.HostID+"/clients/"+clientFP, true, nil, nil); code != 200 {
+		t.Fatal(code)
+	}
+	if code := doHostJSON(t, ts.URL, "POST", "/api/v2/hosts/"+hostB.HostID+"/pair-codes", hostB.HostToken, nil, &pairCode); code != 200 {
+		t.Fatalf("create pair code = %d", code)
+	}
+	clientKey, clientPEM, clientFP = makeClientIdentity(t)
+	if code, _, _ := doClientSignedJSON(t, ts.URL, "POST", "/api/v2/pair/claim", clientKey, "", protocol.ClaimPairRequest{
+		PairCode: pairCode.PairCode, DeviceName: "Tablet-1", ClientCertPEM: clientPEM,
+	}, nil); code != 200 {
+		t.Fatalf("claim pair = %d", code)
+	}
 	// Move Host B to Slot 2 and verify Android /lan sees offset 200 immediately!
 	slot2 := 2
 	if code := doAdminJSON(t, adminClient, "PATCH", ts.URL+"/admin/api/hosts/"+hostB.HostID, true, map[string]any{
@@ -301,18 +368,73 @@ func TestAdminPanelEndToEnd(t *testing.T) {
 		t.Fatalf("admin delete host = %d", code)
 	}
 
+	for _, days := range []int{0, 6, 7, 365} {
+		var resp map[string]any
+		code := doAdminJSON(t, adminClient, "PUT", ts.URL+"/admin/api/runtime-config", true, map[string]any{"history_days": days, "p2p_enabled": false}, &resp)
+		if days < 7 && code != 400 || days >= 7 && (code != 200 || resp["history_days"] != float64(days)) {
+			t.Fatalf("days=%d status=%d", days, code)
+		}
+	}
+	var disabled adminOverviewResponse
+	if code := doAdminJSON(t, adminClient, "GET", ts.URL+"/admin/api/overview", false, nil, &disabled); code != 200 || disabled.Server.P2PEnabled || len(disabled.Server.P2PSTUN) != 2 {
+		t.Fatal("lost disabled STUN configuration")
+	}
+	restore := func(id int64) int {
+		return doAdminJSON(t, adminClient, "POST", fmt.Sprintf("%s/admin/api/backups/%d/restore", ts.URL, id), true, nil, nil)
+	}
+	if restore(999) != 404 || restore(1) != 200 || st.RuntimeConfig().RetentionDays() != 30 {
+		t.Fatal("restore failed")
+	}
+	_, copies, err := history.maintenance(t.Context())
+	if err != nil || len(copies) != 2 || restore(copies[0].ID) != 200 || st.RuntimeConfig().RetentionDays() != 365 {
+		t.Fatal("missing automatic safety copy")
+	}
+	for i := 0; i < 7; i++ {
+		if _, err := history.save(t.Context(), time.Now().Unix(), st.RuntimeConfig(), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := history.db.Exec(`UPDATE snapshots SET config='{"history_days":366}' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if restore(1) != 422 {
+		t.Fatal("invalid snapshot accepted")
+	}
+	_, copies, err = history.maintenance(t.Context())
+	if err != nil || len(copies) != 10 || copies[9].ID != 1 || copies[0].ID != 10 {
+		t.Fatal("failed restore displaced an existing snapshot")
+	}
 	// Check update & enqueue upgrade via ops API.
+	if code := doAdminJSON(t, adminClient, "POST", ts.URL+"/admin/api/upgrade/start", true, map[string]string{"mirror": "github", "target_tag": "latest"}, nil); code != 409 {
+		t.Fatalf("stale release queued: %d", code)
+	}
 	var upd ops.UpdateInfo
 	if code := doAdminJSON(t, adminClient, "GET", ts.URL+"/admin/api/upgrade/check?mirror=cnb", false, nil, &upd); code != 200 || !upd.Available || upd.Tag != "v9.9.9" {
 		t.Fatalf("upgrade check failed: code=%d upd=%+v", code, upd)
 	}
 	var opsSt ops.OpsStatus
 	if code := doAdminJSON(t, adminClient, "POST", ts.URL+"/admin/api/upgrade/start", true, map[string]string{
-		"target_tag": "v9.9.9", "mirror": "cnb",
-	}, &opsSt); code != 202 || opsSt.State != "pending" {
+		"target_tag": "latest", "mirror": "cnb",
+	}, &opsSt); code != 202 || opsSt.State != "pending" || opsSt.TargetTag != "v9.9.9" {
 		t.Fatalf("start upgrade failed: code=%d st=%+v", code, opsSt)
 	}
 
+	a, _, err := history.maintenance(t.Context())
+	if err != nil || len(a) == 0 {
+		t.Fatal("missing operations")
+	}
+	found := false
+	for _, entry := range a {
+		if entry.Operation == "DELETE /admin/api/hosts/{hostId}/clients/{clientId}" {
+			found = true
+		}
+		if strings.Contains(entry.Operation, clientFP) || strings.Contains(entry.Operation, hostB.HostID) {
+			t.Fatal("unredacted identifier")
+		}
+	}
+	if !found {
+		t.Fatal("missing registered operation")
+	}
 	// Change password revokes another session and removes initial password file.
 	jar2, _ := cookiejar.New(nil)
 	otherClient := &http.Client{Jar: jar2}

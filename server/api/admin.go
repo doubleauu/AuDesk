@@ -16,6 +16,7 @@ import (
 	"audesk/server/gost"
 	"audesk/server/ops"
 	"audesk/server/store"
+	"audesk/server/version"
 	"audesk/server/web"
 	"audesk/server/wg"
 )
@@ -69,6 +70,7 @@ type adminFirewallSummary struct {
 }
 
 type adminServerInfo struct {
+	HistoryDays            int      `json:"history_days"`
 	Version                string   `json:"version"`
 	Revision               string   `json:"revision"`
 	UptimeSec              int64    `json:"uptime_sec"`
@@ -114,6 +116,10 @@ func (s *Server) registerAdminRoutes() {
 	s.mux.HandleFunc("POST /admin/api/logout", s.handleAdminLogout)
 	s.mux.HandleFunc("POST /admin/api/password", s.requireAdmin(true, s.handleAdminChangePassword))
 
+	s.mux.HandleFunc("GET /admin/api/history", s.requireAdmin(false, s.handleHistory))
+	s.mux.HandleFunc("GET /admin/api/maintenance", s.requireAdmin(false, s.handleMaintenance))
+	s.mux.HandleFunc("POST /admin/api/backups", s.requireAdmin(true, s.handleMaintenance))
+	s.mux.HandleFunc("POST /admin/api/backups/{id}/restore", s.requireAdmin(true, s.handleMaintenance))
 	s.mux.HandleFunc("GET /admin/api/overview", s.requireAdmin(false, s.handleAdminOverview))
 	s.mux.HandleFunc("POST /admin/api/sync", s.requireAdmin(true, s.handleAdminSyncNetwork))
 	s.mux.HandleFunc("PATCH /admin/api/hosts/{hostId}", s.requireAdmin(true, s.handleAdminUpdateHost))
@@ -220,6 +226,12 @@ func (s *Server) requireAdmin(mutate bool, next http.HandlerFunc) http.HandlerFu
 			writeError(w, http.StatusForbidden, "缺少管理请求校验头")
 			return
 		}
+		if mutate && s.cfg.History != nil {
+			aw := &actionWriter{w, 200}
+			next(aw, r)
+			s.cfg.History.audit(r.Context(), s.nowFunc().Unix(), r.Pattern, aw.status)
+			return
+		}
 		next(w, r)
 	}
 }
@@ -230,7 +242,7 @@ func (s *Server) handleAdminSession(w http.ResponseWriter, r *http.Request) {
 		"authenticated":         authed,
 		"initial_password_file": s.cfg.AdminAuth.HasInitialPasswordFile(),
 		"password_env_override": s.cfg.AdminAuth.EnvOverride(),
-		"version":               protocol.Version,
+		"version":               version.Current,
 		"revision":              s.cfg.Revision,
 	})
 }
@@ -310,6 +322,13 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, _ *http.Request) {
 	rc := s.store.RuntimeConfig()
 	effectiveSTUN := s.effectiveP2PSTUN()
 
+	displaySTUN := effectiveSTUN
+	if len(displaySTUN) == 0 {
+		displaySTUN = rc.P2PSTUN
+		if len(displaySTUN) == 0 {
+			displaySTUN = s.cfg.P2PSTUN
+		}
+	}
 	defaultPairTTL := 300
 	if rc.DefaultPairTTL > 0 {
 		defaultPairTTL = rc.DefaultPairTTL
@@ -427,7 +446,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, _ *http.Request) {
 
 	writeJSON(w, http.StatusOK, adminOverviewResponse{
 		Server: adminServerInfo{
-			Version:                protocol.Version,
+			Version:                version.Current,
 			Revision:               s.cfg.Revision,
 			UptimeSec:              uptime,
 			PublicURL:              s.cfg.PublicURL,
@@ -440,7 +459,8 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, _ *http.Request) {
 			WGServerPublicKey:      s.cfg.WGServerPublicKey,
 			WGStatsAvailable:       wgOK,
 			P2PEnabled:             len(effectiveSTUN) == 2,
-			P2PSTUN:                effectiveSTUN,
+			HistoryDays:            rc.RetentionDays(),
+			P2PSTUN:                displaySTUN,
 			AllowEnroll:            rc.EnrollAllowed(),
 			DefaultPairTTL:         defaultPairTTL,
 			EnrollTokenEnvOverride: s.store.EnrollTokenEnvOverride(),
@@ -577,13 +597,23 @@ func (s *Server) handleAdminUpdateRuntimeConfig(w http.ResponseWriter, r *http.R
 		AllowEnroll    *bool    `json:"allow_enroll,omitempty"`
 		P2PEnabled     *bool    `json:"p2p_enabled,omitempty"`
 		P2PSTUN        []string `json:"p2p_stun,omitempty"`
+		HistoryDays    *int     `json:"history_days,omitempty"`
 		DefaultPairTTL *int     `json:"default_pair_ttl,omitempty"`
 	}
 	if _, err := readJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.runtimeMu.Lock()
+	defer s.runtimeMu.Unlock()
 	next := s.store.RuntimeConfig()
+	if req.HistoryDays != nil {
+		if *req.HistoryDays == 0 {
+			writeError(w, 400, "保留天数必须为 7 至 365")
+			return
+		}
+		next.HistoryDays = *req.HistoryDays
+	}
 	if req.AllowEnroll != nil {
 		v := *req.AllowEnroll
 		next.AllowEnroll = &v
@@ -604,10 +634,18 @@ func (s *Server) handleAdminUpdateRuntimeConfig(w http.ResponseWriter, r *http.R
 	if req.DefaultPairTTL != nil {
 		next.DefaultPairTTL = *req.DefaultPairTTL
 	}
+	s.applyRuntime(w, next)
+}
+
+func (s *Server) applyRuntime(w http.ResponseWriter, next store.RuntimeConfig) bool {
+	if err := store.ValidateRuntimeConfig(next); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
 	updated, err := s.store.UpdateRuntimeConfig(next)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+		writeError(w, http.StatusServiceUnavailable, "无法保存运行配置，请检查数据目录和磁盘")
+		return false
 	}
 	effectiveSTUN := s.effectiveP2PSTUN()
 	if len(effectiveSTUN) != 2 {
@@ -627,8 +665,9 @@ func (s *Server) handleAdminUpdateRuntimeConfig(w http.ResponseWriter, r *http.R
 		"allow_enroll":     updated.EnrollAllowed(),
 		"p2p_enabled":      len(effectiveSTUN) == 2,
 		"p2p_stun":         effectiveSTUN,
-		"default_pair_ttl": defaultTTL,
+		"default_pair_ttl": defaultTTL, "history_days": updated.RetentionDays(),
 	})
+	return true
 }
 
 func (s *Server) handleAdminRotateEnrollToken(w http.ResponseWriter, _ *http.Request) {
@@ -664,6 +703,17 @@ func (s *Server) handleAdminGetDeployConfig(w http.ResponseWriter, _ *http.Reque
 	})
 }
 
+func (s *Server) busy(w http.ResponseWriter) bool {
+	for _, h := range s.store.ListAdminHosts() {
+		for _, c := range h.Clients {
+			if c.Stream != nil {
+				writeError(w, 409, "当前有串流上报，请先结束串流")
+				return true
+			}
+		}
+	}
+	return false
+}
 func (s *Server) handleAdminApplyDeployConfig(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Ops == nil {
 		writeError(w, http.StatusServiceUnavailable, "VPS 运维助手未启用")
@@ -676,6 +726,9 @@ func (s *Server) handleAdminApplyDeployConfig(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if s.busy(w) {
+		return
+	}
 	status, err := s.cfg.Ops.EnqueueApplyConfig(req.Config)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -684,8 +737,7 @@ func (s *Server) handleAdminApplyDeployConfig(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusAccepted, status)
 }
 
-func (s *Server) handleAdminCheckUpgrade(w http.ResponseWriter, r *http.Request) {
-	mirror := strings.TrimSpace(r.URL.Query().Get("mirror"))
+func (s *Server) checkUpgrade(r *http.Request, mirror string) (ops.UpdateInfo, error) {
 	releaseRepo := ops.DefaultReleaseRepo
 	cnbRepo := ops.DefaultCNBRepo
 	var rc *ops.ReleaseClient
@@ -709,9 +761,13 @@ func (s *Server) handleAdminCheckUpgrade(w http.ResponseWriter, r *http.Request)
 	if mirror == "" {
 		mirror = "auto"
 	}
-	info, err := rc.CheckUpdate(r.Context(), protocol.Version, mirror, releaseRepo, cnbRepo)
+	return rc.CheckUpdate(r.Context(), version.Current, mirror, releaseRepo, cnbRepo)
+}
+
+func (s *Server) handleAdminCheckUpgrade(w http.ResponseWriter, r *http.Request) {
+	info, err := s.checkUpgrade(r, strings.TrimSpace(r.URL.Query().Get("mirror")))
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, http.StatusBadGateway, "无法获取稳定版本信息，请检查下载源或稍后重试")
 		return
 	}
 	writeJSON(w, http.StatusOK, info)
@@ -730,7 +786,31 @@ func (s *Server) handleAdminStartUpgrade(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	status, err := s.cfg.Ops.EnqueueUpgrade(req.TargetTag, req.Mirror)
+	if s.busy(w) {
+		return
+	}
+	tag := strings.TrimSpace(req.TargetTag)
+	if tag == "" || tag == "latest" {
+		if !s.cfg.Ops.Available() {
+			writeError(w, 503, "运维助手不可用")
+			return
+		}
+		info, err := s.checkUpgrade(r, req.Mirror)
+		if err != nil {
+			writeError(w, 502, "查询最新稳定版失败，未提交升级")
+			return
+		}
+		if !info.Available {
+			writeError(w, 409, "没有更新的稳定版，未提交升级")
+			return
+		}
+		tag = info.Tag
+		// Checking a mirror takes time. Recheck streams before queuing the pinned version.
+		if r.Context().Err() != nil || s.busy(w) {
+			return
+		}
+	}
+	status, err := s.cfg.Ops.EnqueueUpgrade(tag, req.Mirror)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

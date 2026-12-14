@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 	"time"
 
 	"audesk/protocol"
+	"audesk/server/version"
+	"net/url"
 )
 
 const (
@@ -59,6 +62,7 @@ type OpsRequest struct {
 }
 
 type OpsStatus struct {
+	Sanitized  bool   `json:"sanitized,omitempty"`
 	Available  bool   `json:"available"`
 	ID         string `json:"id,omitempty"`
 	Action     string `json:"action,omitempty"`
@@ -173,8 +177,9 @@ func (m *Manager) Status() OpsStatus {
 			st.Available = avail
 		}
 	}
-	if logTail := readTail(m.logPath(), maxLogTailBytes); logTail != "" {
-		st.LogTail = logTail
+	if !st.Sanitized {
+		st.LogTail = ""
+		st.Error = ""
 	}
 	// Overlay pending request if audesk-ops.service has not consumed request.json yet.
 	if reqRaw, err := os.ReadFile(m.requestPath()); err == nil {
@@ -202,16 +207,20 @@ func (m *Manager) Status() OpsStatus {
 	return st
 }
 
+func isUpgrade(tag string) bool {
+	_, stable, ok := parseVersionTuple(tag)
+	return ok && stable && compareVersions(tag, version.Current) > 0
+}
 func (m *Manager) EnqueueUpgrade(targetTag, mirror string) (OpsStatus, error) {
 	if !m.Available() {
 		return m.Status(), errors.New("VPS 升级助手尚未安装，请先在 VPS 执行一次 deploy-vps.sh")
 	}
 	tag := strings.TrimSpace(targetTag)
-	if tag == "" {
-		tag = "latest"
+	if !reTag.MatchString(tag) {
+		return m.Status(), errors.New("目标版本标签格式无效（请指定已解析的稳定版本）")
 	}
-	if tag != "latest" && !reTag.MatchString(tag) {
-		return m.Status(), errors.New("目标版本标签格式无效（示例：latest 或 v0.2.7）")
+	if !isUpgrade(tag) {
+		return m.Status(), errors.New("仅允许升级到更高的稳定版本")
 	}
 	mirror = normalizeMirror(mirror)
 	if mirror == "" {
@@ -401,6 +410,17 @@ func MergeEditableDeployConfig(current, input DeployConfig) (DeployConfig, error
 	} else {
 		out.Domain = strings.TrimSpace(input.Domain)
 		out.HTTPSPort = input.HTTPSPort
+		if out.HTTPSPort > 0 && out.PublicURL != "" {
+			u, err := url.Parse(out.PublicURL)
+			if err != nil || u.Hostname() == "" {
+				return DeployConfig{}, errors.New("控制面地址无效")
+			}
+			u.Host = net.JoinHostPort(u.Hostname(), strconv.Itoa(out.HTTPSPort))
+			if out.HTTPSPort == 443 {
+				u.Host = strings.TrimSuffix(u.Host, ":443")
+			}
+			out.PublicURL = u.String()
+		}
 		out.IPHTTPS = input.IPHTTPS
 		if input.HTTPPort != 0 {
 			out.HTTPPort = input.HTTPPort
@@ -441,6 +461,25 @@ func ValidateDeployConfig(cfg DeployConfig) error {
 			if _, err := protocol.ValidateHTTPSURL(cfg.PublicURL); err != nil {
 				return fmt.Errorf("公网 HTTPS 地址无效: %w", err)
 			}
+		}
+		port := cfg.HTTPSPort
+		if port == 0 {
+			port = 443
+		}
+		if cfg.PublicURL != "" {
+			u, err := url.Parse(cfg.PublicURL)
+			if err != nil {
+				return errors.New("公网地址解析失败")
+			}
+			if cfg.Domain != "" && !strings.EqualFold(strings.Trim(cfg.Domain, "[]"), u.Hostname()) {
+				return errors.New("Caddy 域名或 IP 必须与公网地址一致")
+			}
+			if cfg.HTTPSPort == 0 && u.Port() != "" {
+				port, _ = strconv.Atoi(u.Port())
+			}
+		}
+		if cfg.HTTPPort == port {
+			return errors.New("内部 HTTP 与外部 HTTPS 端口不能相同")
 		}
 		if cfg.HTTPSPort < 0 || cfg.HTTPSPort > 65535 {
 			return errors.New("HTTPS 端口必须在 1–65535 之间")
@@ -511,7 +550,7 @@ func BuildDeployArgs(cfg DeployConfig, serverBin, serverSHA string) []string {
 		if cfg.Domain != "" {
 			args = append(args, "--domain", cfg.Domain)
 		}
-		if cfg.HTTPSPort > 0 && cfg.HTTPSPort != 443 {
+		if cfg.HTTPSPort > 0 {
 			args = append(args, "--https-port", strconv.Itoa(cfg.HTTPSPort))
 		}
 		if cfg.IPHTTPS {

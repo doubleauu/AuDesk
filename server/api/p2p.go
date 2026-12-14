@@ -12,6 +12,7 @@ import (
 )
 
 type p2pTicket struct {
+	created      int64
 	host, client string
 	expires      time.Time
 	value        protocol.P2PSession
@@ -188,7 +189,8 @@ func (s *Server) handleP2PCreate(w http.ResponseWriter, r *http.Request) {
 	if offer.Deep {
 		expiry = now.Add(35 * time.Second)
 	}
-	p.tickets[value.ID] = &p2pTicket{host.HostID, client, expiry, value}
+	p.tickets[value.ID] = &p2pTicket{now.Unix(), host.HostID, client, expiry, value}
+	s.cfg.History.signal(host.HostID, now.Unix(), false)
 	p.notify()
 	writeJSON(w, http.StatusCreated, protocol.P2PSession{ID: value.ID})
 }
@@ -265,6 +267,9 @@ func (s *Server) handleP2PClientSession(w http.ResponseWriter, r *http.Request) 
 				p.mu.Unlock()
 				writeError(w, http.StatusConflict, "P2P negotiation incomplete")
 				return
+			}
+			if !ticket.value.Active {
+				s.cfg.History.signal(ticket.host, ticket.created, true)
 			}
 			ticket.value.Active = true
 			ticket.expires = now.Add(75 * time.Second)

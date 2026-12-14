@@ -18,10 +18,12 @@ import (
 	"audesk/server/gost"
 	"audesk/server/ops"
 	"audesk/server/store"
+	"audesk/server/version"
 	"audesk/server/wg"
 )
 
 type Config struct {
+	History           *History
 	PublicURL         string
 	Revision          string
 	WGPort            int
@@ -38,22 +40,23 @@ type Config struct {
 }
 
 type Server struct {
-	cfg        Config
-	startedAt  time.Time
-	store      *store.Store
-	wg         wg.Controller
-	forwarder  gost.Forwarder
-	replay     *protocol.ReplayCache
-	pairReplay *protocol.ReplayCache
-	pairLimit  *ipRateLimiter
-	adminLimit *ipRateLimiter
+	runtimeMu   sync.Mutex
+	cfg         Config
+	startedAt   time.Time
+	store       *store.Store
+	wg          wg.Controller
+	forwarder   gost.Forwarder
+	replay      *protocol.ReplayCache
+	pairReplay  *protocol.ReplayCache
+	pairLimit   *ipRateLimiter
+	adminLimit  *ipRateLimiter
 	p2p         *p2pDirectory
 	relayCursor *relayCursorDirectory
 	hostMu      sync.RWMutex
-	lanMu      sync.RWMutex
-	lan        map[string]lanEntry
-	mux        *http.ServeMux
-	nowFunc    func() time.Time
+	lanMu       sync.RWMutex
+	lan         map[string]lanEntry
+	mux         *http.ServeMux
+	nowFunc     func() time.Time
 }
 
 func NewServer(cfg Config, st *store.Store, wgController wg.Controller, forwarder gost.Forwarder) *Server {
@@ -68,10 +71,10 @@ func NewServer(cfg Config, st *store.Store, wgController wg.Controller, forwarde
 	}
 	s := &Server{
 		cfg: cfg, startedAt: time.Now(), store: st, wg: wgController, forwarder: forwarder,
-		replay:     protocol.NewReplayCache(protocol.MaxReplayEntries, 2*protocol.TimeWindowSeconds+1),
-		pairReplay: protocol.NewReplayCache(protocol.MaxReplayEntries, 2*protocol.TimeWindowSeconds+1),
-		pairLimit:  newIPRateLimiter(12, time.Minute, 4096),
-		adminLimit: newIPRateLimiter(10, time.Minute, 1024),
+		replay:      protocol.NewReplayCache(protocol.MaxReplayEntries, 2*protocol.TimeWindowSeconds+1),
+		pairReplay:  protocol.NewReplayCache(protocol.MaxReplayEntries, 2*protocol.TimeWindowSeconds+1),
+		pairLimit:   newIPRateLimiter(12, time.Minute, 4096),
+		adminLimit:  newIPRateLimiter(10, time.Minute, 1024),
 		p2p:         newP2PDirectory(),
 		relayCursor: newRelayCursorDirectory(),
 		lan:         make(map[string]lanEntry), mux: http.NewServeMux(), nowFunc: time.Now,
@@ -139,7 +142,7 @@ func (s *Server) handleReportClientStream(w http.ResponseWriter, r *http.Request
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, protocol.HealthResponse{
 		Status:      "ok",
-		Version:     protocol.Version,
+		Version:     version.Current,
 		Revision:    s.cfg.Revision,
 		WGPort:      s.cfg.WGPort,
 		WGInterface: s.cfg.WGInterface,

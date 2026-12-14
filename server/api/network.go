@@ -163,6 +163,8 @@ func (s *Server) writeHostMutationError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrUnauthorized):
 		writeError(w, http.StatusUnauthorized, "unauthorized host")
+	case errors.Is(err, store.ErrStreaming):
+		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, store.ErrApplyNetwork):
 		log.Printf("host network transaction failed: %v", err)
 		writeError(w, http.StatusServiceUnavailable, "host network update failed")
