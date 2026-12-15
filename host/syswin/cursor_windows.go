@@ -15,20 +15,20 @@ import (
 )
 
 const (
-	spiSetCursors = 0x0057
-	imageCursor   = 2
+	spiSetCursors  = 0x0057
+	imageCursor    = 2
 	lrLoadFromFile = 0x0010
 )
 
 var (
-	modUser32                       = windows.NewLazySystemDLL("user32.dll")
-	procSetThreadDpiAwarenessCtx    = modUser32.NewProc("SetThreadDpiAwarenessContext")
-	procLoadImageW                  = modUser32.NewProc("LoadImageW")
-	procSetSystemCursor             = modUser32.NewProc("SetSystemCursor")
-	procSystemParametersInfoW       = modUser32.NewProc("SystemParametersInfoW")
-	procLockWorkStation             = modUser32.NewProc("LockWorkStation")
-	modKernel32                     = windows.NewLazySystemDLL("kernel32.dll")
-	procExpandEnvironmentStringsW   = modKernel32.NewProc("ExpandEnvironmentStringsW")
+	modUser32                     = windows.NewLazySystemDLL("user32.dll")
+	procSetThreadDpiAwarenessCtx  = modUser32.NewProc("SetThreadDpiAwarenessContext")
+	procLoadImageW                = modUser32.NewProc("LoadImageW")
+	procSetSystemCursor           = modUser32.NewProc("SetSystemCursor")
+	procSystemParametersInfoW     = modUser32.NewProc("SystemParametersInfoW")
+	procLockWorkStation           = modUser32.NewProc("LockWorkStation")
+	modKernel32                   = windows.NewLazySystemDLL("kernel32.dll")
+	procExpandEnvironmentStringsW = modKernel32.NewProc("ExpandEnvironmentStringsW")
 )
 
 type cursorRole struct {
@@ -53,27 +53,34 @@ var standardCursorRoles = []cursorRole{
 	{"Help", 32651},
 }
 
-// ApplySmallCursor switches the interactive user session cursors to 16x16px
-// (DPI-aware on a locked OS thread), replacing stream-cursor.ps1 natively (#38).
-func ApplySmallCursor() error {
+// All size checks and writes must use the same per-monitor DPI context.
+func cursorDPI() func() {
 	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-
 	prevDPI, _, _ := procSetThreadDpiAwarenessCtx.Call(^uintptr(3)) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4)
-	defer func() {
+	return func() {
 		if prevDPI != 0 {
 			_, _, _ = procSetThreadDpiAwarenessCtx.Call(prevDPI)
 		}
-	}()
+		runtime.UnlockOSThread()
+	}
+}
+
+// Only roles successfully loaded from this user's scheme are eligible for repair.
+func applyCursorRoles(roles cursorRoles) (cursorRoles, error) {
+	defer cursorDPI()()
 
 	key, err := registry.OpenKey(registry.CURRENT_USER, `Control Panel\Cursors`, registry.QUERY_VALUE)
 	if err != nil {
-		return fmt.Errorf("open cursor registry key: %w", err)
+		return 0, fmt.Errorf("open cursor registry key: %w", err)
 	}
 	defer key.Close()
 
-	applied := 0
-	for _, role := range standardCursorRoles {
+	var applied cursorRoles
+	var failures []error
+	for i, role := range standardCursorRoles {
+		if roles&(1<<i) == 0 {
+			continue
+		}
 		rawPath, _, err := key.GetStringValue(role.regName)
 		if err != nil || rawPath == "" {
 			continue
@@ -91,24 +98,23 @@ func ApplySmallCursor() error {
 		}
 		handle, _, err := procLoadImageW.Call(0, uintptr(unsafe.Pointer(pathUTF16)), imageCursor, 16, 16, lrLoadFromFile)
 		if handle == 0 {
-			_ = RestoreCursor()
-			return fmt.Errorf("LoadImageW failed for %s: %w", role.regName, err)
+			failures = append(failures, fmt.Errorf("LoadImageW failed for %s: %w", role.regName, err))
+			continue
 		}
 		ok, _, err := procSetSystemCursor.Call(handle, uintptr(role.id))
 		if ok == 0 {
-			_ = RestoreCursor()
-			return fmt.Errorf("SetSystemCursor failed for %s: %w", role.regName, err)
+			failures = append(failures, fmt.Errorf("SetSystemCursor failed for %s: %w", role.regName, err))
+			continue
 		}
-		applied++
+		applied |= 1 << i
 	}
-	if applied == 0 {
-		return errors.New("no cursor files were found to apply")
+	if applied == 0 && len(failures) == 0 {
+		return 0, errors.New("no cursor files were found to apply")
 	}
-	return nil
+	return applied, errors.Join(failures...)
 }
 
-// RestoreCursor reloads the user's configured Windows cursor scheme.
-func RestoreCursor() error {
+func restoreCursorScheme() error {
 	ok, _, err := procSystemParametersInfoW.Call(spiSetCursors, 0, 0, 0)
 	if ok == 0 {
 		return fmt.Errorf("SystemParametersInfoW(SPI_SETCURSORS): %w", err)

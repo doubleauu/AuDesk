@@ -42,13 +42,17 @@ func main() {
 		pipeName = ipc.DefaultPipeName
 	}
 
-	cfg := loadEffectiveSettings(pipeName)
 	exitCode := 0
 	switch group {
+	case "_cursor_worker":
+		if err := syswin.RunCursorGuard(action, ipc.NewClient(pipeName).CursorStreamPorts); err != nil {
+			reportEvent(pipeName, "cursor_small", "guard failed: "+err.Error())
+			exitCode = 1
+		}
 	case "cursor":
-		handleCursor(pipeName, action, cfg)
+		handleCursor(pipeName, action)
 	case "lock":
-		if !handleLock(pipeName, action, cfg) {
+		if !handleLock(pipeName, action, loadEffectiveSettings(pipeName)) {
 			exitCode = 1
 		}
 	case "_lock_worker":
@@ -76,17 +80,17 @@ func reportEvent(pipeName, event, msg string) {
 	_ = ipc.NewClient(pipeName).ReportHookEvent(ctx, event, msg)
 }
 
-func handleCursor(pipeName, action string, cfg core.PublicConfig) {
+func handleCursor(pipeName, action string) {
 	switch action {
 	case "small":
-		if !cfg.EnableSmallCursor {
-			reportEvent(pipeName, "cursor_small", "skipped (disabled)")
-			return
+		exe, err := os.Executable()
+		if err == nil {
+			err = syswin.StartCursorGuard(exe, nil)
 		}
-		if err := syswin.ApplySmallCursor(); err != nil {
+		if err != nil {
 			reportEvent(pipeName, "cursor_small", "error: "+err.Error())
 		} else {
-			reportEvent(pipeName, "cursor_small", "16px DPI-aware cursor applied")
+			reportEvent(pipeName, "cursor_small", "processed stream cursor settings")
 		}
 	case "restore":
 		if err := syswin.RestoreCursor(); err != nil {

@@ -487,6 +487,19 @@ func (c *Client) GetStatus(ctx context.Context) (StatusPayload, error) {
 	return out, err
 }
 
+// CursorStreamPorts returns only the media ports the service attributed to
+// Apollo. The interactive hook may lack access to the engine process.
+func (c *Client) CursorStreamPorts() []uint16 {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	st, err := c.GetStatus(ctx)
+	if err != nil || st.Agent.SandboxMode || !st.Agent.Config.EnableSmallCursor ||
+		st.Apollo.StreamState != syswin.StreamActive || !st.Apollo.StreamActive {
+		return nil
+	}
+	return st.Apollo.ActiveUDPPorts
+}
+
 func (c *Client) GetLogs(ctx context.Context) ([]core.LogEntry, error) {
 	var out struct {
 		Entries []core.LogEntry `json:"entries"`

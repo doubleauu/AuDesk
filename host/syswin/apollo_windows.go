@@ -211,7 +211,7 @@ func probeStreamActivity(httpPort int) (StreamActivity, []uint16, error) {
 	return StreamIdle, ports, nil
 }
 
-func apolloMediaPorts(httpPort int) ([]uint16, bool, error) {
+func apolloMediaOwners(httpPort int) (map[uint16]uint32, bool, error) {
 	first, last := uint16(httpPort+9), uint16(httpPort+11)
 	found := make(map[uint16]uint32)
 	ambiguous := false
@@ -267,6 +267,15 @@ func apolloMediaPorts(httpPort int) ([]uint16, bool, error) {
 				found[port] = owner
 			}
 		}
+	}
+	return found, ambiguous, nil
+}
+
+func apolloMediaPorts(httpPort int) ([]uint16, bool, error) {
+	first, last := uint16(httpPort+9), uint16(httpPort+11)
+	found, ambiguous, err := apolloMediaOwners(httpPort)
+	if err != nil {
+		return nil, false, err
 	}
 	if len(found) == 0 {
 		return nil, false, nil

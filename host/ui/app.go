@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +45,7 @@ type App struct {
 	allowClose atomic.Bool
 	updateBusy atomic.Bool
 
+	cursorMu       sync.Mutex
 	mu             sync.RWMutex
 	ctx            context.Context
 	tray           *trayIcon
@@ -207,14 +210,37 @@ func (a *App) EnrollHost(serverURL, enrollToken, hostName, apolloCertSHA256 stri
 }
 
 func (a *App) SaveSettings(wlanAlias string, enableSmallCursor, enableAutoLock bool, autoLockDelaySec int) (core.PublicConfig, error) {
+	// Serialize the setting transition with the operator's manual override.
+	a.cursorMu.Lock()
+	defer a.cursorMu.Unlock()
+	var previous core.PublicConfig
+	local := strings.EqualFold(a.pipeName, ipc.DefaultPipeName)
+	if local {
+		var err error
+		previous, err = core.LoadPublicSettings(core.DefaultConfigPath())
+		if err != nil {
+			return core.PublicConfig{}, err
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	return a.ipcClient.UpdateSettings(ctx, ipc.SettingsPayload{
+	cfg, err := a.ipcClient.UpdateSettings(ctx, ipc.SettingsPayload{
 		WlanAlias:         strings.TrimSpace(wlanAlias),
 		EnableSmallCursor: enableSmallCursor,
 		EnableAutoLock:    enableAutoLock,
 		AutoLockDelaySec:  autoLockDelaySec,
 	})
+	if err != nil || !local || previous.EnableSmallCursor == cfg.EnableSmallCursor {
+		return cfg, err
+	}
+	if !cfg.EnableSmallCursor {
+		return cfg, syswin.StopCursorGuard()
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return cfg, err
+	}
+	return cfg, syswin.StartCursorGuard(filepath.Join(filepath.Dir(exe), "audesk-hook.exe"), a.ipcClient.CursorStreamPorts)
 }
 
 func (a *App) GeneratePairQR(ttlSeconds int) (PairQRResult, error) {
@@ -325,6 +351,8 @@ func (a *App) RecoverDisplay() error {
 }
 
 func (a *App) ApplySmallCursorNow() error {
+	a.cursorMu.Lock()
+	defer a.cursorMu.Unlock()
 	if err := syswin.ApplySmallCursor(); err != nil {
 		return err
 	}
@@ -335,6 +363,8 @@ func (a *App) ApplySmallCursorNow() error {
 }
 
 func (a *App) RestoreCursorNow() error {
+	a.cursorMu.Lock()
+	defer a.cursorMu.Unlock()
 	if err := syswin.RestoreCursor(); err != nil {
 		return err
 	}
